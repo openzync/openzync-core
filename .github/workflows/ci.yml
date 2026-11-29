@@ -141,11 +141,12 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt && pip install -e . --no-deps
       - run: pytest tests/unit/ -v --timeout=30 --cov=core --cov=routers --cov=services --cov=repositories --cov=middleware --cov=dependencies --cov=workers --cov=packages --cov=schemas --cov=utils --cov-report=
+        env:
+          COVERAGE_FILE: coverage-unit.dat
       - uses: actions/upload-artifact@v6
         with:
           name: coverage-unit
-          path: .coverage*
-          include-hidden-files: true
+          path: coverage-unit.dat*
           if-no-files-found: error
 
   # ═════════════════════════════════════════════════════════════════════════════
@@ -206,11 +207,12 @@ jobs:
             --cov=schemas --cov=utils \
             --cov-report= \
             --cov-fail-under=60
+        env:
+          COVERAGE_FILE: coverage-integration.dat
       - uses: actions/upload-artifact@v6
         with:
           name: coverage-integration
-          path: .coverage*
-          include-hidden-files: true
+          path: coverage-integration.dat*
           if-no-files-found: error
 
   # ═════════════════════════════════════════════════════════════════════════════
@@ -234,7 +236,8 @@ jobs:
         with:
           name: coverage-integration
           path: .
-      - run: coverage combine
+      - run: ls -la coverage-unit.dat* coverage-integration.dat*
+      - run: coverage combine coverage-unit.dat.* coverage-integration.dat.*
       - run: coverage report --fail-under=75
       - run: coverage xml
       - uses: codecov/codecov-action@v4
