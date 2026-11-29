@@ -95,7 +95,11 @@ test-coverage-html:  ## Open HTML coverage report
 	coverage html && open htmlcov/index.html
 
 test-integration:
-	pytest tests/integration/ -v --timeout=60 $(ARGS)
+	pytest tests/integration/ -v --timeout=60 \
+		--cov=core --cov=routers --cov=services --cov=repositories \
+		--cov=middleware --cov=dependencies --cov=workers --cov=packages \
+		--cov=schemas --cov=utils \
+		--cov-report=term --cov-fail-under=60 $(ARGS)
 
 # ── Benchmarks ─────────────────────────────────────────────────────────────────
 # Run the LongMemEval benchmark (requires live OpenZync instance + LLM API key).

@@ -202,7 +202,8 @@ jobs:
             --cov=core --cov=routers --cov=services --cov=repositories \
             --cov=middleware --cov=dependencies --cov=workers --cov=packages \
             --cov=schemas --cov=utils \
-            --cov-report=
+            --cov-report= \
+            --cov-fail-under=60
       - uses: actions/upload-artifact@v6
         with:
           name: coverage-integration
