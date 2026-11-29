@@ -144,7 +144,8 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: coverage-unit
-          path: .coverage.*
+          path: .coverage*
+          if-no-files-found: error
 
   # ═════════════════════════════════════════════════════════════════════════════
   # COMBINED UNIT + INTEGRATION TESTS  (coverage gate on combined run)
@@ -207,7 +208,8 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: coverage-integration
-          path: .coverage.*
+          path: .coverage*
+          if-no-files-found: error
 
   # ═════════════════════════════════════════════════════════════════════════════
   # COVERAGE GATE (combined unit + integration)
