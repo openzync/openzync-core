@@ -32,11 +32,7 @@ from dependencies.auth import (
 )
 from dependencies.db import get_db
 from dependencies.project_auth import require_project_membership
-from dependencies.services import get_invite_service
-from repositories.instance_settings_repository import InstanceSettingsRepository
-from repositories.project_pin_repository import ProjectPinRepository
-from repositories.project_repository import ProjectRepository
-from repositories.user_repository import UserRepository
+from dependencies.services import get_membership_service, get_project_service
 from schemas.projects import (
     AddMemberRequest,
     CreateProjectRequest,
@@ -46,37 +42,17 @@ from schemas.projects import (
     UpdateProjectRequest,
 )
 from schemas.sorting import ProjectMemberSortBy, ProjectSortBy, SortDir, SortSpec
-from services.invite_service import InviteService
 from services.project_membership_service import ProjectMembershipService
 from services.project_service import ProjectService
 
 router = APIRouter(prefix="/v1/projects", tags=["projects"])
 
-
-# ── Helper ──────────────────────────────────────────────────────────────────
-
-
-async def _get_project_service(db: AsyncSession = Depends(get_db)) -> ProjectService:
-    """Factory for request-scoped ProjectService."""
-    return ProjectService(repo=ProjectRepository(db), pin_repo=ProjectPinRepository(db))
-
-
-async def _get_membership_service(
-    db: AsyncSession = Depends(get_db),
-    invite_service: InviteService = Depends(get_invite_service),
-) -> ProjectMembershipService:
-    """Factory for request-scoped ProjectMembershipService.
-
-    Shares the request session across repos (FastAPI caches ``get_db``
-    per request), so the invite-row insert and the membership insert
-    commit atomically via ``get_db``.
-    """
-    return ProjectMembershipService(
-        repo=ProjectRepository(db),
-        user_repo=UserRepository(db),
-        settings_repo=InstanceSettingsRepository(db),
-        invite_service=invite_service,
-    )
+# note: private aliases for the pre-existing unit-test import path
+# (``routers.projects._get_*``); new code Depends on the
+# ``dependencies.services`` factories directly. Remove once tests import
+# from ``dependencies.services``.
+_get_project_service = get_project_service
+_get_membership_service = get_membership_service
 
 
 # ── Create ──────────────────────────────────────────────────────────────────
@@ -90,7 +66,7 @@ async def create_project(
     # ⚠️ BREAKING: non-manager members (no ``project:manage``) now get 403
     # when creating projects — previously any authenticated principal could.
     _: None = Depends(require_permission("project:manage")),
-    service: ProjectService = Depends(_get_project_service),
+    service: ProjectService = Depends(get_project_service),
 ) -> ProjectResponse:
     """Create a new project.
 
@@ -127,7 +103,7 @@ async def list_projects(
         description="Sort direction (default desc).",
     ),
     _: None = Depends(require_permission("project:read")),
-    service: ProjectService = Depends(_get_project_service),
+    service: ProjectService = Depends(get_project_service),
 ) -> list[ProjectResponse]:
     """List projects in the platform (archived excluded by default).
 
@@ -168,7 +144,7 @@ async def list_projects(
 async def get_project(
     project_id: UUID = Path(...),
     request: Request = None,
-    service: ProjectService = Depends(_get_project_service),
+    service: ProjectService = Depends(get_project_service),
     user_id: str = Depends(require_user_id),
 ) -> ProjectResponse:
     """Get a single project by ID."""
@@ -194,7 +170,7 @@ async def update_project(
     payload: UpdateProjectRequest,
     project_id: UUID = Path(...),
     request: Request = None,
-    service: ProjectService = Depends(_get_project_service),
+    service: ProjectService = Depends(get_project_service),
     user_id: str = Depends(require_user_id),
 ) -> ProjectResponse:
     """Update project name and/or description.
@@ -223,7 +199,7 @@ async def update_project(
 async def archive_project(
     project_id: UUID = Path(...),
     request: Request = None,
-    service: ProjectService = Depends(_get_project_service),
+    service: ProjectService = Depends(get_project_service),
     user_id: str = Depends(require_user_id),
 ) -> Response:
     """Archive a project (soft-delete, preserves all data).
@@ -254,7 +230,7 @@ async def archive_project(
 async def unarchive_project(
     project_id: UUID = Path(...),
     request: Request = None,
-    service: ProjectService = Depends(_get_project_service),
+    service: ProjectService = Depends(get_project_service),
     user_id: str = Depends(require_user_id),
 ) -> ProjectResponse:
     """Restore an archived project.
@@ -284,7 +260,7 @@ async def unarchive_project(
 async def pin_project(
     request: Request,
     project_id: UUID = Path(...),
-    service: ProjectService = Depends(_get_project_service),
+    service: ProjectService = Depends(get_project_service),
 ) -> Response:
     """Pin a project for the dashboard user (idempotent, max 3 pins)."""
     if getattr(request.state, "auth_type", None) == "api_key":
@@ -312,7 +288,7 @@ async def pin_project(
 async def unpin_project(
     request: Request,
     project_id: UUID = Path(...),
-    service: ProjectService = Depends(_get_project_service),
+    service: ProjectService = Depends(get_project_service),
 ) -> Response:
     """Remove the dashboard user's pin on a project (no-op if absent)."""
     if getattr(request.state, "auth_type", None) == "api_key":
@@ -344,7 +320,7 @@ async def unpin_project(
 async def add_member(
     payload: AddMemberRequest,
     project_id: UUID = Path(...),
-    service: ProjectMembershipService = Depends(_get_membership_service),
+    service: ProjectMembershipService = Depends(get_membership_service),
     user_id: str = Depends(require_user_id),
 ) -> ProjectMemberResponse:
     """Invite a user to a project by email (always ``pending``).
@@ -387,7 +363,7 @@ async def list_members(
         default="asc",
         description="Sort direction (default asc).",
     ),
-    service: ProjectService = Depends(_get_project_service),
+    service: ProjectService = Depends(get_project_service),
     user_id: str = Depends(require_user_id),
     db: AsyncSession = Depends(get_db),
 ) -> list[ProjectMemberResponse]:
@@ -436,7 +412,7 @@ async def approve_member(
     request: Request,
     project_id: UUID = Path(...),
     payload: MemberApprovalRequest | None = None,
-    service: ProjectMembershipService = Depends(_get_membership_service),
+    service: ProjectMembershipService = Depends(get_membership_service),
     user_id: str = Depends(require_user_id),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectMemberResponse:
@@ -467,7 +443,7 @@ async def reject_member(
     request: Request,
     project_id: UUID = Path(...),
     payload: MemberApprovalRequest | None = None,
-    service: ProjectMembershipService = Depends(_get_membership_service),
+    service: ProjectMembershipService = Depends(get_membership_service),
     user_id: str = Depends(require_user_id),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
@@ -500,7 +476,7 @@ async def reject_member(
 async def remove_member(
     project_id: UUID = Path(...),
     user_id: UUID = Path(...),
-    service: ProjectService = Depends(_get_project_service),
+    service: ProjectService = Depends(get_project_service),
 ) -> Response:
     """Remove a user from a project, or revoke their pending invite.
 
@@ -530,7 +506,7 @@ async def update_member_role(
     role: str = Query(..., pattern="^(owner|member)$"),
     project_id: UUID = Path(...),
     user_id: UUID = Path(...),
-    service: ProjectService = Depends(_get_project_service),
+    service: ProjectService = Depends(get_project_service),
 ) -> ProjectMemberResponse:
     """Change a member's role within a project.
 

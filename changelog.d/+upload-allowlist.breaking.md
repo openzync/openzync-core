@@ -1,0 +1,1 @@
+BREAKING: Blob uploads now enforce a strict allowlist (pdf, doc, docx, octet-stream, png, jpeg, plain text) — svg/html/xml and any +xml type are rejected at the boundary (422) since stored blobs are served back to browsers and active content executes in the app origin.

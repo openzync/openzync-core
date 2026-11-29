@@ -15,15 +15,10 @@ from __future__ import annotations
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from dependencies.auth import require_permission
-from dependencies.db import get_db
 from dependencies.project_auth import require_project_membership
-from repositories.session_repository import SessionRepository
-from repositories.structured_extraction_repository import (
-    StructuredExtractionRepository,
-)
+from dependencies.services import get_extraction_service
 from schemas.sorting import ExtractionSortBy, SortDir, SortSpec
 from schemas.structured_extractions import (
     StructuredExtractionListResponse,
@@ -39,14 +34,10 @@ router = APIRouter(
 )
 
 
-def _get_extraction_service(
-    db: AsyncSession = Depends(get_db),
-) -> StructuredExtractionService:
-    """Dependency factory for ``StructuredExtractionService``."""
-    return StructuredExtractionService(
-        repo=StructuredExtractionRepository(db),
-        session_repo=SessionRepository(db),
-    )
+# note: private alias for the pre-existing unit-test import path
+# (``routers.structured_extractions._get_extraction_service``); new code
+# Depends on ``dependencies.services.get_extraction_service`` directly.
+_get_extraction_service = get_extraction_service
 
 
 @router.get(
@@ -79,7 +70,7 @@ async def list_structured_extractions(
         default="asc",
         description="Sort direction (default asc).",
     ),
-    service: StructuredExtractionService = Depends(_get_extraction_service),
+    service: StructuredExtractionService = Depends(get_extraction_service),
 ) -> StructuredExtractionListResponse:
     """List structured extractions for episodes in a session (paginated).
 
@@ -122,7 +113,7 @@ async def get_episode_extraction(
     request: Request,
     session_id: UUID = Path(...),
     episode_id: UUID = Path(...),
-    service: StructuredExtractionService = Depends(_get_extraction_service),
+    service: StructuredExtractionService = Depends(get_extraction_service),
 ) -> StructuredExtractionResponse:
     """Get the structured extraction for a specific episode in a session.
 

@@ -46,7 +46,6 @@ from routers import (
     admin_llm_usage,
     admin_metrics,
     admin_platform_config,
-    admin_schemas,
     admin_quick_actions,
     admin_schemas,
     admin_stats,

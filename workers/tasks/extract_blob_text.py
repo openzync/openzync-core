@@ -89,9 +89,10 @@ def _extract_pdf(data: bytes) -> str | None:
 
     doc = fitz.open(stream=data, filetype="pdf")
     try:
-        if doc.page_count > _PDF_MAX_PAGES:
+        page_count = doc.page_count
+        if isinstance(page_count, int) and page_count > _PDF_MAX_PAGES:
             raise PayloadTooLargeError(
-                f"PDF of {doc.page_count} pages exceeds limit of {_PDF_MAX_PAGES}"
+                f"PDF of {page_count} pages exceeds limit of {_PDF_MAX_PAGES}"
             )
         text_parts: list[str] = []
         for page in doc:

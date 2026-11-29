@@ -7,9 +7,12 @@ real-time ingestion tasks.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import uuid
+from collections.abc import Callable
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from arq import Retry
@@ -17,7 +20,10 @@ from arq import Retry
 from core.config import get_settings
 from core.db import get_async_session, init_db_engine
 from core.prom_client import get_shared_prom_client
-from core.webhook_security import assert_webhook_url_safe
+from core.webhook_security import (
+    assert_webhook_host_resolves_safe,
+    assert_webhook_url_safe,
+)
 from models.webhook import WebhookDeliveryLog
 from services.worker.tasks.base import with_task_metrics
 
@@ -28,6 +34,32 @@ MAX_ATTEMPTS = 5
 
 HTTP_TIMEOUT = 15.0
 """Seconds to wait for a consumer to respond with a 2xx status."""
+
+MAX_REDIRECTS = 3
+"""Max followed redirects per attempt — httpx never auto-follows here, so a
+302 to a rebound/evil host is re-checked before every hop, never fetched."""
+
+_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+"""Statuses treated as redirects during manual redirect following."""
+
+
+def _assert_delivery_target_safe(url: str) -> None:
+    """Enforce https + literal-IP block + DNS-resolution block on a URL.
+
+    Args:
+        url: The candidate delivery URL (initial endpoint or redirect hop).
+
+    Raises:
+        ValueError: If the URL or any IP it resolves to is blocked.
+    """
+    assert_webhook_url_safe(url)
+    host = urlparse(url).hostname or ""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        # DNS name — every resolved IP must be public (nip.io + rebinding).
+        # IP literals are already blocked inside assert_webhook_url_safe.
+        assert_webhook_host_resolves_safe(host)
 
 
 @with_task_metrics
@@ -74,7 +106,7 @@ async def deliver_webhook(
 
     try:
         try:
-            assert_webhook_url_safe(endpoint_url)
+            _assert_delivery_target_safe(endpoint_url)
         except ValueError as exc:
             # Stored URL edited out-of-band or DNS-rebound since create
             # time — never retry a blocked target, log it as failed.
@@ -87,12 +119,35 @@ async def deliver_webhook(
             )
             return
         client = get_shared_prom_client()
-        resp = await client.post(
-            endpoint_url,
-            content=body,
-            headers=headers,
-            timeout=HTTP_TIMEOUT,
-        )
+        # Manual redirect walk (never httpx auto-follow): each hop is
+        # re-checked before fetching, bounded by MAX_REDIRECTS.
+        url = endpoint_url
+        resp: httpx.Response | None = None
+        for _ in range(MAX_REDIRECTS + 1):
+            resp = await client.post(
+                url,
+                content=body,
+                headers=headers,
+                timeout=HTTP_TIMEOUT,
+            )
+            if resp.status_code not in _REDIRECT_STATUSES:
+                break
+            location = resp.headers.get("location")
+            if not location:
+                break
+            url = urljoin(url, location)
+            try:
+                _assert_delivery_target_safe(url)
+            except ValueError as exc:
+                error = f"Blocked unsafe webhook redirect: {exc}"
+                logger.warning(
+                    "Webhook redirect blocked (attempt %d): %s — %s",
+                    attempt,
+                    url,
+                    exc,
+                )
+                return
+        assert resp is not None  # loop always posts at least once
         status_code = resp.status_code
         success = 200 <= status_code < 300
 
@@ -141,6 +196,7 @@ async def deliver_webhook(
             status_code=status_code,
             success=success,
             error=error,
+            session_factory=ctx.get("db_session_factory"),
         )
 
 
@@ -151,12 +207,37 @@ async def _log_delivery(
     status_code: int | None,
     success: bool,
     error: str | None,
+    session_factory: Callable[[], Any] | None = None,
 ) -> None:
     """Persist a delivery log entry.
 
-    Creates its own short-lived DB session so the task is self-contained
-    and survives worker restarts.
+    Reuses the worker's ``ctx["db_session_factory"]`` when present —
+    building + disposing an engine per delivery opens a pool per row.
+
+    Args:
+        endpoint_id: Webhook endpoint UUID string.
+        event_type: Event type string.
+        attempt: 1-based attempt number.
+        status_code: Consumer HTTP status, or ``None`` when no response.
+        success: Whether the delivery succeeded.
+        error: Failure detail, or ``None`` on success.
+        session_factory: Worker session factory; engine fallback when absent.
     """
+    if session_factory is not None:
+        try:
+            async with session_factory() as session:
+                session.add(WebhookDeliveryLog(
+                    endpoint_id=uuid.UUID(endpoint_id),
+                    event_type=event_type,
+                    attempt=attempt,
+                    status_code=status_code,
+                    success=success,
+                    error=error,
+                ))
+                await session.commit()
+        except Exception:
+            logger.exception("Failed to persist webhook delivery log")
+        return
     _engine = init_db_engine(
         str(get_settings().DATABASE_URL),
         pool_size=2,

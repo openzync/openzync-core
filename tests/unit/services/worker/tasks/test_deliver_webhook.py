@@ -19,6 +19,7 @@ from arq import Retry
 
 from services.worker.tasks.audit_log import write_audit_log
 from services.worker.tasks.deliver_webhook import (
+    HTTP_TIMEOUT,
     MAX_ATTEMPTS,
     _log_delivery,
     deliver_webhook,
@@ -41,9 +42,10 @@ def _make_response(status_code: int, text: str = "") -> MagicMock:
 
 
 def _make_async_client_mock(response: MagicMock) -> AsyncMock:
-    """Build an async context manager mock for ``httpx.AsyncClient``.
+    """Build a mock shared Prometheus client for ``deliver_webhook``.
 
-    The mocked ``AsyncClient`` returns *response* from ``.post()``.
+    The mocked ``get_shared_prom_client`` returns *client*; its ``.post()``
+    returns *response*.
     """
     client = AsyncMock()
     client.__aenter__.return_value = client
@@ -140,7 +142,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch(
@@ -163,6 +165,7 @@ class TestDeliverWebhook:
             status_code=200,
             success=True,
             error=None,
+            session_factory=None,
         )
 
     @pytest.mark.asyncio
@@ -173,7 +176,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -197,6 +200,7 @@ class TestDeliverWebhook:
                 "X-Webhook-Event": EVENT_TYPE,
                 "User-Agent": "OpenZync-Webhook/1.0",
             },
+            timeout=HTTP_TIMEOUT,
         )
 
     @pytest.mark.asyncio
@@ -211,7 +215,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -236,7 +240,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch(
@@ -266,7 +270,7 @@ class TestDeliverWebhook:
         """
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=_make_async_client_mock(_make_response(200)),
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -282,6 +286,40 @@ class TestDeliverWebhook:
                 attempt=0,  # type: ignore[call-arg]
             )
 
+    # ── SSRF guard — unsafe URLs never reach POST ───────────────────────────────
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url", ["http://example.com/webhook", "https://10.0.0.1/webhook"]
+    )
+    async def test_unsafe_url_blocked_without_post(self, url: str) -> None:
+        """Non-https / private-IP URLs are blocked before POST (SSRF guard)."""
+        client = _make_async_client_mock(_make_response(200))
+
+        with (
+            patch(
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                return_value=client,
+            ),
+            patch(
+                "services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()
+            ) as mock_log,
+        ):
+            await deliver_webhook(
+                _ctx(1),
+                endpoint_id=ENDPOINT_ID,
+                endpoint_url=url,
+                body=BODY,
+                event_type=EVENT_TYPE,
+                signature=SIGNATURE,
+            )
+
+        client.post.assert_not_awaited()
+        mock_log.assert_awaited_once()
+        kwargs = mock_log.call_args.kwargs
+        assert kwargs["success"] is False
+        assert "Blocked" in kwargs["error"]
+
     # ── Log lines carry the real attempt number ───────────────────────────────
 
     @pytest.mark.asyncio
@@ -292,7 +330,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -321,7 +359,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch(
@@ -356,7 +394,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -387,7 +425,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch(
@@ -418,7 +456,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -442,7 +480,7 @@ class TestDeliverWebhook:
         for job_try in range(1, MAX_ATTEMPTS):
             with (
                 patch(
-                    "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                    "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                     return_value=client,
                 ),
                 patch(
@@ -472,7 +510,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -498,7 +536,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch(
@@ -532,7 +570,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -558,7 +596,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch(
@@ -592,7 +630,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.httpx.AsyncClient",
+                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", mock_log),

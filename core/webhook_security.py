@@ -12,6 +12,7 @@ Only stdlib — no cycle risk for either importer.
 from __future__ import annotations
 
 import ipaddress
+import socket
 from urllib.parse import urlparse
 
 _BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
@@ -27,6 +28,43 @@ _BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
 
 _BLOCKED_SUFFIXES: tuple[str, ...] = (".localhost", ".local", ".internal")
 """mDNS / intranet suffixes — never valid webhook targets."""
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Check an IP against the SSRF blocklist (shared by literal + DNS paths)."""
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def assert_webhook_host_resolves_safe(host: str) -> None:
+    """Reject DNS names resolving to a blocked IP (rebinding-safe delivery check).
+
+    Catches ``nip.io``/``sslip.io``-style wildcards and records rebound
+    after a safe create-time check — every ``getaddrinfo`` result must be
+    a public IP or delivery is refused.
+
+    Args:
+        host: The DNS hostname to resolve (never an IP literal).
+
+    Raises:
+        ValueError: If the host does not resolve or any resolved IP is
+            private, loopback, link-local, multicast, reserved, or
+            unspecified.
+    """
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"webhook URL host {host!r} does not resolve: {exc}") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(str(info[4][0]))
+        if _is_blocked_ip(ip):
+            raise ValueError(f"webhook URL host {host!r} resolves to blocked IP {ip}")
 
 
 def assert_webhook_url_safe(raw_url: str) -> str:
@@ -56,13 +94,6 @@ def assert_webhook_url_safe(raw_url: str) -> str:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return str(raw_url)
-    if (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    ):
+    if _is_blocked_ip(ip):
         raise ValueError(f"webhook URL host {host!r} is blocked")
     return str(raw_url)

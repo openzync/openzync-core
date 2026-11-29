@@ -132,8 +132,11 @@ class RateLimitError(AppError):
         self,
         message: str = "Too many requests.  Please slow down.",
         detail: dict[str, Any] | None = None,
+        retry_after: int = 60,
     ) -> None:
         super().__init__(message=message, detail=detail)
+        self.retry_after = retry_after
+        """Seconds the client should wait before retrying (``Retry-After``)."""
 
 
 class ExternalServiceError(AppError):
@@ -457,6 +460,15 @@ def _to_problem_json(request: Request, exc: AppError) -> JSONResponse:
         # Fail-closed dependency: tell the client exactly how long to wait
         # before retrying instead of assuming content was safely redacted.
         headers = {"Retry-After": str(PII_RETRY_AFTER_SECONDS)}
+    elif isinstance(exc, RateLimitError):
+        # Throttle burst: Retry-After header for the client, loud warning
+        # as the alert hook — no progressive backoff, fixed window only.
+        logger.warning(
+            "rate_limit.exceeded",
+            path=str(request.url.path),
+            code=exc.code,
+        )
+        headers = {"Retry-After": str(exc.retry_after)}
     response = JSONResponse(
         status_code=exc.status_code,
         headers=headers,
