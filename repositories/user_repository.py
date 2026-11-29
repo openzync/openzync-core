@@ -218,17 +218,23 @@ class UserRepository:
             ``True`` if this caller created the row, ``False`` if it
             already existed.
         """
+        # Lazy import: core.rbac imports repositories.auth_repository, and
+        # repositories/__init__ imports this module — a module-level import
+        # would be circular (see models/user.py note).
+        from core.rbac import ALL_PERMISSIONS
+
         async with rls.rls_bypass(self._db):
             result = await self._db.execute(
                 pg_insert(User)
                 .values(
                     external_id="root",
-                    email="root",
+                    email="root@openzync.tech",
                     name="Platform Root",
                     role="admin",
                     # Explicit (not wildcard-empty): permission-gated
                     # platform reads check the grant, not just the role.
-                    permissions=["platform:manage"],
+                    # Sorted for a deterministic canonical order.
+                    permissions=sorted(ALL_PERMISSIONS),
                     password_hash=password_hash,
                     email_verified_at=func.now(),
                     must_change_password=False,
