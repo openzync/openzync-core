@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from dependencies.auth import require_user_id
+from dependencies.auth import get_user_id
 from dependencies.db import get_db
 from routers import admin_metrics
 from routers.admin_metrics import _get_metrics_service, router
@@ -72,7 +72,7 @@ def _create_app() -> tuple[FastAPI, AsyncMock]:
         return response
 
     app.dependency_overrides[get_db] = lambda: db_mock
-    app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+    app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
     app.include_router(router)
     return app, db_mock
@@ -326,8 +326,8 @@ async def test_get_metrics_batch_with_valid_project_id_returns_200() -> None:
     )
     with (
         patch(
-            "dependencies.auth.has_platform_manage",
-            new=AsyncMock(return_value=False),
+            "dependencies.auth.get_effective_permissions",
+            new=AsyncMock(return_value=frozenset()),
         ),
         patch("dependencies.auth.ProjectRepository", return_value=owned_repo),
         patch("routers.admin_metrics._get_prom_client", return_value=mock_prom),
@@ -373,8 +373,8 @@ async def test_get_metrics_batch_with_foreign_project_id_returns_403() -> None:
     )
     with (
         patch(
-            "dependencies.auth.has_platform_manage",
-            new=AsyncMock(return_value=False),
+            "dependencies.auth.get_effective_permissions",
+            new=AsyncMock(return_value=frozenset()),
         ),
         patch("dependencies.auth.ProjectRepository", return_value=foreign_repo),
         patch("routers.admin_metrics._get_prom_client", return_value=mock_prom),
@@ -497,7 +497,7 @@ async def test_metrics_endpoint_requires_auth() -> None:
 
     # No auth middleware — request.state.user_id will not be set
     app.dependency_overrides[get_db] = lambda: db_mock
-    app.dependency_overrides[require_user_id] = lambda: _raise_401()
+    app.dependency_overrides[get_user_id] = lambda: _raise_401()
     app.include_router(router)
 
     transport = ASGITransport(app=app)

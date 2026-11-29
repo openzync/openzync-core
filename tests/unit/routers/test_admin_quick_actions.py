@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient
 
 from dependencies.auth import (
     get_dashboard_user,
-    require_user_id,
+    get_user_id,
 )
 from dependencies.services import get_quick_actions_service
 from routers.admin_quick_actions import router
@@ -42,7 +42,7 @@ def _create_app() -> tuple[FastAPI, dict[str, AsyncMock]]:
     from dependencies.db import get_db
 
     app.dependency_overrides[get_db] = lambda: AsyncMock()
-    app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+    app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
     app.dependency_overrides[get_dashboard_user] = lambda: str(USER_ID)
     app.dependency_overrides[get_quick_actions_service] = lambda: mocks["quick_actions_service"]
 
@@ -130,7 +130,7 @@ async def test_quick_actions_requires_auth() -> None:
     """GET /v1/admin/quick-actions returns 401 when unauthenticated."""
     app = FastAPI()
     # Set up db_session_factory so get_db succeeds.
-    # require_user_id will raise 401 naturally because no middleware sets user_id.
+    # get_user_id will raise 401 naturally because no middleware sets user_id.
     app.state.db_session_factory = MagicMock()
     app.include_router(router)
 

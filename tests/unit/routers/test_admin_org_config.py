@@ -15,13 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from dependencies.auth import (
     get_dashboard_user,
-    require_user_id,
+    get_user_id,
 )
 from dependencies.db import get_db
 from routers.admin_platform_config import _get_config_service, router
 from schemas.platform_config import (
     PlatformConfigBase,
-    PlatformConfigResponse,
 )
 from services.platform_config_service import PlatformConfigService
 
@@ -31,20 +30,23 @@ USER_ID = UUID("00000000-0000-0000-0000-000000000002")
 
 @pytest.fixture(autouse=True)
 def _mock_org_admin_role(monkeypatch) -> None:
-    """Resolve the org-admin role lookup for every test in this file.
+    """Grant the configuration permissions for every test in this file.
 
     GET is gated by ``require_permission("configuration:read")`` and
     PATCH/PUT by ``require_permission("configuration:write")``; both JWT
-    paths funnel into ``core.rbac.get_user_role`` via
-    ``dependencies.auth._check_permission``.  Patching the role lookup to
-    ``"admin"`` keeps the JWT/db/redis dependency chain intact while mocking
-    only the role source of truth.
+    paths funnel into ``core.rbac.get_effective_permissions`` via
+    ``dependencies.auth._check_permission``.  Patching the permission
+    lookup keeps the JWT/db/redis dependency chain intact while mocking
+    only the permission source of truth (role is label-only).
     """
 
-    async def _fake_get_user_role(redis, db, user_id) -> str:
-        return "admin"
+    async def _fake_get_effective_permissions(redis, db, user_id) -> frozenset:
+        return frozenset({"configuration:read", "configuration:write"})
 
-    monkeypatch.setattr("dependencies.auth.get_user_role", _fake_get_user_role)
+    monkeypatch.setattr(
+        "dependencies.auth.get_effective_permissions",
+        _fake_get_effective_permissions,
+    )
 
 
 def _create_app() -> tuple[FastAPI, AsyncMock]:
@@ -63,7 +65,7 @@ def _create_app() -> tuple[FastAPI, AsyncMock]:
         return response
 
     app.dependency_overrides[get_db] = lambda: db_mock
-    app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+    app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
     app.dependency_overrides[get_dashboard_user] = lambda: str(USER_ID)
 
     app.include_router(router)
@@ -127,13 +129,10 @@ async def test_get_platform_config_success() -> None:
     transport = ASGITransport(app=app)
 
     mock_service = AsyncMock(spec=PlatformConfigService)
-    mock_service.get_config_response.return_value = PlatformConfigResponse(
-        stored=PlatformConfigBase(
-            llm_backend="ollama",
-            llm_model="llama3",
-            llm_base_url="http://localhost:11434",
-        ),
-        system_managed_fields=[],
+    mock_service.get_config.return_value = PlatformConfigBase(
+        llm_backend="ollama",
+        llm_model="llama3",
+        llm_base_url="http://localhost:11434",
     )
 
     app.dependency_overrides[_get_config_service] = lambda: mock_service
@@ -146,7 +145,7 @@ async def test_get_platform_config_success() -> None:
     assert body["stored"]["llm_backend"] == "ollama"
     assert body["stored"]["llm_model"] == "llama3"
     assert body["system_managed_fields"] == []
-    mock_service.get_config_response.assert_awaited_once_with(USER_ID)
+    mock_service.get_config.assert_awaited_once_with(USER_ID)
 
 
 @pytest.mark.asyncio
@@ -162,11 +161,8 @@ async def test_get_platform_config_system_managed_fields_always_empty() -> None:
     transport = ASGITransport(app=app)
 
     mock_service = AsyncMock(spec=PlatformConfigService)
-    mock_service.get_config_response.return_value = PlatformConfigResponse(
-        stored=PlatformConfigBase(llm_backend="ollama", llm_base_url="http://localhost:11434"),
-        system_managed_fields=[
-            "surrealdb_url", "surrealdb_user", "surrealdb_pass",
-        ],
+    mock_service.get_config.return_value = PlatformConfigBase(
+        llm_backend="ollama", llm_base_url="http://localhost:11434"
     )
 
     app.dependency_overrides[_get_config_service] = lambda: mock_service
@@ -294,7 +290,7 @@ async def test_get_config_401_unauthenticated() -> None:
     """GET /admin/platform-config returns 401 when unauthenticated."""
     app = FastAPI()
     # Set up app state so get_db and _get_config_service resolve successfully.
-    # require_user_id will raise 401 naturally because no middleware sets user_id.
+    # get_user_id will raise 401 naturally because no middleware sets user_id.
     app.state.db_session_factory = AsyncMock()
     app.state.redis = AsyncMock()
     app.include_router(router)
@@ -326,7 +322,7 @@ async def test_patch_config_requires_scope() -> None:
         response = await call_next(request)
         return response
 
-    app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+    app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
     # require_permission("configuration:write") will check the key's
     # permission list and find only ["project:read"] → 403.
     app.include_router(router)
