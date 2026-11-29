@@ -16,6 +16,8 @@ from arq import Retry
 
 from core.config import get_settings
 from core.db import get_async_session, init_db_engine
+from core.prom_client import get_shared_prom_client
+from core.webhook_security import assert_webhook_url_safe
 from models.webhook import WebhookDeliveryLog
 from services.worker.tasks.base import with_task_metrics
 
@@ -71,39 +73,53 @@ async def deliver_webhook(
     success = False
 
     try:
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-            resp = await client.post(
+        try:
+            assert_webhook_url_safe(endpoint_url)
+        except ValueError as exc:
+            # Stored URL edited out-of-band or DNS-rebound since create
+            # time — never retry a blocked target, log it as failed.
+            error = f"Blocked unsafe webhook URL: {exc}"
+            logger.warning(
+                "Webhook blocked (attempt %d): %s — %s",
+                attempt,
                 endpoint_url,
-                content=body,
-                headers=headers,
+                exc,
             )
-            status_code = resp.status_code
-            success = 200 <= status_code < 300
+            return
+        client = get_shared_prom_client()
+        resp = await client.post(
+            endpoint_url,
+            content=body,
+            headers=headers,
+            timeout=HTTP_TIMEOUT,
+        )
+        status_code = resp.status_code
+        success = 200 <= status_code < 300
 
-            if not success:
-                if 400 <= status_code < 500:
-                    # Client error — retrying won't help
-                    error = f"HTTP {status_code}: {resp.text[:200]}"
-                    logger.warning(
-                        "Webhook rejected by consumer (attempt %d): "
-                        "%s → %s %s",
-                        attempt,
-                        endpoint_url,
-                        status_code,
-                        resp.text[:100],
-                    )
-                elif status_code >= 500 and attempt < MAX_ATTEMPTS:
-                    # Server error — retry with backoff
-                    error = f"HTTP {status_code}"
-                    logger.warning(
-                        "Webhook server error (attempt %d): %s → %s",
-                        attempt,
-                        endpoint_url,
-                        status_code,
-                    )
-                    raise Retry(defer=2 ** (attempt - 1))
-                else:
-                    error = f"HTTP {status_code} (final)"
+        if not success:
+            if 400 <= status_code < 500:
+                # Client error — retrying won't help
+                error = f"HTTP {status_code}: {resp.text[:200]}"
+                logger.warning(
+                    "Webhook rejected by consumer (attempt %d): "
+                    "%s → %s %s",
+                    attempt,
+                    endpoint_url,
+                    status_code,
+                    resp.text[:100],
+                )
+            elif status_code >= 500 and attempt < MAX_ATTEMPTS:
+                # Server error — retry with backoff
+                error = f"HTTP {status_code}"
+                logger.warning(
+                    "Webhook server error (attempt %d): %s → %s",
+                    attempt,
+                    endpoint_url,
+                    status_code,
+                )
+                raise Retry(defer=2 ** (attempt - 1))
+            else:
+                error = f"HTTP {status_code} (final)"
 
     except httpx.TimeoutException as exc:
         error = f"Timeout: {exc}"

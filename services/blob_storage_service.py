@@ -31,18 +31,32 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-# Single source of truth for uploadable MIME types — mirrors the dispatch
-# table in workers/tasks/extract_blob_text.py::_dispatch_extraction. Types
-# the extractor cannot process are rejected at the upload boundary (422)
-# instead of becoming a silent no-op extraction job later.
+# ⚠️ BREAKING: svg/html/xml are rejected at the upload boundary — stored
+# blobs are served back to browsers and active content (scripts, external
+# entities) executes in the app origin. Only blob types the extractor
+# supports AND that are inert when rendered are accepted.
 _ALLOWED_UPLOAD_MIME_TYPES: frozenset[str] = frozenset(
     {
         "application/pdf",
         "application/msword",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "application/octet-stream",
+        "image/png",
+        "image/jpeg",
+        "text/plain",
     }
 )
+
+_DENIED_UPLOAD_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        "image/svg+xml",
+        "text/html",
+        "application/xhtml+xml",
+        "text/xml",
+        "application/xml",
+    }
+)
+"""Active-content types — never stored, even though some parse as text."""
 
 _UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 
@@ -88,13 +102,9 @@ def is_allowed_upload_mime(mime_type: str) -> bool:
     Returns:
         ``True`` if ``extract_blob_text`` supports the type.
     """
-    # Total by construction: _dispatch_extraction handles every text/* and
-    # image/* subtype via its prefix branches, so no subtype list is needed.
-    return (
-        mime_type in _ALLOWED_UPLOAD_MIME_TYPES
-        or mime_type.startswith("text/")
-        or mime_type.startswith("image/")
-    )
+    if mime_type in _DENIED_UPLOAD_MIME_TYPES or mime_type.endswith("+xml"):
+        return False
+    return mime_type in _ALLOWED_UPLOAD_MIME_TYPES
 
 
 async def read_upload_bounded(

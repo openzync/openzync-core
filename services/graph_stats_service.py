@@ -14,6 +14,7 @@ Every degraded path logs loudly.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -112,7 +113,9 @@ class GraphStatsService:
 
         Counts come from ``get_all_entities`` + Python-side ``len()``;
         the 24h window filters on parsed ``created_at`` (unparseable
-        timestamps count toward the total only).
+        timestamps count toward the total only). Per-project backend
+        calls fan out via ``asyncio.gather`` — the backend client is
+        pool-backed and concurrency-safe (no shared ``AsyncSession``).
         """
         if self._backend is None:
             logger.warning(
@@ -123,8 +126,10 @@ class GraphStatsService:
         cutoff = datetime.now(UTC) - timedelta(hours=24)
         total = 0
         recent = 0
-        for pid in project_ids:
-            entities = await self._backend.get_all_entities(user_id, pid)
+        all_entities = await asyncio.gather(
+            *(self._backend.get_all_entities(user_id, pid) for pid in project_ids)
+        )
+        for entities in all_entities:
             total += len(entities)
             recent += sum(
                 1
@@ -144,7 +149,9 @@ class GraphStatsService:
 
         Returns ``{date_iso: count}`` with date-only keys (``YYYY-MM-DD``).
         Entities with missing/unparseable ``created_at`` are skipped loudly
-        at debug level — they still count toward totals.
+        at debug level — they still count toward totals. Per-project
+        backend calls fan out via ``asyncio.gather`` (pool-backed,
+        concurrency-safe client — no shared ``AsyncSession``).
         """
         if self._backend is None:
             logger.warning(
@@ -154,8 +161,10 @@ class GraphStatsService:
             return {}
         per_day: dict[str, int] = {}
         skipped = 0
-        for pid in project_ids:
-            entities = await self._backend.get_all_entities(user_id, pid)
+        all_entities = await asyncio.gather(
+            *(self._backend.get_all_entities(user_id, pid) for pid in project_ids)
+        )
+        for entities in all_entities:
             for entity in entities:
                 ts = _parse_ts(entity.get("created_at"))
                 if ts is None:

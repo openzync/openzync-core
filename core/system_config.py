@@ -1,9 +1,9 @@
 """Platform system configuration — cache-first, DB-authoritative.
 
 Resolution order (mirrors ``core.platform_config``):
-1. Redis cache (key ``system_config``, TTL 5 min) — performance
-   optimisation only.  Cache failures are logged at ERROR but the request
-   continues to the DB.
+1. Redis cache (key ``system_config``, TTL 5 min).  Cache failures are
+   logged at ERROR and re-raised — a sick cache must not silently
+   serve stale reads or swallow writes.
 2. The platform root user's ``users.config_override`` (the authoritative
    store, looked up via ``UserRepository.get_platform_root``).  DB failures
    propagate as hard errors.
@@ -106,6 +106,7 @@ async def get_system_config(
                 extra={"request_id": _request_id()},
                 exc_info=True,
             )
+            raise
 
     # 2. Fetch from DB — the raw override may contain other keys; only
     #    the whitelist is read out of it, never the whole payload.
@@ -130,5 +131,6 @@ async def get_system_config(
                 extra={"request_id": _request_id()},
                 exc_info=True,
             )
+            raise
 
     return config

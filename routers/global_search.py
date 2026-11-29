@@ -68,6 +68,10 @@ async def global_search(
         A :class:`GlobalSearchResponse` with matching results and the
         original query string.
     """
-    service = GlobalSearchService(db, user_id)
+    service = GlobalSearchService(
+        db,
+        user_id,
+        session_factory=getattr(request.app.state, "db_session_factory", None),
+    )
     results = await service.search(query, limit=limit, sort=sort)
     return GlobalSearchResponse(results=results, query=query)

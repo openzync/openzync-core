@@ -32,6 +32,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import get_settings
+from core.prom_client import close_shared_prom_client, get_shared_prom_client
 from core.rls import rls_bypass
 from dependencies.auth import (
     require_permission,
@@ -77,20 +78,14 @@ def _get_admin_metrics_queries_service(
 
 
 # ── Shared Prometheus client ──────────────────────────────────────────────────
-# ⚠️ One module-level client reused by every Prom helper/targets call.
-# Per-call ``async with httpx.AsyncClient()`` opens a new connection pool per
-# query — under /metrics/batch (12 handlers, 4 hitting Prom) that is 4 pools
-# per request. Per-request timeouts still override the default below.
-
-_prom_client: httpx.AsyncClient | None = None
+# Single pooled client from core.prom_client, reused by every Prom
+# helper/targets call and MetricsService. Per-request timeouts still
+# override the default below via ``timeout=`` on each call.
 
 
 def _get_prom_client() -> httpx.AsyncClient:
     """Return the shared Prometheus HTTP client (lazy singleton)."""
-    global _prom_client
-    if _prom_client is None:
-        _prom_client = httpx.AsyncClient(timeout=10.0)
-    return _prom_client
+    return get_shared_prom_client()
 
 
 async def close_prom_client() -> None:
@@ -98,10 +93,7 @@ async def close_prom_client() -> None:
 
     Safe to call when the client was never created — a no-op in that case.
     """
-    global _prom_client
-    if _prom_client is not None:
-        await _prom_client.aclose()
-        _prom_client = None
+    await close_shared_prom_client()
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────

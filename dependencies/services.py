@@ -51,6 +51,7 @@ from repositories.instance_settings_repository import (
     InstanceSettingsRepository,
 )
 from repositories.organization_repository import OrganizationRepository
+from repositories.project_pin_repository import ProjectPinRepository
 from repositories.project_repository import ProjectRepository
 from repositories.session_repository import SessionRepository
 from repositories.user_repository import UserRepository
@@ -63,6 +64,8 @@ from services.invite_service import InviteService
 from services.instance_settings_service import InstanceSettingsService
 from services.memory_service import MemoryService
 from services.otp_service import OtpService
+from services.project_membership_service import ProjectMembershipService
+from services.project_service import ProjectService
 from services.quick_actions_service import QuickActionsService
 from services.session_service import SessionService
 from services.setup_service import SetupService
@@ -356,6 +359,50 @@ async def get_admin_invite_service(
         repo=UserRepository(db),
         auth_service=auth_service,
         email_service=EmailService(email_config),
+    )
+
+
+# ── Project ────────────────────────────────────────────────────────────────────
+
+
+async def get_project_service(
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ProjectService:
+    """Dependency that yields an initialised ProjectService.
+
+    Args:
+        db: Async DB session from dependency injection.
+
+    Returns:
+        An initialised ``ProjectService``.
+    """
+    return ProjectService(
+        repo=ProjectRepository(db), pin_repo=ProjectPinRepository(db)
+    )
+
+
+async def get_membership_service(
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+    invite_service: InviteService = Depends(get_invite_service),  # noqa: B008
+) -> ProjectMembershipService:
+    """Dependency that yields an initialised ProjectMembershipService.
+
+    Shares the request session across repos (FastAPI caches ``get_db``
+    per request), so the invite-row insert and the membership insert
+    commit atomically via ``get_db``.
+
+    Args:
+        db: Async DB session from dependency injection.
+        invite_service: Fully wired invite service.
+
+    Returns:
+        An initialised ``ProjectMembershipService``.
+    """
+    return ProjectMembershipService(
+        repo=ProjectRepository(db),
+        user_repo=UserRepository(db),
+        settings_repo=InstanceSettingsRepository(db),
+        invite_service=invite_service,
     )
 
 

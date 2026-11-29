@@ -12,6 +12,8 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy.exc import IntegrityError
+
 from core.enrichment_bits import (
     ENRICHMENT_CLASSIFICATION,
     ENRICHMENT_ENTITIES,
@@ -123,13 +125,20 @@ class SessionService:
                 f"Session '{external_id}' already exists in project {project_id}"
             )
 
-        session = await self._repo.create(
-            user_id=user_id,
-            project_id=project_id,
-            created_by=created_by,
-            external_id=external_id,
-            metadata=metadata,
-        )
+        try:
+            session = await self._repo.create(
+                user_id=user_id,
+                project_id=project_id,
+                created_by=created_by,
+                external_id=external_id,
+                metadata=metadata,
+            )
+        except IntegrityError as exc:
+            # Pre-check raced another insert — the uq_session_project_external
+            # constraint is the final guard. Surface as 409, not 500.
+            raise ConflictError(
+                f"Session '{external_id}' already exists in project {project_id}"
+            ) from exc
 
         logger.info(
             "session.created",
