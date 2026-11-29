@@ -650,6 +650,100 @@ class TestMemoryIngestion:
             )
 
 
+    # ═════════════════════════════════════════════════════════════════════════
+    # 12. SVG upload → 422 Unsupported MIME
+    # ═════════════════════════════════════════════════════════════════════════
+
+    @pytest.mark.asyncio
+    async def test_ingest_svg_blob_returns_422(
+        self,
+        isolated_auth_client: AsyncClient,
+        isolated_project_id: UUID,
+    ) -> None:
+        """POST with an ``image/svg+xml`` blob → 422 (active content denied)."""
+        session_resp = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/sessions",
+            json={"external_id": "svg_session"},
+        )
+        assert session_resp.status_code == 201
+
+        response = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/memory",
+            data={"data": json.dumps({
+                "session_id": "svg_session",
+                "messages": [{
+                    "role": "user",
+                    "content": "See attached",
+                    "blobs": [{
+                        "blob_id": 0,
+                        "mime_type": "image/svg+xml",
+                        "file_name": "evil.svg",
+                    }],
+                }],
+            })},
+            files={"blobs": ("evil.svg", b"<svg/>", "image/svg+xml")},
+        )
+        assert response.status_code == 422, (
+            f"Expected 422, got {response.status_code}: {response.text}"
+        )
+        assert "Unsupported upload MIME" in response.text
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # 13. text/plain upload passes the MIME boundary
+    # ═════════════════════════════════════════════════════════════════════════
+
+    @pytest.mark.asyncio
+    async def test_ingest_txt_blob_passes_mime(
+        self,
+        isolated_auth_client: AsyncClient,
+        isolated_project_id: UUID,
+    ) -> None:
+        """POST with a ``text/plain`` blob → 202 (inert type accepted).
+
+        S3 has no testcontainer, so the object-store write is stubbed at
+        the ``BlobStorage`` seam — the MIME boundary, DB rows, and 202
+        contract are all still exercised for real.
+        """
+        from unittest.mock import AsyncMock, patch
+
+        from core.blob_storage import BlobStorage
+
+        session_resp = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/sessions",
+            json={"external_id": "txt_session"},
+        )
+        assert session_resp.status_code == 201
+
+        with (
+            patch.object(
+                BlobStorage, "upload_stream", new=AsyncMock(return_value=None)
+            ),
+            patch.object(
+                BlobStorage, "upload", new=AsyncMock(return_value=None)
+            ),
+        ):
+            response = await isolated_auth_client.post(
+                f"/v1/projects/{isolated_project_id}/memory",
+                data={"data": json.dumps({
+                    "session_id": "txt_session",
+                    "messages": [{
+                        "role": "user",
+                        "content": "See attached",
+                        "blobs": [{
+                            "blob_id": 0,
+                            "mime_type": "text/plain",
+                            "file_name": "note.txt",
+                        }],
+                    }],
+                })},
+                files={"blobs": ("note.txt", b"hello world", "text/plain")},
+            )
+        assert response.status_code == 202, (
+            f"Expected 202, got {response.status_code}: {response.text}"
+        )
+        assert response.json()["blob_count"] == 1
+
+
 @pytest.mark.skip(reason="Needs per-test DB isolation — see TODO")
 class TestMemoryCrossTenant:
     """Cross-tenant isolation for memory ingestion."""

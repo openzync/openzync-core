@@ -160,3 +160,63 @@ class TestClassificationEndpoint:
                 f"Expected 403 for cross-tenant access, "
                 f"got {resp.status_code}: {resp.text}"
             )
+
+    @pytest.mark.asyncio
+    async def test_list_with_limit_returns_200(
+        self,
+        isolated_auth_client: AsyncClient,
+        isolated_superadmin_client: AsyncClient,
+        isolated_project_id: UUID,
+    ) -> None:
+        """GET classifications?limit=10 → 200 with paginated shape."""
+        user_resp = await isolated_superadmin_client.post(
+            "/v1/users",
+            json={"external_id": "limit_class_user"},
+        )
+        assert user_resp.status_code == 201
+
+        session_resp = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/sessions",
+            json={"external_id": "limit_class_session"},
+        )
+        assert session_resp.status_code == 201
+        session_id = session_resp.json()["id"]
+
+        resp = await isolated_auth_client.get(
+            f"/v1/projects/{isolated_project_id}/sessions/{session_id}/classifications",
+            params={"limit": 10},
+        )
+        assert resp.status_code == 200, (
+            f"Expected 200, got {resp.status_code}: {resp.text}"
+        )
+        body = resp.json()
+        assert "data" in body and "total" in body
+
+    @pytest.mark.asyncio
+    async def test_list_bad_sort_returns_422(
+        self,
+        isolated_auth_client: AsyncClient,
+        isolated_superadmin_client: AsyncClient,
+        isolated_project_id: UUID,
+    ) -> None:
+        """GET classifications?sort_by=bogus → 422 (sort whitelist)."""
+        user_resp = await isolated_superadmin_client.post(
+            "/v1/users",
+            json={"external_id": "sort_class_user"},
+        )
+        assert user_resp.status_code == 201
+
+        session_resp = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/sessions",
+            json={"external_id": "sort_class_session"},
+        )
+        assert session_resp.status_code == 201
+        session_id = session_resp.json()["id"]
+
+        resp = await isolated_auth_client.get(
+            f"/v1/projects/{isolated_project_id}/sessions/{session_id}/classifications",
+            params={"sort_by": "bogus"},
+        )
+        assert resp.status_code == 422, (
+            f"Expected 422, got {resp.status_code}: {resp.text}"
+        )

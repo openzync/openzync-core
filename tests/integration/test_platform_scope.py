@@ -332,3 +332,37 @@ class TestScopeRowVisibility:
             resp = await client.get("/v1/admin/stats")
         assert resp.status_code == 200, resp.text
         assert resp.json()["total_episodes"] == 3
+
+
+@pytest.mark.asyncio
+class TestMetricsWindowContract:
+    """Window validation + degraded-mode contract for the metrics reads."""
+
+    async def test_summary_200_degraded_without_prometheus(
+        self, isolated_admin_client: AsyncClient,
+    ) -> None:
+        """GET /metrics/summary → 200 ``degraded`` when Prometheus is down."""
+        resp = await isolated_admin_client.get("/metrics/summary")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["status"] == "degraded"
+
+    async def test_batch_happy_200(
+        self, isolated_admin_client: AsyncClient,
+    ) -> None:
+        """GET /metrics/batch?days=7 → 200 partial-OK envelope."""
+        resp = await isolated_admin_client.get(
+            "/metrics/batch", params={"days": 7}
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert "results" in body and "errors" in body and "meta" in body
+
+    async def test_batch_bad_window_422(
+        self, isolated_admin_client: AsyncClient,
+    ) -> None:
+        """GET /metrics/batch?days=5 → 422 (window must be 7/30/90)."""
+        resp = await isolated_admin_client.get(
+            "/metrics/batch", params={"days": 5}
+        )
+        assert resp.status_code == 422, f"Expected 422: {resp.text}"
