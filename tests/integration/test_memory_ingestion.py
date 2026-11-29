@@ -689,8 +689,158 @@ class TestMemoryIngestion:
         assert "Unsupported upload MIME" in response.text
 
     # ═════════════════════════════════════════════════════════════════════════
-    # 13. text/plain upload passes the MIME boundary
+    # 14. Dedup replay keeps a single episode
     # ═════════════════════════════════════════════════════════════════════════
+
+    @pytest.mark.asyncio
+    async def test_dedup_replay_keeps_single_episode(
+        self,
+        isolated_auth_client: AsyncClient,
+        isolated_superadmin_client: AsyncClient,
+        isolated_project_id: UUID,
+    ) -> None:
+        """Identical payloads with fresh keys → same job, one episode stored."""
+        user_resp = await isolated_superadmin_client.post(
+            "/v1/users",
+            json={"external_id": "dedup_count_user"},
+        )
+        assert user_resp.status_code == 201
+
+        session_resp = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/sessions",
+            json={"external_id": "dedup_count_session"},
+        )
+        assert session_resp.status_code == 201
+
+        payload = {
+            "external_id": "dedup_count_user",
+            "session_id": "dedup_count_session",
+            "messages": [{"role": "user", "content": "Count me once"}],
+        }
+        for key in ("dedup-count-1", "dedup-count-2"):
+            resp = await isolated_auth_client.post(
+                f"/v1/projects/{isolated_project_id}/memory",
+                headers={"Idempotency-Key": key},
+                data={"data": json.dumps(payload)},
+            )
+            assert resp.status_code == 202, resp.text
+        count = await _wait_for_session_message_count(
+            isolated_auth_client, isolated_project_id, "dedup_count_session", 1
+        )
+        assert count == 1, f"dedup replay must not duplicate episodes: {count}"
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # 15. Oversized idempotency key → 422
+    # ═════════════════════════════════════════════════════════════════════════
+
+    @pytest.mark.asyncio
+    async def test_oversized_idempotency_key_returns_422(
+        self,
+        isolated_auth_client: AsyncClient,
+        isolated_project_id: UUID,
+    ) -> None:
+        """Idempotency-Key over 255 chars → 422 at the boundary."""
+        session_resp = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/sessions",
+            json={"external_id": "long_key_session"},
+        )
+        assert session_resp.status_code == 201
+
+        response = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/memory",
+            headers={"Idempotency-Key": "k" * 256},
+            data={"data": json.dumps({
+                "session_id": "long_key_session",
+                "messages": [{"role": "user", "content": "Hello"}],
+            })},
+        )
+        assert response.status_code == 422, (
+            f"Expected 422, got {response.status_code}: {response.text}"
+        )
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # 16. PII redaction on the write path
+    # ═════════════════════════════════════════════════════════════════════════
+
+    @pytest.mark.asyncio
+    async def test_ingest_redacts_pii(
+        self,
+        isolated_auth_client: AsyncClient,
+        isolated_superadmin_client: AsyncClient,
+        isolated_project_id: UUID,
+    ) -> None:
+        """Email in content is redacted before the episode is stored."""
+        user_resp = await isolated_superadmin_client.post(
+            "/v1/users",
+            json={"external_id": "pii_user"},
+        )
+        assert user_resp.status_code == 201
+
+        session_resp = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/sessions",
+            json={"external_id": "pii_session"},
+        )
+        assert session_resp.status_code == 201
+
+        response = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/memory",
+            data={"data": json.dumps({
+                "external_id": "pii_user",
+                "session_id": "pii_session",
+                "messages": [{
+                    "role": "user",
+                    "content": "Contact me at jane.doe@example.com please",
+                }],
+            })},
+        )
+        assert response.status_code == 202, response.text
+
+        count = await _wait_for_session_message_count(
+            isolated_auth_client, isolated_project_id, "pii_session", 1
+        )
+        assert count == 1
+        sessions_resp = await isolated_auth_client.get(
+            f"/v1/projects/{isolated_project_id}/sessions?search=pii_session"
+        )
+        session_id = next(
+            s["id"] for s in sessions_resp.json()["data"]
+            if s["external_id"] == "pii_session"
+        )
+        msgs_resp = await isolated_auth_client.get(
+            f"/v1/projects/{isolated_project_id}/sessions/{session_id}/messages"
+        )
+        stored = msgs_resp.json()["data"][0]["content"]
+        assert "jane.doe@example.com" not in stored, f"PII leaked: {stored}"
+        assert "EMAIL" in stored, f"expected redaction label: {stored}"
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # 17. Accepted ingest exposes the job Location header
+    # ═════════════════════════════════════════════════════════════════════════
+
+    @pytest.mark.asyncio
+    async def test_ingest_sets_location_header(
+        self,
+        isolated_auth_client: AsyncClient,
+        isolated_project_id: UUID,
+    ) -> None:
+        """202 responses carry a Location header pointing at the job."""
+        session_resp = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/sessions",
+            json={"external_id": "location_session"},
+        )
+        assert session_resp.status_code == 201
+
+        response = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/memory",
+            data={"data": json.dumps({
+                "session_id": "location_session",
+                "messages": [{"role": "user", "content": "Track me"}],
+            })},
+        )
+        assert response.status_code == 202, response.text
+        location = response.headers.get("location", "")
+        assert str(isolated_project_id) in location, f"no job link: {location}"
+        assert "/jobs/" in location
 
     @pytest.mark.asyncio
     async def test_ingest_txt_blob_passes_mime(

@@ -220,3 +220,38 @@ class TestClassificationEndpoint:
         assert resp.status_code == 422, (
             f"Expected 422, got {resp.status_code}: {resp.text}"
         )
+
+    @pytest.mark.asyncio
+    async def test_cross_project_session_returns_404(
+        self,
+        isolated_admin_client: AsyncClient,
+        isolated_auth_client: AsyncClient,
+        isolated_superadmin_client: AsyncClient,
+        isolated_project_id: UUID,
+    ) -> None:
+        """Session from project A read via project B path → 404."""
+        user_resp = await isolated_superadmin_client.post(
+            "/v1/users",
+            json={"external_id": "xproj_class_user"},
+        )
+        assert user_resp.status_code == 201
+
+        session_resp = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/sessions",
+            json={"external_id": "xproj_class_session"},
+        )
+        assert session_resp.status_code == 201
+        session_id = session_resp.json()["id"]
+
+        other = await isolated_admin_client.post(
+            "/v1/projects", json={"name": "xproj-other"}
+        )
+        assert other.status_code == 201, other.text
+        other_id = other.json()["id"]
+
+        resp = await isolated_auth_client.get(
+            f"/v1/projects/{other_id}/sessions/{session_id}/classifications",
+        )
+        assert resp.status_code in (403, 404), (
+            f"Expected 403/404, got {resp.status_code}: {resp.text}"
+        )

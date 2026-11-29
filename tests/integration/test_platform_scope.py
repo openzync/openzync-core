@@ -366,3 +366,50 @@ class TestMetricsWindowContract:
             "/metrics/batch", params={"days": 5}
         )
         assert resp.status_code == 422, f"Expected 422: {resp.text}"
+
+    async def test_batch_missing_window_422(
+        self, isolated_admin_client: AsyncClient,
+    ) -> None:
+        """GET /metrics/batch with no window → 422 (days or from+to required)."""
+        resp = await isolated_admin_client.get("/metrics/batch")
+        assert resp.status_code == 422, f"Expected 422: {resp.text}"
+        assert "days" in resp.text
+
+    async def test_batch_meta_echoes_window(
+        self, isolated_admin_client: AsyncClient,
+    ) -> None:
+        """Batch meta echoes the requested window + partial flag."""
+        resp = await isolated_admin_client.get(
+            "/metrics/batch", params={"days": 7}
+        )
+        assert resp.status_code == 200, resp.text
+        meta = resp.json()["meta"]
+        assert meta["days"] == 7
+        assert meta["partial"] is True
+
+    async def test_batch_content_db_legs_ok_prom_degraded(
+        self, isolated_admin_client: AsyncClient,
+    ) -> None:
+        """Batch: DB legs return rows; Prometheus legs report bad_gateway."""
+        resp = await isolated_admin_client.get(
+            "/metrics/batch", params={"days": 7}
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert "episodes_per_day" in body["results"], body["results"].keys()
+        prom_errors = [
+            e for e in body["errors"] if e["code"] == "bad_gateway"
+        ]
+        assert prom_errors, f"prom legs must degrade loudly: {body['errors']}"
+        assert body["meta"]["partial"] is True
+
+    async def test_summary_degraded_keeps_db_counts(
+        self, isolated_admin_client: AsyncClient,
+    ) -> None:
+        """Degraded summary still serves DB-sourced totals."""
+        resp = await isolated_admin_client.get("/metrics/summary")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["status"] == "degraded"
+        assert "episodes" in body, body.keys()
+        assert "users_total" in body, body.keys()

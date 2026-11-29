@@ -76,3 +76,16 @@ class TestObservationsEndpoint:
         assert resp.status_code == 422, (
             f"Expected 422, got {resp.status_code}: {resp.text}"
         )
+
+    @pytest.mark.asyncio
+    async def test_unknown_project_returns_404(
+        self,
+        isolated_auth_client: AsyncClient,
+    ) -> None:
+        """GET /observations for a foreign project → 403/404."""
+        resp = await isolated_auth_client.get(
+            "/v1/projects/00000000-0000-0000-0000-000000000000/observations",
+        )
+        assert resp.status_code in (403, 404), (
+            f"Expected 403/404, got {resp.status_code}: {resp.text}"
+        )

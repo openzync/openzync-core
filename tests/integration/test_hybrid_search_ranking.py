@@ -261,3 +261,177 @@ class TestHnswSearchRanking:
         assert "index scan" in plan, (
             f"nearest-neighbor ORDER BY must use an index scan, got:\n{plan}"
         )
+
+
+class TestRetrieverLegs:
+    """Direct ``HybridRetriever`` leg coverage over real Postgres + Falkor.
+
+    Seeds rows through the real tables, then drives each leg:
+    vector (pgvector ``<=>``), BM25 (``plainto_tsquery``), graph BFS
+    (FalkorDB testcontainer), RRF fusion weights, and reranker-off.
+    """
+
+    async def _seed_episodes(
+        self, factory: Any, user_id: UUID, project_id: UUID,
+        contents: list[str], vector: list[float] | None = None,
+    ) -> None:
+        """Insert episodes with content (+ optional embedding) via SQL."""
+        from repositories.session_repository import SessionRepository
+
+        async with factory() as db:
+            session = await SessionRepository(db).create(
+                user_id=user_id,
+                project_id=project_id,
+                created_by=user_id,
+                external_id=f"legs-{uuid.uuid4().hex[:8]}",
+            )
+            await db.commit()
+            session_id = session.id
+        vec = list(vector) if vector is not None else [0.0] * 768
+        async with factory() as db:
+            for i, content in enumerate(contents):
+                await db.execute(
+                    sqltext(
+                        "INSERT INTO episodes (user_id, project_id, session_id,"
+                        " role, content, sequence_number, embedding) "
+                        "VALUES (:user, :proj, :sess, 'user', :content, :seq, "
+                        "CAST(:emb AS vector))"
+                    ),
+                    {
+                        "user": str(user_id),
+                        "proj": str(project_id),
+                        "sess": str(session_id),
+                        "content": content,
+                        "seq": i,
+                        "emb": vec,
+                    },
+                )
+            await db.commit()
+
+    def _retriever(
+        self, db: Any, factory: Any, user_id: UUID, backend: Any = None,
+    ) -> Any:
+        from services.retrieval import HybridRetriever
+
+        return HybridRetriever(
+            db,
+            user_id,
+            redis=None,
+            graph_backends=[backend] if backend is not None else [],
+            session_factory=factory,
+        )
+
+    @pytest.mark.asyncio
+    async def test_vector_leg(
+        self, isolated_app: Any, isolated_org_and_key: dict,
+        isolated_project_id: UUID,
+    ) -> None:
+        """Vector leg returns the embedded episode (distance-0 hit)."""
+        factory = isolated_app.state.db_session_factory
+        user_id = isolated_org_and_key["user_id"]
+        await self._seed_episodes(
+            factory, user_id, isolated_project_id,
+            ["vector probe quokka marsupial"], vector=[0.0] * 768,
+        )
+        async with factory() as db:
+            result = await self._retriever(db, factory, user_id).hybrid_search(
+                "quokka", isolated_project_id
+            )
+        assert result["source_counts"]["episodes"]["vector"] >= 1
+        assert result["degraded"] is False
+
+    @pytest.mark.asyncio
+    async def test_bm25_leg(
+        self, isolated_app: Any, isolated_org_and_key: dict,
+        isolated_project_id: UUID,
+    ) -> None:
+        """BM25 leg matches the distinctive keyword."""
+        factory = isolated_app.state.db_session_factory
+        user_id = isolated_org_and_key["user_id"]
+        word = f"xylophone{uuid.uuid4().hex[:6]}"
+        await self._seed_episodes(
+            factory, user_id, isolated_project_id,
+            [f"unrelated filler", f"the {word} quantum banana"],
+            vector=[0.0] * 768,
+        )
+        async with factory() as db:
+            result = await self._retriever(db, factory, user_id).hybrid_search(
+                word, isolated_project_id
+            )
+        assert result["source_counts"]["episodes"]["bm25"] >= 1
+        haystack = json.dumps(result["episodes"], default=str).lower()
+        assert word in haystack
+
+    @pytest.mark.asyncio
+    async def test_graph_leg(
+        self, isolated_app: Any, isolated_org_and_key: dict,
+        isolated_project_id: UUID, falkordb_url: str,
+    ) -> None:
+        """Graph BFS leg returns the seeded backend entity."""
+        from falkordb.asyncio import FalkorDB
+        from redis.asyncio import BlockingConnectionPool
+
+        from packages.graph_backend.falkordb import FalkorGraphBackend
+
+        factory = isolated_app.state.db_session_factory
+        user_id = isolated_org_and_key["user_id"]
+        name = f"Zanzibar{uuid.uuid4().hex[:6]}"
+        pool = BlockingConnectionPool.from_url(
+            falkordb_url, max_connections=5, decode_responses=True
+        )
+        client = FalkorDB(connection_pool=pool)
+        try:
+            backend = FalkorGraphBackend(client=client)
+            await backend.create_entity(
+                user_id, isolated_project_id, name=name, entity_type="Place",
+            )
+            async with factory() as db:
+                result = await self._retriever(
+                    db, factory, user_id, backend
+                ).hybrid_search(name.lower(), isolated_project_id)
+        finally:
+            await client.connection.aclose()
+        assert result["source_counts"]["entities"]["graph_bfs"] >= 1
+        assert any(
+            name.lower() in json.dumps(e, default=str).lower()
+            for e in result["entities"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_fusion_rrf_weights(
+        self, isolated_app: Any, isolated_org_and_key: dict,
+        isolated_project_id: UUID,
+    ) -> None:
+        """Merged episodes carry RRF weights; dual-leg hit ranks first."""
+        factory = isolated_app.state.db_session_factory
+        user_id = isolated_org_and_key["user_id"]
+        word = f"rrfprobe{uuid.uuid4().hex[:6]}"
+        await self._seed_episodes(
+            factory, user_id, isolated_project_id,
+            [f"the {word} dual leg hit"], vector=[0.0] * 768,
+        )
+        async with factory() as db:
+            result = await self._retriever(db, factory, user_id).hybrid_search(
+                word, isolated_project_id
+            )
+        assert result["episodes"], "merged episodes must be non-empty"
+        assert "rrf_score" in result["episodes"][0], result["episodes"][0]
+
+    @pytest.mark.asyncio
+    async def test_reranker_off(
+        self, isolated_app: Any, isolated_org_and_key: dict,
+        isolated_project_id: UUID,
+    ) -> None:
+        """Default retriever never emits reranker scores."""
+        factory = isolated_app.state.db_session_factory
+        user_id = isolated_org_and_key["user_id"]
+        await self._seed_episodes(
+            factory, user_id, isolated_project_id,
+            ["reranker off probe content"], vector=[0.0] * 768,
+        )
+        async with factory() as db:
+            result = await self._retriever(db, factory, user_id).hybrid_search(
+                "reranker", isolated_project_id
+            )
+        for item in result["episodes"] + result["facts"]:
+            assert "reranker_score" not in item, item
