@@ -239,6 +239,7 @@ markers = [
 ]
 
 [tool.coverage.run]
+parallel = true
 source = ["openzync"]
 omit = [
     "tests/*",

@@ -140,11 +140,11 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: pip install -r requirements.txt && pip install -e . --no-deps
-      - run: pytest tests/unit/ -v --timeout=30 --cov=core --cov=routers --cov=services --cov=repositories --cov=middleware --cov=dependencies --cov=workers --cov=packages --cov=schemas --cov=utils --cov-report=term --cov-report=xml --cov-fail-under=74
-      - uses: codecov/codecov-action@v4
+      - run: pytest tests/unit/ -v --timeout=30 --cov=core --cov=routers --cov=services --cov=repositories --cov=middleware --cov=dependencies --cov=workers --cov=packages --cov=schemas --cov=utils --cov-report=
+      - uses: actions/upload-artifact@v6
         with:
-          file: ./coverage.xml
-          fail_ci_if_error: false
+          name: coverage-unit
+          path: .coverage.*
 
   # ═════════════════════════════════════════════════════════════════════════════
   # COMBINED UNIT + INTEGRATION TESTS  (coverage gate on combined run)
@@ -198,13 +198,40 @@ jobs:
       - run: pip install -r requirements.txt && pip install -e . --no-deps
       - run: alembic upgrade head
       - run: |
-          pytest tests/unit/ tests/integration/ -v --timeout=60 \
+          pytest tests/integration/ -v --timeout=60 \
             --cov=core --cov=routers --cov=services --cov=repositories \
             --cov=middleware --cov=dependencies --cov=workers --cov=packages \
             --cov=schemas --cov=utils \
-            --cov-report=term --cov-report=xml \
-            --cov-fail-under=75 \
-            --ignore=tests/integration/test_enrichment_pipeline.py
+            --cov-report=
+      - uses: actions/upload-artifact@v6
+        with:
+          name: coverage-integration
+          path: .coverage.*
+
+  # ═════════════════════════════════════════════════════════════════════════════
+  # COVERAGE GATE (combined unit + integration)
+  # ═════════════════════════════════════════════════════════════════════════════
+  coverage:
+    runs-on: ubuntu-latest
+    needs: [test-unit, test-integration]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install coverage
+      - uses: actions/download-artifact@v6
+        with:
+          name: coverage-unit
+          path: .
+      - uses: actions/download-artifact@v6
+        with:
+          name: coverage-integration
+          path: .
+      - run: coverage combine
+      - run: coverage report --fail-under=75
+      - run: coverage xml
       - uses: codecov/codecov-action@v4
         with:
           file: ./coverage.xml
