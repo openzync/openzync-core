@@ -237,7 +237,7 @@ jobs:
           name: coverage-integration
           path: .
       - run: ls -la coverage-unit.dat* coverage-integration.dat*
-      - run: coverage combine coverage-unit.dat.* coverage-integration.dat.*
+      - run: coverage combine coverage-unit.dat* coverage-integration.dat*
       - run: coverage report --fail-under=75
       - run: coverage xml
       - uses: codecov/codecov-action@v4
