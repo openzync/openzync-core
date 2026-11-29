@@ -41,7 +41,7 @@ class TestSessionRepository:
             created_by=user_id,
         )
         await project_repo.add_member(
-            project_id=project.id, user_id=user_id, role="owner"
+            project_id=project.id, user_id=user_id, role="owner", status="active"
         )
         return user_id, project.id
 
