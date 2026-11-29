@@ -22,7 +22,7 @@ Usage::
     backend = dispatcher.resolve_and_create(platform_config, db, surreal=surreal)
 
     The default backend is ``"falkordb"`` (set in
-:class:`~schemas.platform_config.PlatformConfigBase`); ``"none"``
+:class:`~schemas.platform_config.PlatformConfigBase`); ``None`` (JSON null)
 disables the graph entirely. ``"postgres"`` was removed in v1.1.0
 and now returns HTTP 410 Gone.
 
@@ -110,7 +110,7 @@ class GraphBackendDispatcher:
         Steps:
 
         1. If ``platform_config`` is ``None`` or ``platform_config.graph_backend``
-           is not set or equals ``"none"`` → returns ``None`` (graph disabled).
+           is not set (``None``/empty) → returns ``None`` (graph disabled).
         2. Looks up the backend name in the registry.
         3. Creates a new instance with backend-specific kwargs.
 
@@ -143,7 +143,7 @@ class GraphBackendDispatcher:
         Raises:
             GoneError: If ``graph_backend`` is ``"postgres"`` (removed in v1.1.0).
             ValueError: If the backend name from ``platform_config`` is not
-                registered and is not ``"none"``.
+                registered.
         """
         backend_name = self._resolve_backend_name(platform_config)
         if backend_name is None:
@@ -287,12 +287,12 @@ class GraphBackendDispatcher:
         """Extract the backend name from platform config.
 
         Returns ``None`` when the graph is intentionally disabled
-        (config is ``None``, field is empty or ``"none"``).
+        (config is ``None`` or the field is empty/``None``).
         """
         if platform_config is None:
             return None
         backend_name = platform_config.graph_backend
-        if not backend_name or backend_name == "none":
+        if not backend_name:
             return None
         return backend_name
 

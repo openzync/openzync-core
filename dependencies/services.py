@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 from core.config import get_settings
 from core.email import EmailConfig
 from core.exceptions import GraphBackendUnavailableError
+from core.redis import get_redis_or_none
 from middleware.auth_throttle import AuthThrottle
 from packages.graph_backend.interface import GraphBackend
 from repositories.auth_repository import AuthRepository
@@ -126,7 +127,7 @@ async def get_user_service(
     Returns:
         An initialised ``UserService``.
     """
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     return UserService(
         repo=UserRepository(db), webhook_service=webhook, redis=redis
     )
@@ -148,7 +149,7 @@ async def get_user_summary_service(
     from core.arq import get_arq
 
     arq = get_arq()
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     return UserSummaryService(db=db, arq=arq, redis=redis)
 
 
@@ -171,7 +172,7 @@ async def get_admin_user_service(
     Returns:
         An initialised ``UserService`` on the bypass session.
     """
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     return UserService(
         repo=UserRepository(db), webhook_service=webhook, redis=redis
     )
@@ -220,7 +221,7 @@ async def get_auth_service(
     Returns:
         An initialised ``AuthService`` with email verification support.
     """
-    redis_client = getattr(request.app.state, "redis", None)
+    redis_client = get_redis_or_none(request)
     if redis_client is None:
         raise RuntimeError(
             "Redis client not found on app.state. "
@@ -481,7 +482,7 @@ async def get_user_config_service(
     Returns:
         An initialised ``UserConfigService``.
     """
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     return UserConfigService(
         user_repo=UserRepository(db),
         redis=redis,
@@ -506,7 +507,7 @@ async def get_fact_service(
     supersession; resolution failures are downgraded to warnings inside
     the service and never fail the ingest.
     """
-    redis_client = getattr(request.app.state, "redis", None)
+    redis_client = get_redis_or_none(request)
     return FactService(
         db=db,
         redis_client=redis_client,
@@ -549,7 +550,7 @@ def _make_graph_backend_resolver(
             request.app.state, "surreal_connection_pool", None
         ),
         "falkordb_client": getattr(request.app.state, "falkordb_client", None),
-        "redis": getattr(request.app.state, "redis", None),
+        "redis": get_redis_or_none(request),
     }
 
     async def _resolve(user_id: UUID) -> GraphBackend | None:
@@ -571,7 +572,7 @@ async def get_memory_service(
     Wires up all repositories and Redis with the request-scoped DB session.
     The Redis client is read from ``request.app.state.redis``.
     """
-    redis_client = getattr(request.app.state, "redis", None)
+    redis_client = get_redis_or_none(request)
     if redis_client is None:
         raise RuntimeError(
             "Redis client not found on app.state. "
@@ -694,7 +695,7 @@ async def get_auth_throttle(
     Reads the Redis client from ``request.app.state.redis`` and applies
     the system-level rate-limit settings for IP-based throttling.
     """
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     if redis is None:
         raise RuntimeError(
             "Redis client not found on app.state. "
@@ -721,7 +722,7 @@ async def get_quick_actions_service(
     context-aware action generation, plus the DB session and Redis client
     for canonical per-user config resolution (cache-first).
     """
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     return QuickActionsService(
         project_repo=ProjectRepository(db),
         user_repo=UserRepository(db),

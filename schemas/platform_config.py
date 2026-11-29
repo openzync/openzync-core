@@ -21,6 +21,8 @@ if TYPE_CHECKING:  # pragma: no cover — typing only, avoids a core import
 logger = logging.getLogger(__name__)
 
 LlmBackend = Literal["ollama", "openai", "openai_like", "azure", "anthropic"]
+GraphBackendLiteral = Literal["falkordb", "surrealdb"]
+GraphSearchType = Literal["hybrid", "bm25", "vector"]
 
 # ⚠️ BREAKING: ``EmbeddingBackend`` was removed. Embeddings are produced by a
 # single local ONNX model (``core.embeddings``) with no provider routing, so
@@ -284,14 +286,13 @@ class PlatformConfigBase(BaseModel):
     # next write.
 
     # ── Graph ──────────────────────────────────────────────────────────────
-    graph_backend: str | None = Field(
+    graph_backend: GraphBackendLiteral | None = Field(
         default="falkordb",
-        description="Graph backend (falkordb, surrealdb, none). Defaults to "
-        "falkordb — FalkorDB is the default graph engine. "
-        "'postgres' was removed in v1.1.0 (410 Gone). "
-        "'none' disables the graph.",
+        description="Graph backend (falkordb, surrealdb, null disables). "
+        "Defaults to falkordb — FalkorDB is the default graph engine. "
+        "Null disables the graph.",
     )
-    graph_search_type: str | None = Field(
+    graph_search_type: GraphSearchType | None = Field(
         default=None,
         description="Graph search algorithm (hybrid, bm25, vector).",
     )
@@ -461,7 +462,9 @@ class UpdatePlatformConfigRequest(BaseModel):
 
     Same shape as ``PlatformConfigBase`` — every field is optional, only provided
     fields are updated.  Set a field to ``null`` to remove it (the caller
-    will receive ``None`` for that field on the next read).
+    will receive ``None`` for that field on the next read) — except
+    ``graph_backend``, where ``null`` persists as disabled (stored ``None``,
+    read back as ``None``) instead of removing the key.
 
     ⚠️ BREAKING: unified LLM names only (``llm_api_key``, ``llm_base_url``
     (also the Azure endpoint URL), ``azure_deployment``).  Legacy provider keys
@@ -507,12 +510,11 @@ class UpdatePlatformConfigRequest(BaseModel):
     prompt_caching: PromptCachingPlatformConfig | None = None
     # ⚠️ BREAKING: embedding_* fields removed — see the note on
     # ``PlatformConfigBase``. Embedding settings now live in no config surface at all.
-    graph_backend: str | None = Field(
+    graph_backend: GraphBackendLiteral | None = Field(
         default=None,
-        description="Graph backend (falkordb, surrealdb, none). "
-        "`postgres` was removed in v1.1.0 (410 Gone) — hard-rejected on write.",
+        description="Graph backend (falkordb, surrealdb, null disables).",
     )
-    graph_search_type: str | None = None
+    graph_search_type: GraphSearchType | None = None
     graph_max_traversal_depth: int | None = Field(default=None, ge=1, le=10)
     # ⚠️ BREAKING: per-user graph connection details removed (see the note
     # on ``PlatformConfigBase``) — unknown fields are rejected (422),
@@ -520,20 +522,6 @@ class UpdatePlatformConfigRequest(BaseModel):
     # silently doing nothing.
 
     model_config = {"extra": "forbid"}
-
-    @field_validator("graph_backend", mode="before")
-    @classmethod
-    def _reject_postgres(cls, v: str | None) -> str | None:
-        """Hard-reject `postgres` — removed in v1.1.0, returns 410 Gone."""
-        if v == "postgres":
-            # Plain ValueError (never GoneError): pydantic wraps it as a
-            # field error and the RequestValidationError handler in
-            # core/exceptions.py maps this message to a 410 problem JSON.
-            raise ValueError(
-                "PostgreSQL graph backend deprecated — gone, removed in v1.1.0. "
-                "Migrate to `falkordb` (410)."
-            )
-        return v
 
     context_cache_ttl: int | None = Field(default=None, ge=1)
     audit_log_response_body: bool | None = None

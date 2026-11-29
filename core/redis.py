@@ -30,7 +30,7 @@ from __future__ import annotations
 import logging
 
 import redis.asyncio as aioredis
-from fastapi import Request
+from fastapi import FastAPI, Request
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +69,30 @@ async def close_redis(client: aioredis.Redis) -> None:
     await client.aclose()
 
 
+def get_redis_or_none(source: Request | FastAPI | None) -> aioredis.Redis | None:
+    """Return the Redis client from app state, or ``None`` when unavailable.
+
+    Fail-open helper: accepts a :class:`Request` (reads
+    ``request.app.state.redis``) or a :class:`FastAPI` app (reads
+    ``app.state.redis``). Returns ``None`` for ``None`` or whenever any hop
+    is missing — never raises. Use :func:`get_redis` when a missing client
+    is a hard error.
+
+    Args:
+        source: A FastAPI request, the app itself, or ``None``.
+
+    Returns:
+        The async Redis client, or ``None`` when absent.
+    """
+    if source is None:
+        return None
+    app = getattr(source, "app", None)
+    state = getattr(app if app is not None else source, "state", None)
+    if state is None:
+        return None
+    return getattr(state, "redis", None)
+
+
 async def get_redis(request: Request) -> aioredis.Redis:
     """FastAPI dependency that yields an async Redis client.
 
@@ -86,7 +110,7 @@ async def get_redis(request: Request) -> aioredis.Redis:
     Raises:
         RuntimeError: If the client is not available on ``app.state``.
     """
-    client: aioredis.Redis | None = getattr(request.app.state, "redis", None)
+    client = get_redis_or_none(request)
     if client is None:
         raise RuntimeError(
             "Redis client not found on app.state. "

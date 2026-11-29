@@ -8,6 +8,7 @@ through ``services.usage_service``.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 from uuid import UUID
@@ -18,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.rls import rls_bypass
 from core.sorting import SortSpec
-from dependencies.auth import require_user, resolve_platform_scope
+from dependencies.auth import get_user_id, resolve_platform_scope
 from dependencies.db import get_db
 from schemas.llm_usage import (
     LlmUsageDailyBucket,
@@ -108,7 +109,7 @@ async def list_llm_usage(
     sort_dir: Literal["asc", "desc"] = Query(default="desc"),
     group_by: Literal["day"] | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(get_user_id),
 ) -> LLMUsageListResponse | LLMUsageDailyListResponse:
     """List metering rows with a window summary.
 
@@ -129,8 +130,9 @@ async def list_llm_usage(
         limit: Max rows per page (1-500). Paginates day buckets when grouped.
         offset: Pagination offset.
         sort_by: Sort key (``created_at``, ``duration_ms``, ``model``,
-            ``total_tokens``). Ignored when ``group_by=day`` (fixed date DESC).
-        sort_dir: Sort direction.
+            ``total_tokens``). Ignored when ``group_by=day`` (buckets
+            order by date; ``sort_dir`` still honored).
+        sort_dir: Sort direction (rows and ``group_by=day`` buckets).
         group_by: ``None`` for metering rows (default); ``"day"`` for sparse
             per-day buckets. Any other value is rejected with 422.
         db: Async database session.
@@ -142,16 +144,15 @@ async def list_llm_usage(
         # ⚠️ BREAKING (grouped only): total=data day-bucket count, not call count.
     """
     effective, sitewide = await resolve_platform_scope(
-        request, db, UUID(user_id), target_user_id, project_id
+        request, db, target_user_id, project_id
     )
     start, end_exclusive = _resolve_window(days, from_date, to_date)
-    org_uuid = effective
 
     async def _build() -> LLMUsageListResponse | LLMUsageDailyListResponse:
         if group_by == "day":
             buckets, day_total = await list_usage_daily(
                 db,
-                user_id=org_uuid,
+                user_id=effective,
                 start=start,
                 end=end_exclusive,
                 project_id=project_id,
@@ -160,10 +161,11 @@ async def list_llm_usage(
                 limit=limit,
                 offset=offset,
                 sitewide=sitewide,
+                sort_dir=sort_dir,
             )
             summary = await summarize_usage(
                 db,
-                user_id=org_uuid,
+                user_id=effective,
                 start=start,
                 end=end_exclusive,
                 project_id=project_id,
@@ -195,7 +197,7 @@ async def list_llm_usage(
 
         rows, total = await list_usage(
             db,
-            user_id=org_uuid,
+            user_id=effective,
             start=start,
             end=end_exclusive,
             project_id=project_id,
@@ -208,7 +210,7 @@ async def list_llm_usage(
         )
         summary = await summarize_usage(
             db,
-            user_id=org_uuid,
+            user_id=effective,
             start=start,
             end=end_exclusive,
             project_id=project_id,
@@ -229,7 +231,8 @@ async def list_llm_usage(
             ),
         )
 
-    if effective != UUID(user_id) or sitewide:
-        async with rls_bypass(db):
-            return await _build()
-    return await _build()
+    ctx = (
+        rls_bypass(db) if (effective != UUID(user_id) or sitewide) else nullcontext()
+    )
+    async with ctx:
+        return await _build()

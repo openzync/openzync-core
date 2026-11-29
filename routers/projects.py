@@ -26,9 +26,8 @@ from core.audit import audit_action
 from core.exceptions import AuthenticationError
 from dependencies.auth import (
     _check_permission,
-    _ensure_admin,
+    get_user_id,
     require_permission,
-    require_user_id,
 )
 from dependencies.db import get_db
 from dependencies.project_auth import require_project_membership
@@ -145,7 +144,7 @@ async def get_project(
     project_id: UUID = Path(...),
     request: Request = None,
     service: ProjectService = Depends(get_project_service),
-    user_id: str = Depends(require_user_id),
+    user_id: str = Depends(get_user_id),
 ) -> ProjectResponse:
     """Get a single project by ID."""
     return await service.get_project(
@@ -171,7 +170,7 @@ async def update_project(
     project_id: UUID = Path(...),
     request: Request = None,
     service: ProjectService = Depends(get_project_service),
-    user_id: str = Depends(require_user_id),
+    user_id: str = Depends(get_user_id),
 ) -> ProjectResponse:
     """Update project name and/or description.
 
@@ -200,7 +199,7 @@ async def archive_project(
     project_id: UUID = Path(...),
     request: Request = None,
     service: ProjectService = Depends(get_project_service),
-    user_id: str = Depends(require_user_id),
+    user_id: str = Depends(get_user_id),
 ) -> Response:
     """Archive a project (soft-delete, preserves all data).
 
@@ -231,7 +230,7 @@ async def unarchive_project(
     project_id: UUID = Path(...),
     request: Request = None,
     service: ProjectService = Depends(get_project_service),
-    user_id: str = Depends(require_user_id),
+    user_id: str = Depends(get_user_id),
 ) -> ProjectResponse:
     """Restore an archived project.
 
@@ -321,7 +320,7 @@ async def add_member(
     payload: AddMemberRequest,
     project_id: UUID = Path(...),
     service: ProjectMembershipService = Depends(get_membership_service),
-    user_id: str = Depends(require_user_id),
+    user_id: str = Depends(get_user_id),
 ) -> ProjectMemberResponse:
     """Invite a user to a project by email (always ``pending``).
 
@@ -364,7 +363,7 @@ async def list_members(
         description="Sort direction (default asc).",
     ),
     service: ProjectService = Depends(get_project_service),
-    user_id: str = Depends(require_user_id),
+    user_id: str = Depends(get_user_id),
     db: AsyncSession = Depends(get_db),
 ) -> list[ProjectMemberResponse]:
     """List all members of a project (``pending`` invites included).
@@ -374,7 +373,7 @@ async def list_members(
     self per the users RLS policy).
     """
     try:
-        await _check_permission(request, user_id, db, "project:manage")
+        await _check_permission(request, db, "project:manage")
         can_see_profiles = True
     except HTTPException as exc:
         if exc.status_code != status.HTTP_403_FORBIDDEN:
@@ -390,12 +389,12 @@ async def list_members(
 async def _resolve_is_admin(
     request: Request, user_id: str, db: AsyncSession
 ) -> bool:
-    """Return whether the caller is a DB-verified platform admin.
+    """Return whether the caller holds the explicit ``members:write`` grant.
 
-    Only 403 (non-admin) is absorbed; anything else fails closed.
+    Only 403 (no grant) is absorbed; anything else fails closed.
     """
     try:
-        await _ensure_admin(request, user_id, db)
+        await _check_permission(request, db, "members:write")
     except HTTPException as exc:
         if exc.status_code != status.HTTP_403_FORBIDDEN:
             raise
@@ -413,13 +412,13 @@ async def approve_member(
     project_id: UUID = Path(...),
     payload: MemberApprovalRequest | None = None,
     service: ProjectMembershipService = Depends(get_membership_service),
-    user_id: str = Depends(require_user_id),
+    user_id: str = Depends(get_user_id),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectMemberResponse:
     """Approve a pending invite, activating the membership.
 
     Only the invitee (``user_id`` omitted or equal to the caller) or a
-    platform admin may approve. No project-membership gate here — a
+    ``members:write`` holder may approve. No project-membership gate here — a
     pending invitee is not an active member yet.
 
     Already-active memberships reject with 422 ``already_member``.
@@ -444,13 +443,13 @@ async def reject_member(
     project_id: UUID = Path(...),
     payload: MemberApprovalRequest | None = None,
     service: ProjectMembershipService = Depends(get_membership_service),
-    user_id: str = Depends(require_user_id),
+    user_id: str = Depends(get_user_id),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Reject a pending invite, deleting the membership row.
 
     Only the invitee (``user_id`` omitted or equal to the caller) or a
-    platform admin may reject. Active memberships reject with 422 —
+    ``members:write`` holder may reject. Active memberships reject with 422 —
     remove them via ``DELETE`` instead.
     """
     target = payload.user_id if payload and payload.user_id is not None else UUID(user_id)

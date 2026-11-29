@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.audit import audit_action
-from dependencies.auth import get_current_user_id, require_permission
+from dependencies.auth import get_user_id, require_permission
 from dependencies.db import get_db
 from dependencies.project_auth import require_project_membership
 from dependencies.services import get_fact_service
@@ -81,7 +81,7 @@ async def ingest_facts(
     service: FactService = Depends(get_fact_service),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:write")),
-    created_by: UUID = Depends(get_current_user_id),
+    created_by: str = Depends(get_user_id),
 ) -> FactBatchResponse:
     """Ingest a batch of fact triples into a project's knowledge graph.
 
@@ -96,7 +96,7 @@ async def ingest_facts(
     return await service.ingest_facts(
         user_id=user_id,
         project_id=project_id,
-        created_by=created_by,
+        created_by=UUID(created_by),
         facts=payload.facts,
         session_external_id=payload.session_id,
     )

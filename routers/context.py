@@ -22,6 +22,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.exceptions import GraphBackendUnavailableError
+from core.redis import get_redis_or_none
 from dependencies.auth import require_permission
 from dependencies.db import get_db
 from dependencies.platform_config import get_platform_config
@@ -133,7 +134,7 @@ async def get_context(
         as_of = as_of.replace(tzinfo=UTC)
 
     # ── Assemble context ────────────────────────────────────────────────
-    redis = getattr(request.app.state, "redis", None) if request else None
+    redis = get_redis_or_none(request)
     dispatcher = request.app.state.graph_backend_dispatcher
 
     # Connect to SurrealDB only when the user explicitly configures it.

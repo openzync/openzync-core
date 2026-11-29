@@ -20,7 +20,7 @@ import json
 import logging
 from typing import TYPE_CHECKING
 
-from repositories.user_repository import UserRepository
+from repositories.auth_repository import AuthRepository
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -66,9 +66,9 @@ ALL_PERMISSIONS: frozenset[str] = frozenset(
 )
 """The full permission vocabulary shared by users and API keys.
 
-An empty permission array is a wildcard — the ``admin`` role grants
-everything.  ``member`` roles carry an explicit subset (seeded to
-MEMBER_DEFAULT_PERMISSIONS (no members:*, no platform:*) for new users).
+Explicit grants only — role is label-only.  Users carry an explicit
+subset (seeded to MEMBER_DEFAULT_PERMISSIONS (no members:*, no
+platform:*) for new users); an empty set grants nothing.
 """
 
 MEMBER_DEFAULT_PERMISSIONS: tuple[str, ...] = tuple(
@@ -81,8 +81,8 @@ MEMBER_DEFAULT_PERMISSIONS: tuple[str, ...] = tuple(
 """Default permission set seeded for ``member``-role users.
 
 New users do NOT receive ``members:*`` or ``platform:*`` by default —
-an admin grants ``members:read``/``members:write``/``platform:manage``
-explicitly.  A tuple (not a set) so the seeding sites' ``list(...)``
+a ``members:write`` holder grants ``members:read``/``members:write``/
+``platform:manage`` explicitly.  A tuple (not a set) so the seeding sites' ``list(...)``
 yields a deterministic, canonical order.
 """
 
@@ -174,7 +174,7 @@ async def get_user_role(
         )
 
     try:
-        user = await UserRepository(db).get_by_uuid(user_id)
+        user = await AuthRepository(db).get_user_by_id(user_id, bypass_rls=False)
     except Exception:
         logger.error(
             "rbac.role_db_lookup_failed",
@@ -183,7 +183,7 @@ async def get_user_role(
         )
         return "member"
 
-    if user is None or not user.is_active or user.is_deleted:
+    if user is None:
         return "member"
 
     role = user.role if user.role is not None else "member"
@@ -259,7 +259,7 @@ async def get_effective_permissions(
         )
 
     try:
-        user = await UserRepository(db).get_by_uuid(user_id)
+        user = await AuthRepository(db).get_user_by_id(user_id, bypass_rls=False)
     except Exception:
         logger.error(
             "rbac.perms_db_lookup_failed",
@@ -268,7 +268,7 @@ async def get_effective_permissions(
         )
         return frozenset()
 
-    if user is None or not user.is_active or user.is_deleted:
+    if user is None:
         return frozenset()
 
     permissions = frozenset(user.permissions or [])
@@ -285,33 +285,6 @@ async def get_effective_permissions(
             exc_info=True,
         )
     return permissions
-
-
-async def has_platform_manage(
-    redis: Redis,
-    db: AsyncSession,
-    user_id: UUID,
-) -> bool:
-    """True when the user sees platform-wide aggregates.
-
-    The ``admin`` role is wildcard (implicitly holds everything);
-    any other role must carry the explicit ``"platform:manage"``
-    grant.  Fail-closed: any lookup degrading to ``member``/empty
-    denies, mirroring :func:`require_permission`.
-
-    Args:
-        redis: Async Redis client (from ``request.app.state.redis``).
-        db: Request-scoped async DB session.
-        user_id: The user's UUID.
-
-    Returns:
-        ``True`` for admins and ``platform:manage`` holders.
-    """
-    if await get_user_role(redis, db, user_id) == "admin":
-        return True
-    return "platform:manage" in await get_effective_permissions(
-        redis, db, user_id
-    )
 
 
 async def invalidate_permissions(redis: Redis, user_id: UUID) -> None:
@@ -368,7 +341,7 @@ async def get_must_change_password(
         )
 
     try:
-        user = await UserRepository(db).get_by_uuid(user_id)
+        user = await AuthRepository(db).get_user_by_id(user_id, bypass_rls=False)
     except Exception:
         logger.error(
             "rbac.pwd_flag_db_lookup_failed",
@@ -377,7 +350,7 @@ async def get_must_change_password(
         )
         return True
 
-    if user is None or not user.is_active or user.is_deleted:
+    if user is None:
         return True
 
     try:

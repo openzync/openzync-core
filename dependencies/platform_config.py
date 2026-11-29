@@ -19,14 +19,15 @@ from uuid import UUID
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from dependencies.auth import require_user_id
+from core.redis import get_redis_or_none
+from dependencies.auth import get_user_id
 from dependencies.db import get_db
 
 
 async def get_platform_config(
     request: Request,
     db: AsyncSession = Depends(get_db),
-    user_id: str = Depends(require_user_id),
+    user_id: str = Depends(get_user_id),
 ) -> PlatformConfigBase:
     """FastAPI dependency that yields the stored platform config for the current user.
 
@@ -46,6 +47,6 @@ async def get_platform_config(
     from core.platform_config import get_platform_config as _get_platform_config  # noqa: PLC0415
     from schemas.platform_config import PlatformConfigBase  # noqa: PLC0415
 
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     config: PlatformConfigBase = await _get_platform_config(UUID(user_id), redis=redis, db=db)
     return config

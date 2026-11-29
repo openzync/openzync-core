@@ -186,8 +186,9 @@ class LLMUsageRepository:
         model: str | None = None,
         limit: int = 365,
         offset: int = 0,
+        sort_dir: str = "desc",
     ) -> tuple[list[DailyUsageBucket], int]:
-        """Aggregate metering rows into sparse UTC-day buckets, newest first.
+        """Aggregate metering rows into sparse UTC-day buckets.
 
         Same WHERE filters as :meth:`list_paginated`, grouped server-side
         by UTC day. Sparse only — days without calls produce no bucket.
@@ -201,6 +202,8 @@ class LLMUsageRepository:
             model: Exact-match filter on model identifier.
             limit: Max day buckets per page.
             offset: Pagination offset over day buckets.
+            sort_dir: Bucket date direction (``"asc"``/``"desc"``);
+                ``sort_by`` is N/A for buckets. Fail-closed to DESC.
 
         Returns:
             Tuple of (buckets, day_count).
@@ -225,6 +228,7 @@ class LLMUsageRepository:
         )
         total: int = total_result.scalar() or 0
 
+        direction = text("date ASC") if sort_dir == "asc" else text("date DESC")
         query = (
             select(
                 day,
@@ -233,7 +237,7 @@ class LLMUsageRepository:
             )
             .where(*conditions)
             .group_by(text("date"))
-            .order_by(text("date DESC"))
+            .order_by(direction)
             .limit(limit)
             .offset(offset)
         )
@@ -378,8 +382,14 @@ class LLMUsageRepository:
         model: str | None = None,
         limit: int = 365,
         offset: int = 0,
+        sort_dir: str = "desc",
     ) -> tuple[list[DailyUsageBucket], int]:
-        """Aggregate metering rows across all users into UTC-day buckets."""
+        """Aggregate metering rows across all users into UTC-day buckets.
+
+        Args:
+            sort_dir: Bucket date direction (``"asc"``/``"desc"``);
+                ``sort_by`` is N/A for buckets. Fail-closed to DESC.
+        """
         day = func.date_trunc(
             "day", LLMUsage.created_at.op("AT TIME ZONE")("UTC")
         ).label("date")
@@ -392,6 +402,7 @@ class LLMUsageRepository:
         )
         total: int = total_result.scalar() or 0
 
+        direction = text("date ASC") if sort_dir == "asc" else text("date DESC")
         query = (
             select(
                 day,
@@ -400,7 +411,7 @@ class LLMUsageRepository:
             )
             .where(*conditions)
             .group_by(text("date"))
-            .order_by(text("date DESC"))
+            .order_by(direction)
             .limit(limit)
             .offset(offset)
         )

@@ -25,10 +25,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator
+from uuid import UUID
 
+from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import Request
 
+from core.rbac import get_effective_permissions
+from core.redis import get_redis_or_none
 from core.rls import (
     init_context,
     release_tenant_context,
@@ -123,18 +127,18 @@ async def get_db(request: Request) -> AsyncGenerator[AsyncSession, None]:
 async def get_db_admin(
     request: Request,
 ) -> AsyncGenerator[AsyncSession, None]:
-    """FastAPI dependency providing an RLS-bypass session for admins.
+    """FastAPI dependency providing an RLS-bypass session for grant holders.
 
     Same contract as :func:`get_db` (session from ``app.state.db_session_factory``)
     but with ``app.bypass_rls = 'true'`` and ``app.user_id`` set to the
-    admin's own UUID — ownership checks pass for the admin's own rows
+    holder's own UUID — ownership checks pass for the holder's own rows
     while the bypass covers the rest.
 
-    **The bypass is granted only after a DB-verified admin check**
-    (:func:`dependencies.auth._ensure_admin`).  Fail-closed: if the
-    check raises (non-admin, Redis/DB error), no
-    session is yielded and the bypass is never set.  Never enable the
-    bypass from the JWT alone.
+    **The bypass is granted only after an explicit ``platform:manage``
+    grant check** (``core.rbac.get_effective_permissions`` — role is
+    label-only).  Fail-closed: if the check raises (no grant, Redis/DB
+    error), no session is yielded and the bypass is never set.  Never
+    enable the bypass from the JWT alone.
 
     The bypass is bound **transaction-locally** (``core.rls``), so it is
     discarded by any commit, including a mid-request one.  The session is
@@ -143,21 +147,18 @@ async def get_db_admin(
     commit, so the bypass survives a mid-request commit and cannot
     outlive the transaction.
 
-    Use in the admin-gated routers (``routers/admin_system.py``,
+    Use in the permission-gated admin routers (``routers/admin_system.py``,
     ``routers/users.py`` member writes, ``routers/admin_invites.py``).
 
     Yields:
-        An :class:`AsyncSession` with RLS bypassed for the platform admin.
+        An :class:`AsyncSession` with RLS bypassed for the
+        ``platform:manage`` holder.
 
     Raises:
         RuntimeError: If ``db_session_factory`` has not been set on
             ``app.state``.
-        HTTPException: 401/403 from the admin verification.
+        HTTPException: 401/403 from the grant verification.
     """
-    # Lazy import — dependencies/auth.py imports get_db from this module at
-    # module level; importing back here at module level would be circular.
-    from dependencies.auth import _ensure_admin
-
     factory: async_sessionmaker[AsyncSession] | None = getattr(
         request.app.state, "db_session_factory", None
     )
@@ -168,20 +169,46 @@ async def get_db_admin(
             "app.state.db_session_factory = get_async_session(engine)."
         )
 
-    user_id: str | None = getattr(request.state, "user_id", None)
-    if user_id is None:
-        raise RuntimeError(
-            "get_db_admin requires an authenticated JWT session — "
-            "user_id must be present on request.state."
-        )
+    from dependencies.auth import get_user_id
 
-    # ── 1. Verify admin (DB-verified role) on a clean session
+    user_id = await get_user_id(request)
+
+    # ── 1. Verify the explicit grant on a clean session
     async with factory() as verify_session:
-        # Same non-bypass RLS context as get_db: the role lookup must run
-        # under the user's own row visibility.
+        # Same non-bypass RLS context as get_db: the permission lookup
+        # must run under the user's own row visibility.
         try:
             await init_context(verify_session, user_id)
-            await _ensure_admin(request, user_id, verify_session)
+            redis = get_redis_or_none(request)
+            if redis is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={
+                        "type": "https://errors.openzync.tech/service_unavailable",
+                        "title": "Service Unavailable",
+                        "status": 503,
+                        "detail": (
+                            "The authorization cache is not configured. "
+                            "Contact the administrator."
+                        ),
+                    },
+                )
+            permissions = await get_effective_permissions(
+                redis, verify_session, UUID(user_id)
+            )
+            if "platform:manage" not in permissions:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "type": "https://errors.openzync.tech/authorization_error",
+                        "title": "Insufficient Permissions",
+                        "status": 403,
+                        "detail": (
+                            "This action requires the "
+                            "'platform:manage' permission."
+                        ),
+                    },
+                )
         finally:
             await release_tenant_context(verify_session)
 

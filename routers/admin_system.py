@@ -4,9 +4,10 @@
 every key 422'd / returned ``{}``; no prod caller). Use
 ``GET/PATCH /admin/system/registration`` and ``GET/PATCH /admin/platform-config``.
 
-Every endpoint requires ``require_admin`` (JWT dashboard session,
-DB-verified ``admin`` role) and — for member-role changes — the
-RLS-bypass session ``get_db_admin``.
+Every endpoint requires an explicit permission grant (JWT dashboard
+session): ``configuration:read``/``configuration:write`` for
+registration, ``members:write`` for member-role changes — and for the
+latter the RLS-bypass session ``get_db_admin``.
 
 ⚠️ BREAKING: role collapse — the ``superadmin`` role is gone.  Only the
 platform root (``external_id='root'``) holds ``admin`` with full powers;
@@ -36,7 +37,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from core.audit import audit_action
 from core.exceptions import NotFoundError, ValidationError
-from dependencies.auth import require_admin
+from core.redis import get_redis_or_none
+from dependencies.auth import require_permission
 from dependencies.services import (
     get_admin_instance_settings_service,
     get_admin_user_service,
@@ -65,7 +67,7 @@ router = APIRouter(
 
 def _get_redis(request: Request) -> object:
     """Return the Redis client from app state (``None`` when unavailable)."""
-    return getattr(request.app.state, "redis", None)
+    return get_redis_or_none(request)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -91,11 +93,11 @@ def _to_registration_response(row: object) -> InstanceSettingsResponse:
     description=(
         "Returns the platform registration mode, setup-wizard state, and "
         "default backends.  Secrets are never returned.  Requires the "
-        "admin role."
+        "``configuration:read`` permission."
     ),
 )
 async def get_instance_registration(
-    _user_id: str = Depends(require_admin),  # noqa: B008
+    _user_id: str = Depends(require_permission("configuration:read")),  # noqa: B008
     service: InstanceSettingsService = Depends(get_instance_settings_service),  # noqa: B008
 ) -> InstanceSettingsResponse:
     """Return the singleton instance registration settings.
@@ -117,8 +119,8 @@ async def get_instance_registration(
     summary="Update instance registration mode",
     description=(
         "Updates the platform registration mode.  Invalid modes are "
-        "rejected with 422 at the schema boundary.  Requires the platform "
-        "admin role."
+        "rejected with 422 at the schema boundary.  Requires the "
+        "``configuration:write`` permission."
     ),
 )
 @audit_action(
@@ -126,7 +128,7 @@ async def get_instance_registration(
 )
 async def update_instance_registration(
     body: UpdateRegistrationModeRequest,
-    _user_id: str = Depends(require_admin),  # noqa: B008
+    _user_id: str = Depends(require_permission("configuration:write")),  # noqa: B008
     service: InstanceSettingsService = Depends(get_admin_instance_settings_service),  # noqa: B008
 ) -> InstanceSettingsResponse:
     """Update the platform registration mode.
@@ -157,8 +159,8 @@ async def update_instance_registration(
     description=(
         "Demotes an admin to member.  Role promotion is disabled (422) — "
         "the ``admin`` role is frozen, even for root; grant permissions "
-        "via ``PATCH /v1/users/{user_id}`` instead.  Requires the admin "
-        "role.  The root user's role is frozen. "
+        "via ``PATCH /v1/users/{user_id}`` instead.  Requires the "
+        "``members:write`` permission.  The root user's role is frozen. "
         # ⚠️ BREAKING: admin promotion removed — ``role`` accepts only
         # ``member`` (schema 422 otherwise); the service raises 422 for
         # ``admin``, even from root.
@@ -168,7 +170,7 @@ async def update_instance_registration(
 async def update_member_role(
     user_id: UUID,
     body: UpdateMemberRoleRequest,
-    _admin_id: str = Depends(require_admin),  # noqa: B008
+    _admin_id: str = Depends(require_permission("members:write")),  # noqa: B008
     service: UserService = Depends(get_admin_user_service),  # noqa: B008
 ) -> MemberRoleResponse:
     """Set a member's role (demotion only — promotion is frozen).

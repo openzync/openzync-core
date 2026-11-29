@@ -8,7 +8,7 @@ All domain models inherit from ``Base``. Mutable entities use ``TimestampMixin``
 from datetime import datetime
 
 from sqlalchemy import TIMESTAMP, func
-from sqlalchemy.orm import DeclarativeBase, Mapped, declared_attr, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class Base(DeclarativeBase):
@@ -24,22 +24,21 @@ class TimestampMixin:
     ``onupdate=func.now()`` at the SQLAlchemy level.
     """
 
-    @declared_attr
-    def created_at(cls) -> Mapped[datetime]:
-        return mapped_column(
-            TIMESTAMP(timezone=True),
-            server_default=func.now(),
-            nullable=False,
-        )
+    # note: plain mixin columns, not @declared_attr — the definitions never
+    # use `cls`, so Declarative copies one identical Column per subclass
+    # and type checkers see InstrumentedAttribute[datetime] on access.
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
 
-    @declared_attr
-    def updated_at(cls) -> Mapped[datetime]:
-        return mapped_column(
-            TIMESTAMP(timezone=True),
-            server_default=func.now(),
-            onupdate=func.now(),
-            nullable=False,
-        )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
 
 
 class CreatedAtMixin:
@@ -49,10 +48,9 @@ class CreatedAtMixin:
     to enforce immutability at the schema level.
     """
 
-    @declared_attr
-    def created_at(cls) -> Mapped[datetime]:
-        return mapped_column(
-            TIMESTAMP(timezone=True),
-            server_default=func.now(),
-            nullable=False,
-        )
+    # note: same as above — no `cls` use, so a plain annotated column.
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )

@@ -87,8 +87,6 @@ class TokenMixin:
         user = await self._repo.get_user_by_id(user_id)
         if user is None:
             raise AuthenticationError("User no longer exists.")
-        if not user.is_active or user.is_deleted:
-            raise AuthenticationError("This account has been deactivated.")
         role = user.role if user.role is not None else "member"
 
         new_tokens = await self.issue_tokens(

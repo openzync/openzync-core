@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession  # noqa: TC002 — runtime impor
 
 from core.audit import audit_action
 from core.exceptions import ExternalServiceError, RateLimitError
+from core.redis import get_redis_or_none
 from dependencies.auth import require_permission
 from dependencies.db import get_db
 from schemas.platform_config import (
@@ -58,7 +59,7 @@ def _get_config_service(
     Reads the DB session from the request and the Redis client from
     ``request.app.state`` (initialised during the application lifespan).
     """
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     return PlatformConfigService(db=db, redis=redis)
 
 
@@ -67,7 +68,7 @@ def _get_connection_service(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PlatformConfigConnectionService:
     """Build a request-scoped PlatformConfigConnectionService."""
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     return PlatformConfigConnectionService(db=db, redis=redis)
 
 
@@ -148,7 +149,7 @@ async def get_platform_config_defaults() -> UpdatePlatformConfigRequest:
     response_model=PlatformConfigResponse,
 )
 async def get_platform_config(
-    _user_id: str = Depends(require_permission("configuration:read")),
+    user_id: str = Depends(require_permission("configuration:read")),
     service: PlatformConfigService = Depends(_get_config_service),
 ) -> PlatformConfigResponse:
     """Get the stored configuration for the current user.
@@ -160,9 +161,8 @@ async def get_platform_config(
     members with ``configuration:read`` pass (own override); the
     response contains unmasked secrets.
     """
-    response = await service.get_config_response(UUID(_user_id))
-    response.system_managed_fields = []
-    return response
+    stored = await service.get_config(UUID(user_id))
+    return PlatformConfigResponse(stored=stored, system_managed_fields=[])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -184,7 +184,9 @@ async def update_platform_config(
 
     Only fields explicitly provided in the request body are updated.
     Set a field to ``null`` to remove it from the stored config (it
-    will be returned as ``null`` on subsequent reads).
+    will be returned as ``null`` on subsequent reads).  Exception:
+    ``graph_backend`` ``null`` persists as disabled (stored ``None``)
+    rather than removing the key.
 
     Requires an API key with ``admin:write`` scope or a JWT dashboard
     session.
@@ -212,7 +214,8 @@ async def replace_platform_config(
     Despite the ``PUT`` verb, this does NOT replace the stored config:
     only fields explicitly provided in the request body are updated and
     missing keys are preserved (merge, not replace).  Set a field to
-    ``null`` to remove it.  Documented as an alias — not a true replace —
+    ``null`` to remove it — except ``graph_backend``, where ``null``
+    persists as disabled (stored ``None``).  Documented as an alias — not a true replace —
     so callers are never surprised by preserved keys.
 
     Requires an API key with ``admin:write`` scope or a JWT dashboard
@@ -252,7 +255,7 @@ async def test_platform_config(
     per user.  The candidate and probe details carry no secrets beyond
     action metadata in the audit log.
     """
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     await _check_config_test_throttle(redis, _user_id)
     try:
         return await service.test_connections(

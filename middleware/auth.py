@@ -42,6 +42,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 # middleware gate and the dependency gate can never drift.  Import is safe:
 # dependencies.auth does not import this middleware module.
 from core.exceptions import RateLimitError  # noqa: E402
+from core.redis import get_redis_or_none  # noqa: E402
 from dependencies.auth import MUST_CHANGE_PASSWORD_EXEMPT_PATHS  # noqa: E402
 from repositories.api_key_repository import ApiKeyRepository
 from utils.crypto import compute_lookup_hash, verify_api_key
@@ -686,9 +687,7 @@ class AuthMiddleware:
         # ── Access app state from scope ──────────────────────────────────
         app_state = scope.get("app")
         app_state_obj = getattr(app_state, "state", None) if app_state else None
-        redis: aioredis.Redis | None = (
-            getattr(app_state_obj, "redis", None) if app_state_obj else None
-        )
+        redis: aioredis.Redis | None = get_redis_or_none(app_state)
         db_factory: async_sessionmaker[AsyncSession] | None = (
             getattr(app_state_obj, "db_session_factory", None)
             if app_state_obj

@@ -23,6 +23,7 @@ All endpoints require API key or JWT authentication.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dtime
 from uuid import UUID
@@ -35,8 +36,8 @@ from core.config import get_settings
 from core.prom_client import close_shared_prom_client, get_shared_prom_client
 from core.rls import rls_bypass
 from dependencies.auth import (
+    get_user_id,
     require_permission,
-    require_user,
     resolve_platform_scope,
 )
 from dependencies.db import get_db
@@ -131,7 +132,7 @@ async def get_metrics_summary(
         "(window ends to 00:00 UTC + 1 day). "
         "Requires from; mutually exclusive with days.",
     ),
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(get_user_id),
     db: AsyncSession = Depends(get_db),
     platform_config: PlatformConfigBase = Depends(get_platform_config),
     service: AdminMetricsService = Depends(_get_admin_metrics_service),
@@ -150,7 +151,7 @@ async def get_metrics_summary(
     and instant queries keep snapshot semantics.
     """
     effective, sitewide = await resolve_platform_scope(
-        request, db, UUID(user_id), target_user_id, project_id
+        request, db, target_user_id, project_id
     )
     if days is not None and (from_date is not None or to_date is not None):
         raise HTTPException(
@@ -189,21 +190,19 @@ async def get_metrics_summary(
     else:
         end = datetime.now(UTC)
         start = end - timedelta(hours=24)
-    if effective != UUID(user_id) or sitewide:
-        async with rls_bypass(db):
-            return await service.get_summary(
-                request,
-                platform_config,
-                effective,
-                start,
-                end,
-                sitewide=sitewide,
-                project_id=project_id,
-            )
-    return await service.get_summary(
-        request, platform_config, effective, start, end,
-        sitewide=sitewide, project_id=project_id,
+    ctx = (
+        rls_bypass(db) if (effective != UUID(user_id) or sitewide) else nullcontext()
     )
+    async with ctx:
+        return await service.get_summary(
+            request,
+            platform_config,
+            effective,
+            start,
+            end,
+            sitewide=sitewide,
+            project_id=project_id,
+        )
 
 
 @router.get(
@@ -318,7 +317,7 @@ async def get_metrics_batch(
         default=None, description="Optional project filter"
     ),
     target_user_id: UUID | None = Query(default=None, alias="user_id"),
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(get_user_id),
     db: AsyncSession = Depends(get_db),
     platform_config: PlatformConfigBase = Depends(get_platform_config),
     service: AdminMetricsQueriesService = Depends(_get_admin_metrics_queries_service),
@@ -339,7 +338,7 @@ async def get_metrics_batch(
         and ``partial``.
     """
     effective, sitewide = await resolve_platform_scope(
-        request, db, UUID(user_id), target_user_id, project_id
+        request, db, target_user_id, project_id
     )
     if days is not None and (from_date is not None or to_date is not None):
         raise HTTPException(

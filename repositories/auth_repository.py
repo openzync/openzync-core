@@ -66,26 +66,37 @@ class AuthRepository:
             )
             return result.scalar_one_or_none()
 
-    async def get_user_by_id(self, user_id: uuid.UUID) -> User | None:
-        """Get a user by UUID (no user scope — used during token validation).
+    async def get_user_by_id(
+        self, user_id: uuid.UUID, *, bypass_rls: bool = True
+    ) -> User | None:
+        """Get a user by UUID; filter-inside (active, non-deleted only).
 
-        Runs under a scoped RLS bypass (reset in ``finally``) so
-        token validation without user context can see the row.
+        Runs the select inside a scoped RLS bypass (reset in ``finally``)
+        when ``bypass_rls`` is true so token validation without user
+        context can see the row. Pass ``bypass_rls=False`` on
+        tenant-scoped paths so the ``user_isolation_select`` policy
+        still applies fail-closed.
 
         Args:
             user_id: The internal user UUID.
+            bypass_rls: Bypass RLS for the lookup (default ``True``,
+                preserving current callers).
 
         Returns:
-            The User if found, or ``None``.
+            The User if found and active/non-deleted, or ``None`` for
+            missing/inactive/deleted rows.
         """
-        async with rls.rls_bypass(self._db):
-            result = await self._db.execute(
-                select(User).where(
-                    User.id == user_id,
-                    User.is_deleted.is_(False),
-                )
-            )
-            return result.scalar_one_or_none()
+        stmt = select(User).where(
+            User.id == user_id,
+            User.is_active.is_(True),
+            User.is_deleted.is_(False),
+        )
+        if bypass_rls:
+            async with rls.rls_bypass(self._db):
+                result = await self._db.execute(stmt)
+                return result.scalar_one_or_none()
+        result = await self._db.execute(stmt)
+        return result.scalar_one_or_none()
 
     # ── Dashboard user ──────────────────────────────────────────────────────
 
@@ -324,7 +335,6 @@ class AuthRepository:
         if user is None:
             raise NotFoundError("Dashboard user not found.")
 
-        user.is_email_verified = True
         user.email_verified_at = datetime.now(UTC)
         await self._db.flush()
         await self._db.refresh(user)
@@ -348,7 +358,6 @@ class AuthRepository:
         if user is None:
             raise NotFoundError("Dashboard user not found.")
 
-        user.is_email_verified = False
         user.email_verified_at = None
         await self._db.flush()
         await self._db.refresh(user)

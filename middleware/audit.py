@@ -30,6 +30,7 @@ from core.audit import get_audit_metadata
 from core.config import get_settings
 from core.exceptions import DatabaseUnavailableError
 from core.queue_names import get_queue_name
+from core.redis import get_redis_or_none
 from services.pii_service import PIIDetector, PIIRedactor
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,7 @@ async def _resolve_audit_body_capture(
     if app is None:
         return False
 
-    redis = getattr(app.state, "redis", None)
+    redis = get_redis_or_none(app)
 
     # Try Redis cache (fast path)
     if redis is not None:

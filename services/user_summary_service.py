@@ -181,7 +181,6 @@ class UserSummaryService:
         raw = await self._ci_repo.get_by_scope(
             user_id=user_id,
             scope="user_summary",
-            target_id=user_id,
         )
         return [{"name": i.name, "text": i.text} for i in raw]
 
@@ -190,10 +189,10 @@ class UserSummaryService:
         user_id: UUID,
         instructions: list[dict[str, str]],
     ) -> list[dict[str, str]]:
-        """Atomically replace all custom instructions for this scope + target.
+        """Atomically replace all custom instructions for this scope.
 
         Deletes all existing ``user_summary`` instructions for
-        ``(user_id, user_id)`` and bulk-inserts the new ones in a single
+        ``user_id`` and bulk-inserts the new ones in a single
         transaction.
 
         Args:
@@ -219,7 +218,6 @@ class UserSummaryService:
         raw = await self._ci_repo.set_by_scope(
             user_id=user_id,
             scope="user_summary",
-            target_id=user_id,
             instructions=instructions,
         )
         return [{"name": i.name, "text": i.text} for i in raw]
@@ -228,7 +226,7 @@ class UserSummaryService:
         self,
         user_id: UUID,
     ) -> None:
-        """Delete all custom instructions for this scope + target.
+        """Delete all custom instructions for this scope.
 
         Args:
             user_id: User UUID (tenant scope).
@@ -237,5 +235,4 @@ class UserSummaryService:
         await self._ci_repo.delete_by_scope(
             user_id=user_id,
             scope="user_summary",
-            target_id=user_id,
         )

@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import Request
 
 from core.graph_backend import resolve_graph_backend_fail_soft
+from core.redis import get_redis_or_none
 from repositories.admin_stats_repository import AdminStatsRepository
 from schemas.admin_stats import OrgStatsResponse, UsageStatsResponse
 from services.graph_stats_service import GraphStatsService
@@ -125,7 +126,7 @@ class AdminStatsService:
 
         from core.platform_config import get_platform_config as _get_platform_config
 
-        redis = getattr(request.app.state, "redis", None)
+        redis = get_redis_or_none(request)
         user_config = await _get_platform_config(
             user_id, redis=redis, db=self._db
         )
