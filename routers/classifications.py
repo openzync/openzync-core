@@ -15,16 +15,10 @@ from __future__ import annotations
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from dependencies.auth import require_permission
-from dependencies.db import get_db
 from dependencies.project_auth import require_project_membership
-from repositories.dialog_classification_repository import (
-    DialogClassificationRepository,
-)
-from repositories.episode_repository import EpisodeRepository
-from repositories.session_repository import SessionRepository
+from dependencies.services import get_classification_service
 from schemas.classifications import (
     ClassificationListResponse,
     ClassificationResponse,
@@ -38,15 +32,10 @@ router = APIRouter(
 )
 
 
-def _get_classification_service(
-    db: AsyncSession = Depends(get_db),
-) -> ClassificationService:
-    """Dependency factory for ``ClassificationService``."""
-    return ClassificationService(
-        repo=DialogClassificationRepository(db),
-        session_repo=SessionRepository(db),
-        episode_repo=EpisodeRepository(db),
-    )
+# note: private alias for the pre-existing unit-test import path
+# (``routers.classifications._get_classification_service``); new code
+# Depends on ``dependencies.services.get_classification_service`` directly.
+_get_classification_service = get_classification_service
 
 
 @router.get(
@@ -79,7 +68,7 @@ async def list_classifications(
         default="asc",
         description="Sort direction (default asc).",
     ),
-    service: ClassificationService = Depends(_get_classification_service),
+    service: ClassificationService = Depends(get_classification_service),
 ) -> ClassificationListResponse:
     """List classifications for episodes in a session (paginated).
 
@@ -121,7 +110,7 @@ async def get_episode_classification(
     request: Request,
     session_id: UUID = Path(...),
     episode_id: UUID = Path(...),
-    service: ClassificationService = Depends(_get_classification_service),
+    service: ClassificationService = Depends(get_classification_service),
 ) -> ClassificationResponse:
     """Get the classification for a specific episode in a session.
 

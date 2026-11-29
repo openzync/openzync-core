@@ -2,8 +2,10 @@
 
 ``core.graph_backend.resolve_graph_backend_fail_soft`` is the single home
 for the dispatcher+pool+resolve sequence used by the admin metrics,
-admin stats, and batch services. A down graph must degrade to ``None``,
-never raise.
+admin stats, and batch services. A missing dispatcher or an unknown
+backend degrades to ``None``; a down SurrealDB pool or an unexpected
+resolver error raises (503 at the router) so a sick graph surfaces
+instead of silently zeroing the dashboard.
 """
 
 from __future__ import annotations
@@ -74,18 +76,18 @@ async def test_fail_soft_no_dispatcher_returns_none() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fail_soft_surreal_pool_failure_returns_none() -> None:
-    """A failing SurrealDB pool degrades to ``None`` (no resolve attempt)."""
+async def test_fail_soft_surreal_pool_failure_raises() -> None:
+    """A failing SurrealDB pool raises ``GraphBackendUnavailableError`` (503)."""
     pool = AsyncMock()
     pool.get_or_create.side_effect = RuntimeError("surreal down")
     dispatcher = MagicMock()
     request = _make_request(dispatcher=dispatcher, surreal_pool=pool)
 
-    result = await resolve_graph_backend_fail_soft(
-        request, _platform_config("surrealdb"), USER_ID, AsyncMock(), "admin_stats"
-    )
+    with pytest.raises(GraphBackendUnavailableError, match="surreal down"):
+        await resolve_graph_backend_fail_soft(
+            request, _platform_config("surrealdb"), USER_ID, AsyncMock(), "admin_stats"
+        )
 
-    assert result is None
     dispatcher.resolve_and_create.assert_not_called()
 
 
@@ -106,15 +108,15 @@ async def test_fail_soft_unknown_backend_returns_none() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fail_soft_unexpected_error_returns_none() -> None:
-    """Any other resolver exception degrades to ``None`` — never raises."""
+async def test_fail_soft_unexpected_error_raises() -> None:
+    """Any other resolver exception propagates — never silent zeros."""
     dispatcher = MagicMock()
     dispatcher.resolve_and_create.side_effect = RuntimeError("boom")
     request = _make_request(dispatcher=dispatcher)
-    result = await resolve_graph_backend_fail_soft(
-        request, _platform_config(), USER_ID, AsyncMock(), "admin_stats"
-    )
-    assert result is None
+    with pytest.raises(RuntimeError, match="boom"):
+        await resolve_graph_backend_fail_soft(
+            request, _platform_config(), USER_ID, AsyncMock(), "admin_stats"
+        )
 
 
 def test_three_services_import_the_shared_resolver() -> None:

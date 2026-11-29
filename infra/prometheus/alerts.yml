@@ -69,7 +69,7 @@ groups:
       # alert on `probe_success{job="openzync-ready"} == 0` (targets:
       # http://api:8000/ready and http://worker:8081/ready) with
       # `for: 2m`, severity critical.
-      # Redis noeviction (compose pins --maxmemory 128mb): when the cap
-      # is hit every ARQ enqueue errors.  Alert on
+      # Redis volatile-lru (compose pins --maxmemory 256mb): when the cap
+      # is hit every cache write errors until TTL keys expire.  Alert on
       # `redis_memory_used_bytes / redis_memory_max_bytes > 0.85 for 5m`
-      # (needs redis_exporter) — grow maxmemory or shorten result TTLs.
+      # (needs redis_exporter) — grow maxmemory or shorten cache TTLs.

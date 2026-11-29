@@ -1,5 +1,4 @@
 """Integration tests for Session CRUD endpoints.
-
 Endpoints under test (all under ``/v1/projects/{project_id}/sessions``):
 
     POST   /v1/projects/{project_id}/sessions              — Create a session
@@ -349,6 +348,42 @@ class TestSessionCrud:
         )
         assert get_resp.status_code == 404, (
             f"Expected 404 after delete, got {get_resp.status_code}: {get_resp.text}"
+        )
+
+    # ═════════════════════════════════════════════════════════════════════
+    # 6b. Close lifecycle — second DELETE → 404 (close is terminal)
+    # ═════════════════════════════════════════════════════════════════════
+
+    @pytest.mark.asyncio
+    async def test_delete_twice_second_returns_404(
+        self, isolated_app: Any, isolated_auth_client: AsyncClient,
+        isolated_org_and_key: dict, isolated_project_id: UUID,
+    ) -> None:
+        """DELETE twice → 204 then 404 (no HTTP close route; DELETE is terminal).
+
+        # note: sessions expose no ``close`` endpoint — closing is
+        # repository-level (``SessionRepository.close`` sets ``closed_at``).
+        # The HTTP terminal state is the soft-delete: 204 once, 404 after.
+        """
+        user_id = await self._create_user(isolated_app, isolated_org_and_key, "close_lifecycle_user")  # noqa: F841
+
+        created = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/sessions",
+            json={"external_id": "close_me"},
+        )
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        first = await isolated_auth_client.delete(
+            f"/v1/projects/{isolated_project_id}/sessions/{session_id}"
+        )
+        assert first.status_code == 204, f"Expected 204: {first.text}"
+
+        second = await isolated_auth_client.delete(
+            f"/v1/projects/{isolated_project_id}/sessions/{session_id}"
+        )
+        assert second.status_code == 404, (
+            f"Expected 404 on second delete, got {second.status_code}: {second.text}"
         )
 
     # ═════════════════════════════════════════════════════════════════════

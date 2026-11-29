@@ -133,12 +133,14 @@ class AuthThrottle:
         if email_attempts > self._login_max_per_email:
             raise RateLimitError(
                 "Too many login attempts for this account. "
-                "Try again later."
+                "Try again later.",
+                retry_after=self._login_window_sec,
             )
         if ip_attempts > self._login_max_per_ip:
             raise RateLimitError(
                 "Too many login attempts from this IP address. "
-                "Try again later."
+                "Try again later.",
+                retry_after=self._login_window_sec,
             )
 
     async def record_login_success(self, email: str, ip: str) -> None:

@@ -1,0 +1,1 @@
+Move project, membership, extraction, classification, and schema service factories into dependencies.services single-home; routers use Depends only (private _get_* aliases kept for current test import paths, marked for removal). No behavior change.

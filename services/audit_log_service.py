@@ -169,10 +169,9 @@ class AuditLogService:
         actors resolve to name → email → sliced ID; API-key actors to
         ``name (prefix)``; ``system`` to ``"System"``; missing or
         anonymous actors to the ``"—"`` placeholder. A user/key row
-        that no longer exists falls back to the sliced actor ID —
-        never an error. Infra failures (e.g. DB down) still propagate
-        so the 503 mapping applies; any other enrichment failure
-        degrades to per-row fallbacks so the list itself never fails.
+        that no longer exists falls back to the sliced actor ID.
+        Enrichment failures propagate loudly (503 mapping applies) —
+        never a silent empty label.
 
         Args:
             entries: The audit log ORM objects for the current page.
@@ -206,7 +205,7 @@ class AuditLogService:
             raise
         except Exception:
             logger.warning("audit.actor_display_names_failed", exc_info=True)
-            users, keys = [], []
+            raise
         user_by_id = {u.id: u for u in users}
         key_by_id = {k.id: k for k in keys}
 

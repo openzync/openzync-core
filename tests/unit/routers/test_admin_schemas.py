@@ -11,7 +11,7 @@ Tests cover all CRUD endpoints under ``/v1/admin/schemas``:
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,6 +20,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.sorting import SortSpec
+from dependencies.services import get_schema_service
 from routers.admin_schemas import router
 from schemas.extraction_schemas import UpdateExtractionSchemaRequest
 
@@ -96,20 +97,20 @@ def _build_app() -> FastAPI:
 
 @pytest.fixture
 def mock_schema_service() -> AsyncMock:
-    """Fixture that patches SchemaService for the router module."""
-    with patch("routers.admin_schemas.SchemaService") as mock_cls:
-        instance = mock_cls.return_value
-        instance.create_schema = AsyncMock()
-        instance.list_schemas = AsyncMock()
-        instance.get_schema = AsyncMock()
-        instance.update_schema = AsyncMock()
-        instance.delete_schema = AsyncMock()
-        yield instance
+    """Provide a mock SchemaService injected via the canonical dependency."""
+    instance = AsyncMock()
+    instance.create_schema = AsyncMock()
+    instance.list_schemas = AsyncMock()
+    instance.get_schema = AsyncMock()
+    instance.update_schema = AsyncMock()
+    instance.delete_schema = AsyncMock()
+    return instance
 
 
 @pytest.fixture
 async def client(mock_schema_service: AsyncMock) -> AsyncClient:  # noqa: ANN201
     app = _build_app()
+    app.dependency_overrides[get_schema_service] = lambda: mock_schema_service
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac

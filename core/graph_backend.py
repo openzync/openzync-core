@@ -335,12 +335,14 @@ async def resolve_graph_backend_fail_soft(
     db: AsyncSession,
     log_prefix: str,
 ) -> GraphBackend | None:
-    """Resolve the platform-configured graph backend, fail-soft to ``None``.
+    """Resolve the platform-configured graph backend, ``None`` only when disabled.
 
     Single home for the dispatcher + SurrealDB-pool + resolve sequence
-    previously triplicated across the admin metrics/stats services. A down
-    or misconfigured graph must not take down the dashboard — every
-    degraded path logs and returns ``None`` (callers render zeros).
+    previously triplicated across the admin metrics/stats services. A
+    missing dispatcher or an unconfigured backend returns ``None``
+    (callers render zeros). SurrealDB connection failures and unexpected
+    resolution errors are loud — logged and re-raised — so a sick graph
+    surfaces instead of silently zeroing the dashboard.
 
     Args:
         request: FastAPI request (dispatcher + pools live on app state).
@@ -352,7 +354,11 @@ async def resolve_graph_backend_fail_soft(
 
     Returns:
         The resolved backend, or ``None`` when the dispatcher is missing,
-        SurrealDB fails, or resolution raises.
+        the pool is absent, or resolution raises a known unavailable error.
+
+    Raises:
+        GraphBackendUnavailableError: If SurrealDB fails.
+        Exception: If resolution raises unexpectedly.
     """
     dispatcher = getattr(request.app.state, "graph_backend_dispatcher", None)
     if dispatcher is None:
@@ -369,7 +375,9 @@ async def resolve_graph_backend_fail_soft(
                     f"{log_prefix}.surreal_connection_failed",
                     error=str(exc),
                 )
-                return None
+                raise GraphBackendUnavailableError(
+                    f"SurrealDB connection failed for user {user_id}: {exc}"
+                ) from exc
     try:
         return dispatcher.resolve_and_create(
             platform_config,
@@ -384,4 +392,4 @@ async def resolve_graph_backend_fail_soft(
         return None
     except Exception as exc:
         _resolve_logger.warning(f"{log_prefix}.graph_backend_failed", error=str(exc))
-        return None
+        raise

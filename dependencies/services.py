@@ -44,18 +44,27 @@ from core.exceptions import GraphBackendUnavailableError
 from middleware.auth_throttle import AuthThrottle
 from packages.graph_backend.interface import GraphBackend
 from repositories.auth_repository import AuthRepository
+from repositories.dialog_classification_repository import (
+    DialogClassificationRepository,
+)
 from repositories.episode_blob_repository import EpisodeBlobRepository
 from repositories.episode_repository import EpisodeRepository
+from repositories.extraction_schema_repository import ExtractionSchemaRepository
 from repositories.fact_repository import FactRepository
 from repositories.instance_settings_repository import (
     InstanceSettingsRepository,
 )
 from repositories.organization_repository import OrganizationRepository
+from repositories.project_pin_repository import ProjectPinRepository
 from repositories.project_repository import ProjectRepository
 from repositories.session_repository import SessionRepository
+from repositories.structured_extraction_repository import (
+    StructuredExtractionRepository,
+)
 from repositories.user_repository import UserRepository
 from repositories.webhook_repository import WebhookRepository
 from services.auth_service import AuthService
+from services.classification_service import ClassificationService
 from services.email_service import EmailService
 from services.fact_service import FactService
 from services.graph_service import GraphService
@@ -63,8 +72,12 @@ from services.invite_service import InviteService
 from services.instance_settings_service import InstanceSettingsService
 from services.memory_service import MemoryService
 from services.otp_service import OtpService
+from services.project_membership_service import ProjectMembershipService
+from services.project_service import ProjectService
 from services.quick_actions_service import QuickActionsService
+from services.schema_service import SchemaService
 from services.session_service import SessionService
+from services.structured_extraction_service import StructuredExtractionService
 from services.setup_service import SetupService
 from services.user_config_service import UserConfigService
 from services.user_service import UserService
@@ -357,6 +370,99 @@ async def get_admin_invite_service(
         auth_service=auth_service,
         email_service=EmailService(email_config),
     )
+
+
+# ── Project ────────────────────────────────────────────────────────────────────
+
+
+async def get_project_service(
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ProjectService:
+    """Dependency that yields an initialised ProjectService.
+
+    Args:
+        db: Async DB session from dependency injection.
+
+    Returns:
+        An initialised ``ProjectService``.
+    """
+    return ProjectService(
+        repo=ProjectRepository(db), pin_repo=ProjectPinRepository(db)
+    )
+
+
+async def get_membership_service(
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+    invite_service: InviteService = Depends(get_invite_service),  # noqa: B008
+) -> ProjectMembershipService:
+    """Dependency that yields an initialised ProjectMembershipService.
+
+    Shares the request session across repos (FastAPI caches ``get_db``
+    per request), so the invite-row insert and the membership insert
+    commit atomically via ``get_db``.
+
+    Args:
+        db: Async DB session from dependency injection.
+        invite_service: Fully wired invite service.
+
+    Returns:
+        An initialised ``ProjectMembershipService``.
+    """
+    return ProjectMembershipService(
+        repo=ProjectRepository(db),
+        user_repo=UserRepository(db),
+        settings_repo=InstanceSettingsRepository(db),
+        invite_service=invite_service,
+    )
+
+
+async def get_extraction_service(
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> StructuredExtractionService:
+    """Dependency that yields an initialised StructuredExtractionService.
+
+    Args:
+        db: Async DB session from dependency injection.
+
+    Returns:
+        An initialised ``StructuredExtractionService``.
+    """
+    return StructuredExtractionService(
+        repo=StructuredExtractionRepository(db),
+        session_repo=SessionRepository(db),
+    )
+
+
+async def get_classification_service(
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ClassificationService:
+    """Dependency that yields an initialised ClassificationService.
+
+    Args:
+        db: Async DB session from dependency injection.
+
+    Returns:
+        An initialised ``ClassificationService``.
+    """
+    return ClassificationService(
+        repo=DialogClassificationRepository(db),
+        session_repo=SessionRepository(db),
+        episode_repo=EpisodeRepository(db),
+    )
+
+
+async def get_schema_service(
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> SchemaService:
+    """Dependency that yields an initialised SchemaService.
+
+    Args:
+        db: Async DB session from dependency injection.
+
+    Returns:
+        An initialised ``SchemaService``.
+    """
+    return SchemaService(repo=ExtractionSchemaRepository(db))
 
 
 # ── User config (GET/PATCH /v1/me/config) ──────────────────────────────────

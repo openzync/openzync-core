@@ -20,6 +20,7 @@ import httpx
 
 from core.config import get_settings
 from core.exceptions import MetricsUnavailableError
+from core.prom_client import get_shared_prom_client
 from core.queue_names import get_queue_name
 from schemas.admin_metrics import (
     ErrorTimeseriesPoint,
@@ -205,8 +206,11 @@ def _inject_user_filter(promql: str, user_id: str) -> str:
 class MetricsService:
     """Aggregate metrics from Prometheus for the admin dashboard."""
 
-    def __init__(self, prometheus_url: str) -> None:
+    def __init__(
+        self, prometheus_url: str, client: httpx.AsyncClient | None = None
+    ) -> None:
         self._base_url = prometheus_url.rstrip("/")
+        self._client = client if client is not None else get_shared_prom_client()
 
     async def get_summary(
         self,
@@ -280,12 +284,11 @@ class MetricsService:
 
         # Verify Prometheus is reachable
         try:
-            async with httpx.AsyncClient(timeout=2) as client:
-                resp = await client.get(f"{self._base_url}/-/ready")
-                if resp.status_code != 200:
-                    raise MetricsUnavailableError(
-                        f"Prometheus readiness check returned {resp.status_code}."
-                    )
+            resp = await self._client.get(f"{self._base_url}/-/ready", timeout=2)
+            if resp.status_code != 200:
+                raise MetricsUnavailableError(
+                    f"Prometheus readiness check returned {resp.status_code}."
+                )
         except httpx.RequestError as exc:
             logger.error("metrics.prometheus_unreachable", exc_info=True)
             raise MetricsUnavailableError("Prometheus is unreachable.") from exc
@@ -386,13 +389,13 @@ class MetricsService:
 
     async def _fetch_value(self, promql: str) -> float:
         """Execute a PromQL instant query and return the scalar value."""
-        async with httpx.AsyncClient(timeout=2) as client:
-            resp = await client.get(
-                f"{self._base_url}/api/v1/query",
-                params={"query": promql},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = await self._client.get(
+            f"{self._base_url}/api/v1/query",
+            params={"query": promql},
+            timeout=2,
+        )
+        resp.raise_for_status()
+        data = resp.json()
 
         if data["status"] != "success":
             logger.error(
@@ -435,18 +438,18 @@ class MetricsService:
             Empty list on failure or no data.
         """
         try:
-            async with httpx.AsyncClient(timeout=5) as client:
-                resp = await client.get(
-                    f"{self._base_url}/api/v1/query_range",
-                    params={
-                        "query": promql,
-                        "start": start,
-                        "end": end,
-                        "step": step,
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
+            resp = await self._client.get(
+                f"{self._base_url}/api/v1/query_range",
+                params={
+                    "query": promql,
+                    "start": start,
+                    "end": end,
+                    "step": step,
+                },
+                timeout=5,
+            )
+            resp.raise_for_status()
+            data = resp.json()
         except (httpx.RequestError, httpx.HTTPStatusError) as exc:
             logger.warning("metrics.range_query_failed", extra={"error": str(exc)})
             return []

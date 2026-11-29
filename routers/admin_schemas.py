@@ -15,15 +15,11 @@ from __future__ import annotations
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.audit import audit_action
 from dependencies.auth import require_permission
-from dependencies.db import get_db
 from dependencies.platform_config import get_platform_config as get_platform_config_dep
-from repositories.extraction_schema_repository import (
-    ExtractionSchemaRepository,
-)
+from dependencies.services import get_schema_service
 from schemas.extraction_schemas import (
     CreateExtractionSchemaRequest,
     ExtractionSchemaListResponse,
@@ -43,11 +39,11 @@ router = APIRouter(
 )
 
 
-def _get_schema_service(
-    db: AsyncSession = Depends(get_db),
-) -> SchemaService:
-    """Dependency factory for ``SchemaService``."""
-    return SchemaService(repo=ExtractionSchemaRepository(db))
+# note: private alias for the pre-existing unit-test import path
+# (``routers.admin_schemas._get_schema_service``); new code Depends on
+# ``dependencies.services.get_schema_service`` directly. Remove once tests
+# import from ``dependencies.services``.
+_get_schema_service = get_schema_service
 
 
 @router.post(
@@ -58,7 +54,7 @@ def _get_schema_service(
 @audit_action("schema.create", "schema", "Schema created")
 async def create_schema(
     payload: CreateExtractionSchemaRequest,
-    service: SchemaService = Depends(_get_schema_service),
+    service: SchemaService = Depends(get_schema_service),
     user_id: str = Depends(require_permission("configuration:write")),
 ) -> ExtractionSchemaResponse:
     """Create a new extraction or classification schema.
@@ -95,7 +91,7 @@ async def list_schemas(
         default="desc",
         description="Sort direction (default desc).",
     ),
-    service: SchemaService = Depends(_get_schema_service),
+    service: SchemaService = Depends(get_schema_service),
     user_id: str = Depends(require_permission("configuration:read")),
 ) -> ExtractionSchemaListResponse:
     """List all schemas for the authenticated user scope.
@@ -122,7 +118,7 @@ async def list_schemas(
 async def preview_schema_extraction(
     payload: PreviewExtractionRequest,
     request: Request,
-    service: SchemaService = Depends(_get_schema_service),
+    service: SchemaService = Depends(get_schema_service),
     platform_config: PlatformConfigBase = Depends(get_platform_config_dep),
     user_id: str = Depends(require_permission("configuration:read")),
 ) -> PreviewExtractionResponse:
@@ -150,7 +146,7 @@ async def preview_schema_extraction(
     response_model=list[SchemaTemplateResponse],
 )
 async def list_schema_templates(
-    service: SchemaService = Depends(_get_schema_service),
+    service: SchemaService = Depends(get_schema_service),
     user_id: str = Depends(require_permission("configuration:read")),
 ) -> list[SchemaTemplateResponse]:
     """List the static starter schema templates.
@@ -168,7 +164,7 @@ async def list_schema_templates(
 )
 async def get_schema(
     schema_id: UUID,
-    service: SchemaService = Depends(_get_schema_service),
+    service: SchemaService = Depends(get_schema_service),
     user_id: str = Depends(require_permission("configuration:read")),
 ) -> ExtractionSchemaResponse:
     """Get a single schema by ID.  Scoped to the authenticated user scope."""
@@ -186,7 +182,7 @@ async def get_schema(
 async def update_schema(
     schema_id: UUID,
     payload: UpdateExtractionSchemaRequest,
-    service: SchemaService = Depends(_get_schema_service),
+    service: SchemaService = Depends(get_schema_service),
     user_id: str = Depends(require_permission("configuration:write")),
 ) -> ExtractionSchemaResponse:
     """Update an existing schema.
@@ -208,7 +204,7 @@ async def update_schema(
 @audit_action("schema.delete", "schema", "Schema deleted")
 async def delete_schema(
     schema_id: UUID,
-    service: SchemaService = Depends(_get_schema_service),
+    service: SchemaService = Depends(get_schema_service),
     user_id: str = Depends(require_permission("configuration:write")),
 ) -> Response:
     """Soft-delete a schema (set ``is_active`` to ``false``).

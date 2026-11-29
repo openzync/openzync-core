@@ -112,10 +112,15 @@ class SessionRepository:
         result = await self._db.execute(
             select(Session)
             .join(Project, Session.project_id == Project.id)
+            .join(
+                ProjectMember,
+                ProjectMember.project_id == Project.id,
+            )
             .where(
                 Session.project_id == project_id,
                 Session.external_id == external_id,
-                Project.user_id == user_id,
+                ProjectMember.user_id == user_id,
+                ProjectMember.status == "active",
                 Session.is_deleted.is_(False),
             )
         )
@@ -138,9 +143,14 @@ class SessionRepository:
         query = (
             select(Session)
             .join(Project, Session.project_id == Project.id)
+            .join(
+                ProjectMember,
+                ProjectMember.project_id == Project.id,
+            )
             .where(
                 Session.id == session_id,
-                Project.user_id == user_id,
+                ProjectMember.user_id == user_id,
+                ProjectMember.status == "active",
                 Session.is_deleted.is_(False),
             )
         )
@@ -192,9 +202,14 @@ class SessionRepository:
         query = (
             select(Session)
             .join(Project, Session.project_id == Project.id)
+            .join(
+                ProjectMember,
+                ProjectMember.project_id == Project.id,
+            )
             .where(
                 Session.project_id == project_id,
-                Project.user_id == user_id,
+                ProjectMember.user_id == user_id,
+                ProjectMember.status == "active",
                 Session.is_deleted.is_(False),
             )
         )
@@ -296,8 +311,8 @@ class SessionRepository:
             .join(Project, Session.project_id == Project.id)
             .join(ProjectMember, ProjectMember.project_id == Project.id)
             .where(
-                Project.user_id == user_id,
                 ProjectMember.user_id == user_id,
+                ProjectMember.status == "active",
                 Session.is_deleted.is_(False),
                 Project.is_archived.is_(False),
                 Session.external_id.ilike(pattern),
@@ -354,9 +369,14 @@ class SessionRepository:
         session_check = (
             select(Session.id)
             .join(Project, Session.project_id == Project.id)
+            .join(
+                ProjectMember,
+                ProjectMember.project_id == Project.id,
+            )
             .where(
                 Session.id == session_id,
-                Project.user_id == user_id,
+                ProjectMember.user_id == user_id,
+                ProjectMember.status == "active",
                 Session.is_deleted.is_(False),
             )
         )
@@ -521,9 +541,14 @@ class SessionRepository:
         result = await self._db.execute(
             select(Session)
             .join(Project, Session.project_id == Project.id)
+            .join(
+                ProjectMember,
+                ProjectMember.project_id == Project.id,
+            )
             .where(
                 Session.id == session_id,
-                Project.user_id == user_id,
+                ProjectMember.user_id == user_id,
+                ProjectMember.status == "active",
                 Session.is_deleted.is_(False),
             )
         )
@@ -556,9 +581,14 @@ class SessionRepository:
         query = (
             select(Session)
             .join(Project, Session.project_id == Project.id)
+            .join(
+                ProjectMember,
+                ProjectMember.project_id == Project.id,
+            )
             .where(
                 Session.id == session_id,
-                Project.user_id == user_id,
+                ProjectMember.user_id == user_id,
+                ProjectMember.status == "active",
                 Session.is_deleted.is_(False),
             )
         )

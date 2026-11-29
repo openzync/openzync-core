@@ -7,7 +7,10 @@ sorts — the service keeps merge/sort only, no SQL.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +19,9 @@ from repositories.project_repository import ProjectRepository
 from repositories.session_repository import SessionRepository
 from repositories.user_repository import UserRepository
 from schemas.search import GlobalSearchItem
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import async_sessionmaker
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +34,19 @@ class GlobalSearchService:
     authenticated user can access.
     """
 
-    def __init__(self, db: AsyncSession, user_id: UUID) -> None:
+    def __init__(
+        self,
+        db: AsyncSession,
+        user_id: UUID,
+        session_factory: (
+            Callable[[], Awaitable[AsyncSession]]
+            | async_sessionmaker[AsyncSession]
+            | None
+        ) = None,
+    ) -> None:
         self._db = db
         self._user_id = user_id
+        self._session_factory = session_factory
         self._recent_keys: dict[str, str] = {}
         """Sort-only ``id → created_at ISO`` map for ``sort=recent``."""
 
@@ -58,11 +74,37 @@ class GlobalSearchService:
         pattern = f"%{query}%"
         per_type = max(1, limit // 3)
 
-        # One AsyncSession allows only one in-flight operation, so the
-        # three legs must run sequentially, not via asyncio.gather.
-        p_results = await self._search_projects(pattern, per_type)
-        u_results = await self._search_users(pattern, per_type)
-        s_results = await self._search_sessions(pattern, per_type)
+        if self._session_factory is None:
+            # No factory (no app state in unit context) — one AsyncSession
+            # allows only one in-flight operation, so the legs run
+            # sequentially, never via asyncio.gather on the shared session.
+            p_results = await self._search_projects(pattern, per_type)
+            u_results = await self._search_users(pattern, per_type)
+            s_results = await self._search_sessions(pattern, per_type)
+        else:
+            # One sibling session per leg, then gather — sharing a single
+            # AsyncSession across gather corrupts results.
+            async def _leg(
+                leg: Callable[[AsyncSession], Awaitable[list[GlobalSearchItem]]],
+            ) -> list[GlobalSearchItem]:
+                async with self._session_factory() as leg_db:  # type: ignore[union-attr]
+                    return await leg(leg_db)
+
+            p_results, u_results, s_results = await asyncio.gather(
+                _leg(
+                    lambda leg_db: self._search_projects(
+                        pattern, per_type, db=leg_db
+                    )
+                ),
+                _leg(
+                    lambda leg_db: self._search_users(pattern, per_type, db=leg_db)
+                ),
+                _leg(
+                    lambda leg_db: self._search_sessions(
+                        pattern, per_type, db=leg_db
+                    )
+                ),
+            )
 
         all_results: list[GlobalSearchItem] = [*p_results, *u_results, *s_results]
         if sort == "recent":
@@ -77,10 +119,10 @@ class GlobalSearchService:
     # ── Private query methods (service keeps merge/sort only) ─────────────
 
     async def _search_projects(
-        self, pattern: str, limit: int
+        self, pattern: str, limit: int, db: AsyncSession | None = None
     ) -> list[GlobalSearchItem]:
         """Search projects the user is a member of."""
-        rows = await ProjectRepository(self._db).search_member_projects(
+        rows = await ProjectRepository(db if db is not None else self._db).search_member_projects(
             self._user_id, pattern, limit
         )
         items: list[GlobalSearchItem] = []
@@ -97,9 +139,11 @@ class GlobalSearchService:
             self._recent_keys[item.id] = created.isoformat() if created else ""
         return items
 
-    async def _search_users(self, pattern: str, limit: int) -> list[GlobalSearchItem]:
+    async def _search_users(
+        self, pattern: str, limit: int, db: AsyncSession | None = None
+    ) -> list[GlobalSearchItem]:
         """Search users in the same scope."""
-        rows = await UserRepository(self._db).search_by_pattern(
+        rows = await UserRepository(db if db is not None else self._db).search_by_pattern(
             self._user_id, pattern, limit
         )
         results: list[GlobalSearchItem] = []
@@ -124,10 +168,10 @@ class GlobalSearchService:
         return results
 
     async def _search_sessions(
-        self, pattern: str, limit: int
+        self, pattern: str, limit: int, db: AsyncSession | None = None
     ) -> list[GlobalSearchItem]:
         """Search sessions within projects the user is a member of."""
-        rows = await SessionRepository(self._db).search_member_sessions(
+        rows = await SessionRepository(db if db is not None else self._db).search_member_sessions(
             self._user_id, pattern, limit
         )
         items: list[GlobalSearchItem] = []

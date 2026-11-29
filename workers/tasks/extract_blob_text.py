@@ -44,6 +44,12 @@ from workers.tasks.base import ENRICHMENT_BLOB_TEXT, with_retry, with_task_metri
 
 logger = structlog.get_logger(__name__)
 
+_PDF_MAX_BYTES: int = 20 * 1024 * 1024
+"""Largest PDF accepted for extraction — bigger inputs OOM the worker."""
+
+_PDF_MAX_PAGES: int = 100
+"""Largest page count accepted — unbounded pages OOM fitz before text emits."""
+
 
 # ── MIME type routing ────────────────────────────────────────────────────────
 
@@ -65,8 +71,16 @@ def _extract_pdf(data: bytes) -> str | None:
 
     Raises:
         ImportError: If PyMuPDF is not installed.
+        PayloadTooLargeError: If the input exceeds 20 MiB or 100 pages —
+            rejected before/while opening so a hostile PDF cannot OOM fitz.
         Exception: If the PDF is corrupt or unreadable (retryable).
     """
+    from core.exceptions import PayloadTooLargeError
+
+    if len(data) > _PDF_MAX_BYTES:
+        raise PayloadTooLargeError(
+            f"PDF of {len(data)} bytes exceeds limit of {_PDF_MAX_BYTES} bytes"
+        )
     try:
         import fitz  # PyMuPDF — optional dependency
     except ImportError:
@@ -75,6 +89,11 @@ def _extract_pdf(data: bytes) -> str | None:
 
     doc = fitz.open(stream=data, filetype="pdf")
     try:
+        page_count = doc.page_count
+        if isinstance(page_count, int) and page_count > _PDF_MAX_PAGES:
+            raise PayloadTooLargeError(
+                f"PDF of {page_count} pages exceeds limit of {_PDF_MAX_PAGES}"
+            )
         text_parts: list[str] = []
         for page in doc:
             text_parts.append(page.get_text())

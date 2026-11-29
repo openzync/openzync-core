@@ -240,3 +240,94 @@ class TestHistoryEndpoint:
         assert resp.status_code == 404, (
             f"Expected 404, got {resp.status_code}: {resp.text}"
         )
+
+
+class TestSupersedeHistoryRetractFlow:
+    """End-to-end lineage: create → supersede → history → retract."""
+
+    async def _ingest(
+        self, client: AsyncClient, project_id: UUID, session_id: str,
+        content: str,
+    ) -> dict:
+        resp = await client.post(
+            f"/v1/projects/{project_id}/facts",
+            json=_fact_payload(
+                "Alice", "likes", "hiking", content, session_id=session_id
+            ),
+        )
+        assert resp.status_code == 202, f"Ingest failed: {resp.text}"
+        return resp.json()
+
+    async def test_create_supersede_history_retract(
+        self,
+        isolated_auth_client: AsyncClient,
+        isolated_superadmin_client: AsyncClient,
+        isolated_project_id: UUID,
+        isolated_fact_session: str,
+    ) -> None:
+        """v1 → v2 supersedes (count 1) → history shows it → retract closes."""
+        await _create_user(isolated_superadmin_client, "flow_user")
+        v1 = await self._ingest(
+            isolated_auth_client, isolated_project_id,
+            isolated_fact_session, "Alice likes hiking v1",
+        )
+        assert v1["accepted_count"] == 1
+        v2 = await self._ingest(
+            isolated_auth_client, isolated_project_id,
+            isolated_fact_session, "Alice likes hiking v2",
+        )
+        assert v2["accepted_count"] == 1
+        assert v2["superseded_count"] == 1, f"supersession missing: {v2}"
+
+        listing = await isolated_auth_client.get(
+            f"/v1/projects/{isolated_project_id}/facts"
+        )
+        assert listing.status_code == 200
+        rows = listing.json()["data"]
+        assert len(rows) == 1, f"only the successor stays valid: {rows}"
+        successor_id = rows[0]["id"]
+
+        history = await isolated_auth_client.get(
+            f"/v1/projects/{isolated_project_id}/facts/{successor_id}/history"
+        )
+        assert history.status_code == 200, history.text
+        events = history.json()["events"]
+        assert any(e["kind"] == "superseded" for e in events), events
+
+        retract = await isolated_auth_client.post(
+            f"/v1/projects/{isolated_project_id}/facts/{successor_id}/retract",
+            json={"reason": "flow done"},
+        )
+        assert retract.status_code == 200, retract.text
+        assert retract.json()["invalid_at"] is not None
+
+    async def test_identical_reingest_is_idempotent_skip(
+        self,
+        isolated_auth_client: AsyncClient,
+        isolated_superadmin_client: AsyncClient,
+        isolated_project_id: UUID,
+        isolated_fact_session: str,
+    ) -> None:
+        """Re-ingesting the identical triple is a 202 no-op, not a 409.
+
+        # note: fact conflicts no longer raise 409 (ADR-005) — identical
+        # content is an idempotent skip (accepted 0), changed content
+        # supersedes.  The dup-409 contract lives on session external_id.
+        """
+        await _create_user(isolated_superadmin_client, "idem_flow_user")
+        first = await self._ingest(
+            isolated_auth_client, isolated_project_id,
+            isolated_fact_session, "Alice likes hiking same",
+        )
+        assert first["accepted_count"] == 1
+        second = await self._ingest(
+            isolated_auth_client, isolated_project_id,
+            isolated_fact_session, "Alice likes hiking same",
+        )
+        # Idempotent replay: same job, no new row, nothing superseded.
+        assert second["job_id"] == first["job_id"], second
+        assert second["superseded_count"] == 0
+        listing = await isolated_auth_client.get(
+            f"/v1/projects/{isolated_project_id}/facts"
+        )
+        assert len(listing.json()["data"]) == 1
