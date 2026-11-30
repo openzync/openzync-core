@@ -107,7 +107,10 @@ class TestPlatformRootRepository:
         params = _insert_params(mock_db)
         assert params["external_id"] == "root"
         assert params["role"] == "admin"
-        assert params["is_email_verified"] is True
+        assert any(
+            "email_verified_at" in str(c.args[0])
+            for c in mock_db.execute.call_args_list
+        )
         assert params["must_change_password"] is False
         assert params["password_hash"] == "hashed"
 

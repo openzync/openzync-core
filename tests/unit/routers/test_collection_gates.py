@@ -163,10 +163,6 @@ async def test_member_jwt_denied_403(
     app = _make_app()
     with (
         patch(
-            "dependencies.auth.get_user_role",
-            new=AsyncMock(return_value="member"),
-        ),
-        patch(
             "dependencies.auth.get_effective_permissions",
             new=AsyncMock(return_value=frozenset()),
         ),
@@ -194,10 +190,6 @@ async def test_member_jwt_granted_200(
     """A member JWT whose permissions column holds the grant gets 200."""
     app = _make_app()
     with (
-        patch(
-            "dependencies.auth.get_user_role",
-            new=AsyncMock(return_value="member"),
-        ),
         patch(
             "dependencies.auth.get_effective_permissions",
             new=AsyncMock(return_value=frozenset({perm})),
@@ -239,10 +231,6 @@ async def test_get_own_user_without_permission_200() -> None:
     """A member may always fetch their OWN record (or_self bypass)."""
     app = _make_app()
     with (
-        patch(
-            "dependencies.auth.get_user_role",
-            new=AsyncMock(return_value="member"),
-        ),
         patch(
             "dependencies.auth.get_effective_permissions",
             new=AsyncMock(return_value=frozenset()),

@@ -137,7 +137,7 @@ async def get_user_id(
                 "detail": "The JWT token does not contain a valid user identifier.",
             },
         )
-    return user_id
+    return str(user_id)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

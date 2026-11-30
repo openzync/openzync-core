@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 import pytest
@@ -16,9 +16,14 @@ def _make_service(last_admin: bool) -> UserService:
     repo = AsyncMock()
     target = AsyncMock()
     target.role = "admin"
-    repo.get_by_uuid.return_value = target
+    repo.get_user_by_id.return_value = target
     repo.count_active_admins.return_value = 1 if last_admin else 3
-    return UserService(repo=repo, redis=AsyncMock())
+    svc = UserService(repo=repo, redis=AsyncMock())
+    patcher = patch(
+        "services.user_service.AuthRepository", return_value=repo
+    )
+    patcher.start()
+    return svc
 
 
 @pytest.mark.unit

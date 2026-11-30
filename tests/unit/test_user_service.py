@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -23,7 +23,9 @@ class TestUserService:
 
     def _make_service(self) -> tuple[UserService, AsyncMock]:
         mock_repo = AsyncMock()
+        mock_repo.session = AsyncMock()
         service = UserService(repo=mock_repo)
+        patch("services.user_service.AuthRepository", return_value=mock_repo).start()
         return service, mock_repo
 
     def _mock_user(self, **kwargs) -> MagicMock:
@@ -73,7 +75,7 @@ class TestUserService:
     async def test_get_user_found(self) -> None:
         """Getting a user by UUID returns the response."""
         service, mock_repo = self._make_service()
-        mock_repo.get_by_uuid.return_value = self._mock_user()
+        mock_repo.get_user_by_id.return_value = self._mock_user()
         mock_repo.get_stats.return_value = {
             "message_count": 0, "fact_count": 0, "session_count": 0,
         }
@@ -85,7 +87,7 @@ class TestUserService:
     async def test_get_user_not_found_raises_404(self) -> None:
         """Getting a non-existent user raises NotFoundError."""
         service, mock_repo = self._make_service()
-        mock_repo.get_by_uuid.return_value = None
+        mock_repo.get_user_by_id.return_value = None
 
         with pytest.raises(NotFoundError):
             await service.get_user(uuid4())
@@ -107,7 +109,7 @@ class TestUserService:
     async def test_delete_user_not_found_raises_404(self) -> None:
         """Deleting a non-existent user raises NotFoundError."""
         service, mock_repo = self._make_service()
-        mock_repo.get_by_uuid.return_value = None
+        mock_repo.get_user_by_id.return_value = None
         mock_repo.soft_delete.return_value = None
 
         with pytest.raises(NotFoundError):

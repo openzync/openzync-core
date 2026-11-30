@@ -56,9 +56,9 @@ class TestGraphBackendDispatcher:
 
     @pytest.fixture
     def org_config_disabled(self) -> MagicMock:
-        """Org config with graph disabled."""
+        """Org config with graph disabled (None)."""
         cfg = MagicMock()
-        cfg.graph_backend = "none"
+        cfg.graph_backend = None
         return cfg
 
     # ── Registration ─────────────────────────────────────────────────────────────
@@ -103,7 +103,7 @@ class TestGraphBackendDispatcher:
     def test_resolve_name_returns_none_when_disabled(
         self, dispatcher: GraphBackendDispatcher, org_config_disabled: MagicMock
     ) -> None:
-        """graph_backend='none' → graph disabled."""
+        """graph_backend=None → graph disabled."""
         assert dispatcher.resolve_backend_name(org_config_disabled) is None
 
     def test_resolve_name_returns_name(
@@ -138,7 +138,7 @@ class TestGraphBackendDispatcher:
         org_config_disabled: MagicMock,
         mock_db: MagicMock,
     ) -> None:
-        """graph_backend='none' → returns None."""
+        """graph_backend=None → returns None."""
         assert dispatcher.resolve_and_create(org_config_disabled, mock_db) is None
 
     def test_create_raises_for_unknown_backend(

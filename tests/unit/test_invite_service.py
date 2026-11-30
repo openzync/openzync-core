@@ -84,7 +84,7 @@ class TestInviteService:
 
     @pytest.fixture
     def mock_repo(self) -> AsyncMock:
-        repo = AsyncMock(spec=UserRepository)
+        repo = AsyncMock()
         # note: InviteService.invite_user runs the admin read + insert under
         # ``rls_bypass(session)`` — an AsyncMock session keeps the
         # ``await db.execute(...)`` calls awaitable in unit scope.
@@ -108,6 +108,7 @@ class TestInviteService:
         mock_auth_service: AsyncMock,
         mock_email_service: AsyncMock,
     ) -> InviteService:
+        patch("services.invite_service.AuthRepository", return_value=mock_repo).start()
         return InviteService(
             repo=mock_repo,
             auth_service=mock_auth_service,
@@ -125,7 +126,7 @@ class TestInviteService:
     ) -> None:
         """Valid invite → pending row created, email sent, no token in response."""
         mock_repo.find_user_by_email.return_value = None
-        mock_repo.get_by_uuid.return_value = _make_admin()
+        mock_repo.get_user_by_id.return_value = _make_admin()
         mock_repo.create.return_value = _make_pending_user()
 
         with patch(
@@ -195,7 +196,7 @@ class TestInviteService:
     ) -> None:
         """Admin deleted since login → loud 404, no row created."""
         mock_repo.find_user_by_email.return_value = None
-        mock_repo.get_by_uuid.return_value = None
+        mock_repo.get_user_by_id.return_value = None
 
         with pytest.raises(NotFoundError):
             await service.invite_user(
@@ -220,7 +221,7 @@ class TestInviteService:
         raise``).  The service must NOT swallow the error or commit.
         """
         mock_repo.find_user_by_email.return_value = None
-        mock_repo.get_by_uuid.return_value = _make_admin()
+        mock_repo.get_user_by_id.return_value = _make_admin()
         mock_repo.create.return_value = _make_pending_user()
         mock_email_service.send_email.side_effect = ExternalServiceError(
             "SMTP server unreachable"
@@ -260,7 +261,7 @@ class TestInviteService:
             email_service=None,
         )
         mock_repo.find_user_by_email.return_value = None
-        mock_repo.get_by_uuid.return_value = _make_admin()
+        mock_repo.get_user_by_id.return_value = _make_admin()
         mock_repo.create.return_value = _make_pending_user()
 
         with pytest.raises(

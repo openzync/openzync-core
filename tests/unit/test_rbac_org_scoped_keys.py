@@ -54,13 +54,13 @@ class TestRbacOrgScopedKeys:
         def _repo(_db: object) -> MagicMock:
             repo = MagicMock()
 
-            async def _get_by_uuid(user_id: UUID) -> MagicMock:
+            async def _get_by_uuid(user_id: UUID, bypass_rls: bool = False) -> MagicMock:
                 return _user_with_role(roles[user_id])
 
-            repo.get_by_uuid.side_effect = _get_by_uuid
+            repo.get_user_by_id.side_effect = _get_by_uuid
             return repo
 
-        with patch.object(rbac, "UserRepository", side_effect=_repo):
+        with patch.object(rbac, "AuthRepository", side_effect=_repo):
             role_a = await rbac.get_user_role(redis, AsyncMock(), USER_A)  # type: ignore[arg-type]
             role_b = await rbac.get_user_role(redis, AsyncMock(), USER_B)  # type: ignore[arg-type]
 

@@ -1478,18 +1478,16 @@ class TestAuthService:
         service: AuthService,
         mock_repo: AsyncMock,
     ) -> None:
-        """Deactivated users cannot refresh."""
+        """Deactivated users cannot refresh (filtered lookup → None)."""
         stored = AsyncMock()
         stored.id = uuid4()
         stored.user_id = str(self.USER_ID)
         stored.user_id = self.ORG_ID
         mock_repo.revoke_refresh_token_if_current.return_value = True
         mock_repo.get_refresh_token_by_hash.return_value = stored
-        mock_repo.get_user_by_id.return_value = self._make_mock_user(
-            is_active=False
-        )
+        mock_repo.get_user_by_id.return_value = None
 
-        with pytest.raises(AuthenticationError, match="deactivated"):
+        with pytest.raises(AuthenticationError, match="User no longer exists."):
             await service.refresh("some-token")
 
     # ═══════════════════════════════════════════════════════════════════════

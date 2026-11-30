@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
@@ -77,7 +77,9 @@ class TestQuickActionsService:
         caller = MagicMock()
         caller.role = "admin"
         caller.permissions = []
-        user_repo.get_by_uuid = AsyncMock(return_value=caller)
+        user_repo.get_user_by_id = AsyncMock(return_value=caller)
+        user_repo.session = AsyncMock()
+        patch("services.quick_actions_service.AuthRepository", return_value=user_repo).start()
 
         # Canonical per-user config (flat users.config_override shape,
         # cache-first) — service reads PlatformConfigBase.llm_backend.

@@ -32,21 +32,25 @@ NOW = datetime.now(UTC)
 
 @pytest.fixture(autouse=True)
 def _mock_org_admin_role(monkeypatch) -> None:
-    """Resolve the org-admin role check for every test in this file.
+    """Resolve the explicit-grant check for every test in this file.
 
     The router gates reads with ``require_permission("configuration:read")``
     and writes with ``require_permission("configuration:write")``; both JWT
-    paths funnel into ``core.rbac.get_user_role`` via
-    ``dependencies.auth._check_permission``.  Patching the role lookup to
-    return ``"admin"`` keeps the full dependency chain exercised (JWT state,
-    Redis on app state, DB session) while mocking only the role source of
-    truth.  RBAC itself is unit-tested in ``dependencies/test_rbac.py``.
+    paths funnel into ``get_effective_permissions`` via
+    ``dependencies.auth._check_permission`` (role is label-only).
+    Patching the lookup to a broad grant set keeps the full dependency
+    chain exercised (JWT state, Redis on app state, DB session) while
+    mocking only the permission source of truth.  RBAC itself is
+    unit-tested in ``dependencies/test_rbac.py``.
     """
 
-    async def _fake_get_user_role(redis, db, user_id) -> str:
-        return "admin"
+    async def _fake_get_effective_permissions(redis, db, user_id) -> frozenset[str]:
+        return frozenset({"configuration:read", "configuration:write"})
 
-    monkeypatch.setattr("dependencies.auth.get_user_role", _fake_get_user_role)
+    monkeypatch.setattr(
+        "dependencies.auth.get_effective_permissions",
+        _fake_get_effective_permissions,
+    )
 
 
 def _stub_schema_response(overrides: dict | None = None) -> dict:
@@ -76,16 +80,15 @@ def _build_app() -> FastAPI:
     app.state.redis = AsyncMock()
     app.include_router(router)
 
-    from dependencies.auth import require_user_id
+    from dependencies.auth import get_user_id
     from dependencies.db import get_db
 
     app.dependency_overrides = {}
-    app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+    app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
     app.dependency_overrides[get_db] = lambda: AsyncMock(spec=AsyncSession)
 
     @app.middleware("http")
     async def _mock_auth(request: Request, call_next):
-        request.state.user_id = str(USER_ID)
         request.state.user_id = str(USER_ID)
         request.state.auth_type = "jwt"
         request.state.api_key_permissions = []

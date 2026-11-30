@@ -12,7 +12,7 @@ pytestmark = pytest.mark.unit
 
 
 class TestGetOrgId:
-    """get_user_id: optional user_id extraction from request.state."""
+    """get_user_id: mandatory user_id extraction from request.state."""
 
     ORG_ID_STR = "00000000-0000-0000-0000-000000000001"
 
@@ -23,58 +23,63 @@ class TestGetOrgId:
 
         request = MagicMock(spec=Request)
         request.state.user_id = self.ORG_ID_STR
-        result = await get_user_id(request)
+        result = await get_user_id(request, None)
         assert result == self.ORG_ID_STR
 
     @pytest.mark.asyncio
     async def test_returns_none_when_missing(self) -> None:
-        """user_id absent from request.state → returns None."""
+        """user_id absent (None) → 401 (mandatory auth, fail-closed)."""
         from dependencies.auth import get_user_id
 
         request = MagicMock(spec=Request)
         request.state.user_id = None
-        result = await get_user_id(request)
-        assert result is None
+        with pytest.raises(HTTPException) as exc:
+            await get_user_id(request, None)
+        assert exc.value.status_code == 401
 
     @pytest.mark.asyncio
     async def test_returns_none_when_state_attr_missing(self) -> None:
-        """request.state has no user_id attribute → returns None."""
+        """request.state has no user_id attribute → 401."""
         from dependencies.auth import get_user_id
 
         request = MagicMock(spec=Request)
         del request.state.user_id
-        result = await get_user_id(request)
-        assert result is None
+        with pytest.raises(HTTPException) as exc:
+            await get_user_id(request, None)
+        assert exc.value.status_code == 401
 
 
 class TestRequireOrgId:
-    """require_user_id: mandatory user_id — raises 401 on missing."""
+    """get_user_id (mandatory): raises 401 on missing."""
 
     ORG_ID_STR = "00000000-0000-0000-0000-000000000001"
 
     @pytest.mark.asyncio
     async def test_returns_user_id_when_authenticated(self) -> None:
         """Valid user_id → returns it unchanged."""
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
 
-        result = await require_user_id(self.ORG_ID_STR)
+        request = MagicMock(spec=Request)
+        request.state.user_id = self.ORG_ID_STR
+        result = await get_user_id(request, None)
         assert result == self.ORG_ID_STR
 
     @pytest.mark.asyncio
     async def test_raises_401_when_none(self) -> None:
         """None user_id → raises HTTPException 401."""
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
 
+        request = MagicMock(spec=Request)
+        request.state.user_id = None
         with pytest.raises(HTTPException) as exc:
-            await require_user_id(None)
+            await get_user_id(request, None)
         assert exc.value.status_code == 401
 
 
 class TestRequirePermission:
     """require_permission: permission-based gate for JWT users and API keys.
 
-    Contract (observed against the live server):
-    - JWT admin/admin role → wildcard, any permission passes.
+    Contract (explicit grants only — role is label-only):
     - JWT member WITH the permission → passes.
     - JWT member WITHOUT → 403.
     - API key with the permission → passes.
@@ -95,36 +100,30 @@ class TestRequirePermission:
 
     @pytest.mark.asyncio
     async def test_jwt_admin_role_allows_any_permission(self) -> None:
-        """JWT + admin role → wildcard: passes without a permission lookup."""
+        """JWT holder with explicit grant → passes (role is label-only)."""
         from dependencies.auth import require_permission
 
         checker = require_permission("configuration:write")
         request = self._jwt_request()
 
-        with (
-            patch(
-                "dependencies.auth.get_user_role",
-                new=AsyncMock(return_value="admin"),
-            ),
-            patch(
-                "dependencies.auth.get_effective_permissions",
-                new=AsyncMock(side_effect=AssertionError("must not be called")),
-            ),
+        with patch(
+            "dependencies.auth.get_effective_permissions",
+            new=AsyncMock(return_value=frozenset({"configuration:write"})),
         ):
             result = await checker(request, self.ORG_ID_STR, db=MagicMock())
         assert result == self.ORG_ID_STR
 
     @pytest.mark.asyncio
     async def test_jwt_admin_role_allows_members_write(self) -> None:
-        """JWT + admin role → wildcard: passes for ``members:write`` too."""
+        """JWT holder with members:write grant → passes."""
         from dependencies.auth import require_permission
 
         checker = require_permission("members:write")
         request = self._jwt_request()
 
         with patch(
-            "dependencies.auth.get_user_role",
-            new=AsyncMock(return_value="admin"),
+            "dependencies.auth.get_effective_permissions",
+            new=AsyncMock(return_value=frozenset({"members:write"})),
         ):
             result = await checker(request, self.ORG_ID_STR, db=MagicMock())
         assert result == self.ORG_ID_STR
@@ -137,15 +136,9 @@ class TestRequirePermission:
         checker = require_permission("project:write")
         request = self._jwt_request()
 
-        with (
-            patch(
-                "dependencies.auth.get_user_role",
-                new=AsyncMock(return_value="member"),
-            ),
-            patch(
-                "dependencies.auth.get_effective_permissions",
-                new=AsyncMock(return_value=frozenset({"project:read", "project:write"})),
-            ),
+        with patch(
+            "dependencies.auth.get_effective_permissions",
+            new=AsyncMock(return_value=frozenset({"project:read", "project:write"})),
         ):
             result = await checker(request, self.ORG_ID_STR, db=MagicMock())
         assert result == self.ORG_ID_STR
@@ -159,10 +152,6 @@ class TestRequirePermission:
         request = self._jwt_request()
 
         with (
-            patch(
-                "dependencies.auth.get_user_role",
-                new=AsyncMock(return_value="member"),
-            ),
             patch(
                 "dependencies.auth.get_effective_permissions",
                 new=AsyncMock(return_value=frozenset({"project:read"})),
@@ -258,17 +247,13 @@ class TestRequirePermission:
 
     @pytest.mark.asyncio
     async def test_infra_failure_fails_closed_to_403(self) -> None:
-        """Role lookup fails closed to member + empty perms → 403 deny."""
+        """Empty perms → 403 deny (fail-closed)."""
         from dependencies.auth import require_permission
 
         checker = require_permission("project:read")
         request = self._jwt_request()
 
         with (
-            patch(
-                "dependencies.auth.get_user_role",
-                new=AsyncMock(return_value="member"),
-            ),
             patch(
                 "dependencies.auth.get_effective_permissions",
                 new=AsyncMock(return_value=frozenset()),
@@ -330,15 +315,9 @@ class TestRequirePermissionOrSelf:
         checker = require_permission_or_self("members:read")
         request = self._jwt_request(self.USER_ID_STR)
 
-        with (
-            patch(
-                "dependencies.auth.get_user_role",
-                new=AsyncMock(return_value="member"),
-            ),
-            patch(
-                "dependencies.auth.get_effective_permissions",
-                new=AsyncMock(return_value=frozenset({"members:read"})),
-            ),
+        with patch(
+            "dependencies.auth.get_effective_permissions",
+            new=AsyncMock(return_value=frozenset({"members:read"})),
         ):
             result = await checker(
                 request,
@@ -358,10 +337,6 @@ class TestRequirePermissionOrSelf:
 
         with (
             patch(
-                "dependencies.auth.get_user_role",
-                new=AsyncMock(return_value="member"),
-            ),
-            patch(
                 "dependencies.auth.get_effective_permissions",
                 new=AsyncMock(return_value=frozenset({"project:read"})),
             ),
@@ -377,12 +352,7 @@ class TestRequirePermissionOrSelf:
 
     @pytest.mark.asyncio
     async def test_api_key_matching_user_id_still_requires_permission(self) -> None:
-        """API key whose creator matches the path user → 403 (no self-bypass).
-
-        Self-bypass is JWT-session only: an API key carries its creator's
-        id in ``state.user_id`` but must not reach org-scoped personal
-        endpoints via that identity.
-        """
+        """API key whose creator matches the path user → 403 (no self-bypass)."""
         from dependencies.auth import require_permission_or_self
 
         checker = require_permission_or_self("members:read")
@@ -406,19 +376,13 @@ class TestGetDashboardUser:
     USER_ID_STR = "00000000-0000-0000-0000-000000000002"
 
     def _jwt_request(self, path: str = "/v1/users", method: str = "GET"):
-        """Build a JWT-authenticated request mock.
-
-        ``app.state.redis`` is mocked with the must-change flag reading
-        False so the (fail-closed) gate passes; ``_flag_request`` opts
-        into a True flag.
-        """
         request = MagicMock(spec=Request)
         request.state.auth_type = "jwt"
         request.state.user_id = self.USER_ID_STR
         request.url.path = path
         request.method = method
         redis = AsyncMock()
-        redis.get.return_value = b"0"  # cached must_change_password = False
+        redis.get.return_value = b"0"
         request.app.state.redis = redis
         return request
 
@@ -469,13 +433,11 @@ class TestGetDashboardUser:
             await get_dashboard_user(request, self.ORG_ID_STR)
         assert exc.value.status_code == 401
 
-    # ── Must-change-password gate ────────────────────────────────────────
-
     def _flag_request(self, path: str, method: str = "GET") -> MagicMock:
         """Build a JWT request with a Redis mock whose flag reads True."""
         request = self._jwt_request(path=path, method=method)
         redis = MagicMock()
-        redis.get.return_value = b"1"  # cached must_change_password = True
+        redis.get.return_value = b"1"
         request.app.state.redis = redis
         return request
 
@@ -532,7 +494,7 @@ class TestGetDashboardUser:
 
 
 class TestRequireAdmin:
-    """require_admin: JWT + DB-verified admin role (no org check)."""
+    """require_permission('platform:manage'): explicit-grant gate (no role wildcard)."""
 
     ADMIN_USER_ID_STR = "00000000-0000-0000-0000-0000000000bb"
 
@@ -549,17 +511,15 @@ class TestRequireAdmin:
 
     @pytest.mark.asyncio
     async def test_admin_role_passes(self) -> None:
-        """DB-verified admin → returns user_id."""
-        from dependencies.auth import require_admin
+        """Explicit platform:manage grant → returns user_id."""
+        from dependencies.auth import require_permission
 
         request = self._admin_request()
-        with (
-            patch(
-                "dependencies.auth.get_user_role",
-                new=AsyncMock(return_value="admin"),
-            ),
+        with patch(
+            "dependencies.auth.get_effective_permissions",
+            new=AsyncMock(return_value=frozenset({"platform:manage"})),
         ):
-            result = await require_admin(
+            result = await require_permission("platform:manage")(
                 request,
                 self.ADMIN_USER_ID_STR,
                 AsyncMock(),
@@ -568,18 +528,18 @@ class TestRequireAdmin:
 
     @pytest.mark.asyncio
     async def test_legacy_superadmin_string_denied_403(self) -> None:
-        """Role collapse: the legacy ``superadmin`` string is not wildcard — 403."""
-        from dependencies.auth import require_admin
+        """Role label alone grants nothing — empty perms → 403."""
+        from dependencies.auth import require_permission
 
         request = self._admin_request()
         with (
             patch(
-                "dependencies.auth.get_user_role",
-                new=AsyncMock(return_value="superadmin"),
+                "dependencies.auth.get_effective_permissions",
+                new=AsyncMock(return_value=frozenset()),
             ),
             pytest.raises(HTTPException) as exc,
         ):
-            await require_admin(
+            await require_permission("platform:manage")(
                 request,
                 self.ADMIN_USER_ID_STR,
                 AsyncMock(),
@@ -588,18 +548,18 @@ class TestRequireAdmin:
 
     @pytest.mark.asyncio
     async def test_member_role_denied_403(self) -> None:
-        """Non-admin role → 403 (fail-closed)."""
-        from dependencies.auth import require_admin
+        """Non-holder → 403 (fail-closed)."""
+        from dependencies.auth import require_permission
 
         request = self._admin_request()
         with (
             patch(
-                "dependencies.auth.get_user_role",
-                new=AsyncMock(return_value="member"),
+                "dependencies.auth.get_effective_permissions",
+                new=AsyncMock(return_value=frozenset({"project:read"})),
             ),
             pytest.raises(HTTPException) as exc,
         ):
-            await require_admin(
+            await require_permission("platform:manage")(
                 request,
                 self.ADMIN_USER_ID_STR,
                 AsyncMock(),
@@ -608,31 +568,30 @@ class TestRequireAdmin:
 
 
 class TestGetCurrentUserId:
-    """get_current_user_id: returns authenticated user as UUID."""
+    """get_user_id: mandatory auth returns the user-id string."""
 
     ORG_ID_STR = "00000000-0000-0000-0000-000000000001"
     USER_ID_STR = "00000000-0000-0000-0000-000000000002"
 
     @pytest.mark.asyncio
     async def test_returns_uuid_when_user_id_present(self) -> None:
-        """user_id in request.state → returns UUID."""
-        from dependencies.auth import get_current_user_id
+        """user_id in request.state → returns the id string."""
+        from dependencies.auth import get_user_id
 
         request = MagicMock(spec=Request)
         request.state.user_id = self.USER_ID_STR
 
-        result = await get_current_user_id(request, self.ORG_ID_STR)
-        assert isinstance(result, UUID)
-        assert result == UUID(self.USER_ID_STR)
+        result = await get_user_id(request, None)
+        assert result == self.USER_ID_STR
 
     @pytest.mark.asyncio
     async def test_raises_401_when_user_id_missing(self) -> None:
         """user_id absent → raises 401."""
-        from dependencies.auth import get_current_user_id
+        from dependencies.auth import get_user_id
 
         request = MagicMock(spec=Request)
         request.state.user_id = None
 
         with pytest.raises(HTTPException) as exc:
-            await get_current_user_id(request, self.ORG_ID_STR)
+            await get_user_id(request, None)
         assert exc.value.status_code == 401

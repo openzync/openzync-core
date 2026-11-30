@@ -29,13 +29,13 @@ USER_ID = UUID("00000000-0000-0000-0000-000000000002")
 def _stub_platform_scope() -> object:
     """Pin non-holder scope: tests assert shapes, not the RBAC boundary.
 
-    ``resolve_platform_scope`` consults ``has_platform_manage`` (module
-    global in ``dependencies.auth``); the bare AsyncMock session/redis
-    below would crash the real lookup.
+    ``resolve_platform_scope`` consults ``get_effective_permissions``
+    (explicit grants); the bare AsyncMock session/redis below would
+    crash the real lookup.
     """
     with patch(
-        "dependencies.auth.has_platform_manage",
-        new=AsyncMock(return_value=False),
+        "dependencies.auth.get_effective_permissions",
+        new=AsyncMock(return_value=frozenset()),
     ):
         yield  # type: ignore[misc]
 
@@ -54,15 +54,24 @@ def _stats_response() -> OrgStatsResponse:
 
 def _build_app(service: AsyncMock) -> FastAPI:
     """Create a minimal FastAPI app with the stats router."""
-    from dependencies.auth import require_user_id
+    from fastapi import Request
+
+    from dependencies.auth import get_user_id
     from dependencies.db import get_db
 
     app = FastAPI()
     app.state.redis = AsyncMock()
     app.dependency_overrides[get_db] = lambda: AsyncMock()
-    app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+    app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
     app.dependency_overrides[_get_admin_stats_service] = lambda: service
     app.include_router(router)
+
+    @app.middleware("http")
+    async def _mock_auth(request: Request, call_next):
+        request.state.user_id = str(USER_ID)
+        request.state.auth_type = "jwt"
+        return await call_next(request)
+
     return app
 
 

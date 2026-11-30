@@ -78,7 +78,6 @@ def _make_app(*, authenticated: bool) -> FastAPI:
 
         @app.middleware("http")
         async def _auth(request, call_next):  # type: ignore[no-untyped-def]
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             return await call_next(request)
@@ -101,13 +100,13 @@ def _mock_service(
 def _stub_platform_scope() -> object:
     """Stub the holder check: tests pin filtering, not the RBAC boundary.
 
-    ``resolve_platform_scope`` consults ``has_platform_manage`` (module
-    global in ``dependencies.auth``); a bare AsyncMock redis/DB would
+    ``resolve_platform_scope`` consults ``get_effective_permissions``
+    (explicit grants, role is label-only); a bare AsyncMock redis/DB would
     crash the real lookup, so non-holder scope is pinned here.
     """
     with patch(
-        "dependencies.auth.has_platform_manage",
-        new=AsyncMock(return_value=False),
+        "dependencies.auth.get_effective_permissions",
+        new=AsyncMock(return_value=frozenset()),
     ):
         yield  # type: ignore[misc]
 

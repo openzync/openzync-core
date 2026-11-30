@@ -715,8 +715,13 @@ class AuthMiddleware:
                         )
                         return
                     scope["state"]["auth_type"] = "api_key"
-                    scope["state"]["user_id"] = cached["user_id"]
-                    scope["state"]["created_by"] = cached.get("created_by")
+                    scope["state"]["user_id"] = str(cached["user_id"])
+                    created_by_cached = cached.get("created_by")
+                    scope["state"]["created_by"] = (
+                        str(created_by_cached)
+                        if created_by_cached is not None
+                        else None
+                    )
                     scope["state"]["api_key_permissions"] = cached["permissions"]
                     scope["state"]["api_key_project_id"] = cached.get("project_id")
                     scope["state"]["api_key_id"] = cached.get("api_key_id")
@@ -896,9 +901,14 @@ class AuthMiddleware:
                 return
 
         # ── Set request state ────────────────────────────────────────────
-        user_id_val: str = key_data["user_id"]
+        # Normalize to str at the source: the DB returns UUID objects for
+        # these columns, but downstream state is typed (and consumed) as str.
+        user_id_val: str = str(key_data["user_id"])
         permissions: list[str] = key_data["permissions"]
-        created_by: str | None = key_data.get("created_by")
+        created_by_raw = key_data.get("created_by")
+        created_by: str | None = (
+            str(created_by_raw) if created_by_raw is not None else None
+        )
 
         scope["state"]["auth_type"] = "api_key"
         scope["state"]["user_id"] = user_id_val

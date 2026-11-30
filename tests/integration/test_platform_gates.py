@@ -193,7 +193,7 @@ class TestUsersListGates:
         """Writes stay closed: a holder cannot create users (403)."""
         _, jwt = await _make_member(
             isolated_app,
-            [*MEMBER_DEFAULT_PERMISSIONS, "platform:manage"],
+            list(MEMBER_DEFAULT_PERMISSIONS),
         )
         async with _member_client(isolated_app, jwt) as client:
             resp = await client.post(

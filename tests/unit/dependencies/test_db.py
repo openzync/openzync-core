@@ -271,6 +271,7 @@ class TestGetDbAdmin:
     def request_with_session(self) -> MagicMock:
         req = MagicMock()
         req.app.state.db_session_factory = MagicMock()
+        req.app.state.redis = AsyncMock()
         req.state.user_id = "00000000-0000-0000-0000-000000000003"
         return req
 
@@ -301,16 +302,15 @@ class TestGetDbAdmin:
         verify_and_bypass_sessions: tuple[AsyncMock, AsyncMock],
         two_session_factory: MagicMock,
     ) -> None:
-        """The admin role check runs on a session with get_db's RLS context.
+        """The explicit-grant check runs on a session with get_db's RLS context.
 
         Fail-closed: the tenant context is bound on the verify session
-        BEFORE _ensure_admin's role lookup, so the lookup is subject
+        BEFORE the get_effective_permissions lookup, so the lookup is subject
         to the same row visibility as every other query in the app — the
         bypass is pinned OFF, not on.  The context is released (the
         remembered context is dropped and the transaction is rolled back)
         before the pool takes the connection back.
         """
-        from dependencies.auth import _ensure_admin  # noqa: F401  — patch target
         from dependencies.db import get_db_admin
 
         verify, bypass = verify_and_bypass_sessions
@@ -322,13 +322,14 @@ class TestGetDbAdmin:
 
         checked_on: list[object] = []
 
-        async def record_ensure(*args: object, **kwargs: object) -> None:
-            checked_on.append(args[2])
-            events.append("verify:ensure_admin")
+        async def record_perms(*args: object, **kwargs: object) -> frozenset[str]:
+            checked_on.append(args[1])
+            events.append("verify:get_effective_permissions")
+            return frozenset({"platform:manage"})
 
         with patch(
-            "dependencies.auth._ensure_admin",
-            new=AsyncMock(side_effect=record_ensure),
+            "dependencies.db.get_effective_permissions",
+            new=AsyncMock(side_effect=record_perms),
         ):
             gen = get_db_admin(request_with_session)
             session = await gen.__anext__()
@@ -337,7 +338,7 @@ class TestGetDbAdmin:
             with pytest.raises(StopAsyncIteration):
                 await gen.__anext__()
 
-        # The role lookup ran on the verify session.
+        # The permission lookup ran on the verify session.
         assert checked_on == [verify]
 
         # The context is bound on the verify session, transaction-locally,
@@ -349,11 +350,11 @@ class TestGetDbAdmin:
             "bypass_rls": "false",
         }
 
-        # The context is bound before the role check and released after it;
+        # The context is bound before the grant check and released after it;
         # the bypass session is only opened once the check has passed.
         assert events == [
             "verify:execute",
-            "verify:ensure_admin",
+            "verify:get_effective_permissions",
             "verify:rollback(tx_open=True)",
             "bypass:execute",
             "bypass:execute",
@@ -384,7 +385,10 @@ class TestGetDbAdmin:
         _instrument(verify, events, "verify:")
         _instrument(bypass, events, "bypass:")
 
-        with patch("dependencies.auth._ensure_admin", new=AsyncMock()):
+        with patch(
+            "dependencies.db.get_effective_permissions",
+            new=AsyncMock(return_value=frozenset({"platform:manage"})),
+        ):
             gen = get_db_admin(request_with_session)
             session = await gen.__anext__()
             assert session is bypass
@@ -419,17 +423,20 @@ class TestGetDbAdmin:
 
     @pytest.mark.asyncio
     async def test_raises_runtime_error_when_state_missing(self) -> None:
-        """No user_id/user_id on request.state → RuntimeError (fail-closed)."""
+        """No user_id on request.state → 401 (fail-closed)."""
+        from fastapi import HTTPException
+
         from dependencies.db import get_db_admin
 
         request = MagicMock()
         request.app.state.db_session_factory = MagicMock()
-        request.state.user_id = None
+        request.app.state.redis = AsyncMock()
         request.state.user_id = None
 
-        with pytest.raises(RuntimeError, match="requires an authenticated JWT"):
+        with pytest.raises(HTTPException) as exc:
             async for _ in get_db_admin(request):
                 pass  # noqa
+        assert exc.value.status_code == 401
 
 
 def _cm(session: AsyncMock) -> AsyncMock:

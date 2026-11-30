@@ -150,8 +150,8 @@ class TestUpdatePlatformConfigRequest:
             UpdatePlatformConfigRequest(graph_max_traversal_depth=20)
 
     def test_postgres_graph_backend_hard_rejected(self) -> None:
-        """postgres graph_backend is hard-rejected — deprecated, removal v1.1.0."""
-        with pytest.raises(Exception, match=r"PostgreSQL graph backend.*v1\.1\.0.*410"):
+        """postgres graph_backend is rejected by the strict Literal."""
+        with pytest.raises(Exception, match="Input should be"):
             UpdatePlatformConfigRequest(graph_backend="postgres")
 
     def test_falkordb_and_surrealdb_allowed(self) -> None:
@@ -163,7 +163,6 @@ class TestUpdatePlatformConfigRequest:
             UpdatePlatformConfigRequest(graph_backend="surrealdb").graph_backend
             == "surrealdb"
         )
-        assert UpdatePlatformConfigRequest(graph_backend="none").graph_backend == "none"
         assert UpdatePlatformConfigRequest(graph_backend=None).graph_backend is None
 
 

@@ -96,8 +96,8 @@ async def test_update_member_role_200_persists() -> None:
     app.dependency_overrides[get_admin_user_service] = lambda: service
 
     with patch(
-        "dependencies.auth.get_user_role",
-        new=AsyncMock(return_value="admin"),
+        "dependencies.auth.get_effective_permissions",
+        new=AsyncMock(return_value=frozenset({"platform:manage", "members:write"})),
     ):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -124,8 +124,8 @@ async def test_update_member_role_invalid_role_422() -> None:
     app = _make_app()
 
     with patch(
-        "dependencies.auth.get_user_role",
-        new=AsyncMock(return_value="admin"),
+        "dependencies.auth.get_effective_permissions",
+        new=AsyncMock(return_value=frozenset({"platform:manage", "members:write"})),
     ):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -150,8 +150,8 @@ async def test_update_member_role_missing_user_404() -> None:
     app.dependency_overrides[get_admin_user_service] = lambda: service
 
     with patch(
-        "dependencies.auth.get_user_role",
-        new=AsyncMock(return_value="admin"),
+        "dependencies.auth.get_effective_permissions",
+        new=AsyncMock(return_value=frozenset({"platform:manage", "members:write"})),
     ):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
