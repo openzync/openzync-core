@@ -50,7 +50,7 @@ class TestSearchRouter:
         self.dispatcher_mock.create_all_backends.return_value = []
 
         self.db_mock = AsyncMock()
-        self.org_config_mock = PlatformConfigBase(graph_backend="none")
+        self.org_config_mock = PlatformConfigBase(graph_backend=None)
 
         self.app = FastAPI()
         self.app.include_router(router)

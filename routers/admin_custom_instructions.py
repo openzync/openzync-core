@@ -81,12 +81,10 @@ async def set_custom_instructions(
     The existing instructions in the ``extraction`` scope are deleted and
     replaced atomically with the provided list.
     """
-    instructions_data = [i.model_dump() for i in body.instructions]
     instructions = await service.set_for_scope(
         user_id=uuid.UUID(user_id),
         scope="extraction",
-        target_id=None,
-        instructions=instructions_data,
+        instructions=body.instructions,
     )
     return CustomInstructionsResponse(
         data=[CustomInstructionSchema(name=i.name, text=i.text) for i in instructions],

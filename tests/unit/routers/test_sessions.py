@@ -140,7 +140,7 @@ class TestDeleteSessionResponse:
             session_id=session_id,
             service=service,
             _=None,
-            user_id=user_id,
+            user_id=str(user_id),
             project_id=project_id,
         )
 

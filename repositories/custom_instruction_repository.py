@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.exceptions import ValidationError
-from models.custom_instruction import CustomInstruction
+from models.custom_instruction import CustomInstruction, CustomInstructionScope
 
 
 class CustomInstructionRepository:
@@ -28,16 +28,13 @@ class CustomInstructionRepository:
     async def get_by_scope(
         self,
         user_id: uuid.UUID,
-        scope: str,
-        target_id: uuid.UUID | None = None,
+        scope: CustomInstructionScope,
     ) -> list[CustomInstruction]:
-        """Fetch instructions for a given scope + target.
+        """Fetch instructions for a given scope.
 
         Args:
             user_id: The owning user UUID.
             scope: Instruction scope (``extraction`` or ``user_summary``).
-            target_id: Optional target entity UUID.  ``None`` fetches
-                platform-level instructions for the scope.
 
         Returns:
             Ordered list of matching ``CustomInstruction`` objects, ordered
@@ -47,10 +44,6 @@ class CustomInstructionRepository:
             CustomInstruction.user_id == user_id,
             CustomInstruction.scope == scope,
         ]
-        if target_id is not None:
-            conditions.append(CustomInstruction.target_id == target_id)
-        else:
-            conditions.append(CustomInstruction.target_id.is_(None))
 
         result = await self._db.execute(
             select(CustomInstruction).where(*conditions).order_by(CustomInstruction.name)
@@ -60,11 +53,10 @@ class CustomInstructionRepository:
     async def set_by_scope(
         self,
         user_id: uuid.UUID,
-        scope: str,
-        target_id: uuid.UUID | None,
+        scope: CustomInstructionScope,
         instructions: list[dict],
     ) -> list[CustomInstruction]:
-        """Atomically replace all instructions for a scope + target.
+        """Atomically replace all instructions for a scope.
 
         Deletes all existing rows matching the key, then bulk-inserts the
         provided instruction dicts.  Duplicate-name rejection lives in the
@@ -74,8 +66,6 @@ class CustomInstructionRepository:
         Args:
             user_id: The owning user UUID.
             scope: Instruction scope.
-            target_id: Optional target entity UUID.  ``None`` replaces
-                platform-level instructions.
             instructions: List of ``{name, text}`` dicts to insert.
 
         Returns:
@@ -86,15 +76,11 @@ class CustomInstructionRepository:
             ValidationError: If the unique index rejects the insert because
                 a concurrent write created the same name (422).
         """
-        # Delete all existing for this scope+target
+        # Delete all existing for this scope
         delete_conditions = [
             CustomInstruction.user_id == user_id,
             CustomInstruction.scope == scope,
         ]
-        if target_id is not None:
-            delete_conditions.append(CustomInstruction.target_id == target_id)
-        else:
-            delete_conditions.append(CustomInstruction.target_id.is_(None))
 
         await self._db.execute(
             delete(CustomInstruction).where(*delete_conditions)
@@ -106,7 +92,6 @@ class CustomInstructionRepository:
             obj = CustomInstruction(
                 user_id=user_id,
                 scope=scope,
-                target_id=target_id,
                 name=instr["name"],
                 text=instr["text"],
             )
@@ -132,25 +117,18 @@ class CustomInstructionRepository:
     async def delete_by_scope(
         self,
         user_id: uuid.UUID,
-        scope: str,
-        target_id: uuid.UUID | None = None,
+        scope: CustomInstructionScope,
     ) -> None:
-        """Delete all instructions for a scope + target.
+        """Delete all instructions for a scope.
 
         Args:
             user_id: The owning user UUID.
             scope: Instruction scope.
-            target_id: Optional target entity UUID.  ``None`` deletes
-                platform-level instructions for the given scope.
         """
         del_conds = [
             CustomInstruction.user_id == user_id,
             CustomInstruction.scope == scope,
         ]
-        if target_id is not None:
-            del_conds.append(CustomInstruction.target_id == target_id)
-        else:
-            del_conds.append(CustomInstruction.target_id.is_(None))
 
         await self._db.execute(delete(CustomInstruction).where(*del_conds))
         await self._db.flush()

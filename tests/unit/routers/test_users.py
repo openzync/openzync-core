@@ -30,19 +30,26 @@ PROJECT_ID = UUID("00000000-0000-0000-0000-000000000003")
 def _stub_admin_gate() -> None:
     """Make the admin gate pass for every test in this file.
 
-    The router gates with ``require_admin`` /
-    ``require_admin_or_self`` — both funnel through
-    ``dependencies.auth._ensure_admin`` (DB-verified, fail-closed).
-    Stubbing the role lookup to ``admin`` keeps the REAL gate wiring
-    in place while the HTTP-adapter assertions stay focused: every gate
-    passes, and the deny-path tests below only re-patch the role to
-    ``member``.  The real gate matrix is covered by
+    The router gates with ``require_permission("platform:manage")`` /
+    ``require_permission_or_self(...)`` — both funnel through
+    ``dependencies.auth.get_effective_permissions`` (explicit grants,
+    role is label-only).  Stubbing the lookup to a broad grant set
+    keeps the REAL gate wiring in place while the HTTP-adapter
+    assertions stay focused.  The real gate matrix is covered by
     ``test_admin_gate_matrix.py``.
     """
     with (
         patch(
-            "dependencies.auth.get_user_role",
-            new=AsyncMock(return_value="admin"),
+            "dependencies.auth.get_effective_permissions",
+            new=AsyncMock(
+                return_value=frozenset({
+                    "platform:manage",
+                    "members:read",
+                    "members:write",
+                    "configuration:read",
+                    "configuration:write",
+                })
+            ),
         ),
         patch(
             "dependencies.auth.get_must_change_password",
@@ -83,7 +90,7 @@ class TestUsersRouter:
             _make_user_response(),
         )
 
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_service, router
 
@@ -94,11 +101,10 @@ class TestUsersRouter:
         app.dependency_overrides[get_user_service] = lambda: mock_instance
         from dependencies.services import get_admin_user_service as _super_svc
         app.dependency_overrides[_super_svc] = lambda: mock_instance
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -129,7 +135,7 @@ class TestUsersRouter:
         mock_instance = AsyncMock()
         mock_user_service.return_value = mock_instance
 
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_service, router
 
@@ -140,11 +146,10 @@ class TestUsersRouter:
         app.dependency_overrides[get_user_service] = lambda: mock_instance
         from dependencies.services import get_admin_user_service as _super_svc
         app.dependency_overrides[_super_svc] = lambda: mock_instance
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -165,7 +170,7 @@ class TestUsersRouter:
         mock_instance = AsyncMock()
         mock_user_service.return_value = mock_instance
 
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_service, router
 
@@ -176,11 +181,10 @@ class TestUsersRouter:
         app.dependency_overrides[get_user_service] = lambda: mock_instance
         from dependencies.services import get_admin_user_service as _super_svc
         app.dependency_overrides[_super_svc] = lambda: mock_instance
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -211,7 +215,7 @@ class TestUsersRouter:
             has_more=False,
         )
 
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_service, router
 
@@ -222,11 +226,10 @@ class TestUsersRouter:
         app.dependency_overrides[get_user_service] = lambda: mock_instance
         from dependencies.services import get_admin_user_service as _super_svc
         app.dependency_overrides[_super_svc] = lambda: mock_instance
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -257,7 +260,7 @@ class TestUsersRouter:
             }),
         )
 
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_service, router
 
@@ -268,11 +271,10 @@ class TestUsersRouter:
         app.dependency_overrides[get_user_service] = lambda: mock_instance
         from dependencies.services import get_admin_user_service as _super_svc
         app.dependency_overrides[_super_svc] = lambda: mock_instance
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -300,7 +302,7 @@ class TestUsersRouter:
             detail={"user_id": str(USER_ID)},
         )
 
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_service, router
 
@@ -312,11 +314,10 @@ class TestUsersRouter:
         app.dependency_overrides[get_user_service] = lambda: mock_instance
         from dependencies.services import get_admin_user_service as _super_svc
         app.dependency_overrides[_super_svc] = lambda: mock_instance
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -339,7 +340,7 @@ class TestUsersRouter:
             _make_user_response({"name": "Alice B."}),
         )
 
-        from dependencies.auth import get_actor_permissions, require_user_id
+        from dependencies.auth import get_actor_permissions, get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_service, router
 
@@ -350,12 +351,11 @@ class TestUsersRouter:
         app.dependency_overrides[get_user_service] = lambda: mock_instance
         from dependencies.services import get_admin_user_service as _super_svc
         app.dependency_overrides[_super_svc] = lambda: mock_instance
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
         app.dependency_overrides[get_actor_permissions] = lambda: None
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -382,7 +382,7 @@ class TestUsersRouter:
         mock_user_service.return_value = mock_instance
         mock_instance.delete_user.return_value = None
 
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_service, router
 
@@ -393,11 +393,10 @@ class TestUsersRouter:
         app.dependency_overrides[get_user_service] = lambda: mock_instance
         from dependencies.services import get_admin_user_service as _super_svc
         app.dependency_overrides[_super_svc] = lambda: mock_instance
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -426,7 +425,7 @@ class TestUsersRouter:
             updated_at=datetime(2026, 1, 1, tzinfo=UTC),
         )
 
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_summary_service, router
 
@@ -439,11 +438,10 @@ class TestUsersRouter:
         # signature confusing FastAPI's dependency analysis.
         app.dependency_overrides[get_db] = lambda: AsyncMock()
         app.dependency_overrides[get_user_summary_service] = lambda: mock_instance
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -474,7 +472,7 @@ class TestUsersRouter:
         mock_summary_service.return_value = mock_instance
         mock_instance.get_summary.return_value = None
 
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_summary_service, router
 
@@ -483,11 +481,10 @@ class TestUsersRouter:
         app.include_router(router)
         app.dependency_overrides[get_db] = lambda: AsyncMock()
         app.dependency_overrides[get_user_summary_service] = lambda: mock_instance
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -526,7 +523,6 @@ class TestUsersRouter:
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -566,7 +562,6 @@ class TestUsersRouter:
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -592,7 +587,7 @@ class TestUsersRouter:
             {"name": "legal_domain", "text": "Focus on legal terms."},
         ]
 
-        from dependencies.auth import require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_summary_service, router
 
@@ -601,11 +596,10 @@ class TestUsersRouter:
         app.include_router(router)
         app.dependency_overrides[get_db] = lambda: AsyncMock()
         app.dependency_overrides[get_user_summary_service] = lambda: mock_instance
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -648,7 +642,6 @@ class TestUsersRouter:
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)
@@ -693,7 +686,6 @@ class TestUsersRouter:
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
-            request.state.user_id = str(ORG_ID)
             request.state.user_id = str(USER_ID)
             request.state.auth_type = "jwt"
             response = await call_next(request)

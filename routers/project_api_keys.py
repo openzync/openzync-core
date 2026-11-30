@@ -20,8 +20,7 @@ from core.audit import audit_action
 from core.redis import get_redis
 from dependencies.auth import (
     get_actor_permissions,
-    get_current_user_id,
-    require_user_id,
+    get_user_id,
     require_permission,
 )
 from dependencies.db import get_db
@@ -64,7 +63,7 @@ async def list_api_keys(
     service: ApiKeyService = Depends(_get_service),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:manage")),
-    user_id: str = Depends(require_user_id),
+    user_id: str = Depends(get_user_id),
     sort_by: ApiKeySortBy | None = Query(
         default=None, description="Sort key (default created_at)."
     ),
@@ -114,8 +113,8 @@ async def create_api_key(
     service: ApiKeyService = Depends(_get_service),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:manage")),
-    user_id: str = Depends(require_user_id),
-    actor_permissions: frozenset[str] | None = Depends(get_actor_permissions),
+    user_id: str = Depends(get_user_id),
+    actor_permissions: frozenset[str] = Depends(get_actor_permissions),
 ) -> ApiKeyCreatedResponse:
     """Create a new project-scoped API key.
 
@@ -127,8 +126,9 @@ async def create_api_key(
         user_id: Authenticated user ID.
         user_id: Authenticated user UUID (stored as ``created_by`` for
             attribution in API-key-authenticated requests).
-        actor_permissions: Creator's grantable set (``None`` = wildcard);
-            the key's permissions are capped to it.
+        actor_permissions: Creator's explicit grantable set (fail-closed —
+            an empty set caps the key to nothing); the key's permissions
+            are capped to it.
 
     Returns:
         The new key with the raw value (shown once).
@@ -171,7 +171,7 @@ async def revoke_api_key(
     service: ApiKeyService = Depends(_get_service),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:manage")),
-    user_id: str = Depends(require_user_id),
+    user_id: str = Depends(get_user_id),
 ) -> Response:
     """Revoke (soft-delete) a project-scoped API key.
 

@@ -295,7 +295,7 @@ class TestAuthMiddleware:
     @pytest.mark.asyncio
     async def test_jwt_mcp_claim_blocks_dashboard_route_403(self) -> None:
         """A JWT with mcp=True is rejected with 403 on ANY non-exempt route —
-        including member surfaces that authenticate via get_current_user_id
+        including member surfaces that authenticate via get_user_id
         (the middleware gate closes the dependency-level gap)."""
         token = self._create_jwt(mcp=True)
         app = self._create_app()
@@ -351,12 +351,12 @@ class TestAuthMiddleware:
     # ── Must-change-password gate — REAL /v1/users router ─────────────────
     # The generic 403 test above uses a stub route.  These pin the observed
     # contract on the surface it names: GET /v1/users (a route that
-    # authenticates via get_current_user_id) under the REAL AuthMiddleware
+    # authenticates via get_user_id) under the REAL AuthMiddleware
     # + REAL users router — the middleware must 403 before the route runs.
 
     def _create_users_app(self) -> FastAPI:
         """Real users router + real AuthMiddleware, route deps mocked."""
-        from dependencies.auth import get_dashboard_user, require_user_id
+        from dependencies.auth import get_dashboard_user, get_user_id
         from dependencies.db import get_db
         from routers.users import get_user_service, router
 
@@ -373,7 +373,7 @@ class TestAuthMiddleware:
         )
 
         app.dependency_overrides[_super_svc] = lambda: service
-        app.dependency_overrides[require_user_id] = (
+        app.dependency_overrides[get_user_id] = (
             lambda: "00000000-0000-0000-0000-000000000001"
         )
         # note: the middleware already validated the JWT — downstream only
@@ -389,7 +389,7 @@ class TestAuthMiddleware:
     async def test_jwt_mcp_claim_blocks_get_users_403(self) -> None:
         """mcp=True JWT → GET /v1/users → 403 RFC 7807 before the route.
 
-        The middleware gate covers get_current_user_id surfaces — the
+        The middleware gate covers get_user_id surfaces — the
         users route is never reached.
         """
         token = self._create_jwt(mcp=True)
@@ -410,16 +410,17 @@ class TestAuthMiddleware:
     @pytest.mark.asyncio
     async def test_jwt_mcp_false_reaches_get_users_200(self) -> None:
         """mcp=False JWT → GET /v1/users passes the middleware (200)."""
-        token = self._create_jwt(mcp=False)
+        token = self._create_jwt(
+            sub="00000000-0000-0000-0000-000000000001", mcp=False
+        )
         app = self._create_users_app()
-        # GET /v1/users is admin-gated; this test pins
+        # GET /v1/users is platform:manage-gated; this test pins
         # the *middleware* contract, so stub the downstream gate.
         with (
             patch(
-                "dependencies.auth.get_user_role",
-                new=AsyncMock(return_value="admin"),
+                "dependencies.auth.get_effective_permissions",
+                new=AsyncMock(return_value=frozenset({"platform:manage"})),
             ),
-            patch("dependencies.auth._ensure_admin", new=AsyncMock()),
             patch(
                 "dependencies.auth.get_must_change_password",
                 new=AsyncMock(return_value=False),

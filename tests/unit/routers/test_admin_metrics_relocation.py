@@ -21,7 +21,7 @@ from fastapi import FastAPI, HTTPException, status
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from dependencies.auth import require_user_id
+from dependencies.auth import get_user_id
 from dependencies.db import get_db
 from routers import admin_metrics
 from routers.admin_metrics import router as metrics_router
@@ -74,7 +74,7 @@ def _create_app(*, include_stats: bool = False) -> tuple[FastAPI, AsyncMock]:
         return await call_next(request)
 
     app.dependency_overrides[get_db] = lambda: db_mock
-    app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+    app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
     app.include_router(metrics_router)
     if include_stats:
         app.include_router(stats_router)
@@ -201,7 +201,7 @@ async def test_metrics_endpoints_require_auth() -> None:
         )
 
     app.dependency_overrides[get_db] = lambda: db_mock
-    app.dependency_overrides[require_user_id] = _raise_401
+    app.dependency_overrides[get_user_id] = _raise_401
     app.include_router(metrics_router)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

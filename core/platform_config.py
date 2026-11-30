@@ -76,16 +76,20 @@ def _invalid_field_names(exc: PydanticValidationError) -> list[str]:
 def _with_graph_default(raw: dict[str, Any]) -> PlatformConfigBase:
     """Build an :class:`PlatformConfigBase` defaulting an unset graph backend.
 
+    The ``"falkordb"`` default applies ONLY when ``graph_backend`` is absent
+    from ``raw`` — an explicit ``None`` survives as disabled (``None``).
+
     Args:
         raw: The stored override dict (may be empty).
 
     Returns:
-        The validated config with ``graph_backend="falkordb"`` when unset.
+        The validated config with ``graph_backend="falkordb"`` when unset,
+        or ``graph_backend=None`` (disabled) when explicitly null.
 
     Raises:
         PlatformConfigValidationError: If stored values fail schema validation.
     """
-    if not raw.get("graph_backend"):
+    if "graph_backend" not in raw:
         raw = {**raw, "graph_backend": "falkordb"}
     try:
         return PlatformConfigBase(**raw)
@@ -236,6 +240,9 @@ async def update_platform_config(
     config (returning ``None`` on next read) — including nested keys, so
     ``{"enrichment": {"facts": None}}`` resets just the ``facts`` toggle
     (restoring its default ``True``) without touching sibling toggles.
+    Exception: ``graph_backend`` is exempt — an explicit ``None`` persists
+    as ``None`` in the stored JSONB (graph disabled) instead of popping
+    the key (which would re-default to ``"falkordb"`` on read).
 
     The DB (``users.config_override``) is the sole authoritative store —
     there is no dual-write.
@@ -269,7 +276,10 @@ async def update_platform_config(
     # patch (or a nested ``None`` reset) never wipes sibling keys.
     for key, value in update_dict.items():
         if value is None:
-            existing.pop(key, None)
+            if key == "graph_backend":
+                existing[key] = None
+            else:
+                existing.pop(key, None)
         elif isinstance(value, dict) and isinstance(existing.get(key), dict):
             nested = dict(existing[key])
             for nested_key, nested_value in value.items():

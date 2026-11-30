@@ -23,11 +23,10 @@ from core.audit import audit_action
 from core.exceptions import RateLimitError, ValidationError
 from core.rls import rls_bypass
 from dependencies.auth import (
-    _ensure_admin,
+    _check_permission,
     get_actor_permissions,
-    require_admin,
-    require_admin_or_self,
     require_permission,
+    require_permission_or_self,
 )
 from dependencies.db import get_db
 from dependencies.services import (
@@ -59,14 +58,14 @@ router = APIRouter(prefix="/v1/users", tags=["Users"])
 @audit_action("user.create", "user", "User created")
 async def create_user(
     body: CreateUserRequest,
-    user_id: str = Depends(require_admin),
+    user_id: str = Depends(require_permission("platform:manage")),
     service: UserService = Depends(get_admin_user_service),
 ) -> UserResponse:
     """Create a new user.
 
     The ``external_id`` is caller-defined and must be unique within the
     user scope. Returns 409 if a user with this ``external_id`` already
-    exists.  Admin-gated (JWT platform admin only).
+    exists.  Requires the ``platform:manage`` permission.
     """
     return await service.create_user(
         user_id=UUID(user_id),
@@ -80,11 +79,10 @@ async def create_user(
 
 @router.get("", response_model=UserListResponse)
 async def list_users(
-    # ⚠️ BREAKING: listing members now requires ``platform:manage`` —
-    # the admin role passes any require_permission via wildcard.
+    # Explicit ``platform:manage`` grant required — role is label-only.
     # Single decision point: this dependency is the only gate — the
     # query runs on the tenant session under a holder bypass, never
-    # through the admin-only get_db_admin (which 403s granted holders).
+    # through the grant-gated get_db_admin (which 403s non-holders).
     user_id: str = Depends(require_permission("platform:manage")),
     service: UserService = Depends(get_user_service),
     db: AsyncSession = Depends(get_db),  # noqa: B008
@@ -144,10 +142,10 @@ async def get_user(
     user_id: UUID,
     request: Request,
     service: UserService = Depends(get_user_service),
-    # ⚠️ BREAKING: reading another member's record now requires the platform
-    # admin role (role collapse — ``superadmin`` is gone); a JWT user may
+    # Reading another member's record requires the explicit
+    # ``members:read`` grant (role is label-only); a JWT user may
     # still fetch their own record.
-    _viewer_id: str = Depends(require_admin_or_self()),  # noqa: B008
+    _viewer_id: str = Depends(require_permission_or_self("members:read")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UserResponseWithStats:
     """Get a user by internal UUID.
@@ -155,11 +153,11 @@ async def get_user(
     Returns profile information plus aggregate statistics
     (message_count, fact_count, session_count).
     """
-    # note: tenant session for self-reads; an admin reading another
-    # member's row runs under a bypass (tenant policy would hide it).
-    # Only 403 (non-admin) is absorbed, 503 fails closed.
+    # note: tenant session for self-reads; a ``members:read`` holder
+    # reading another member's row runs under a bypass (tenant policy
+    # would hide it).  Only 403 (no grant) is absorbed, 503 fails closed.
     try:
-        await _ensure_admin(request, _viewer_id, db)
+        await _check_permission(request, db, "members:read")
         is_admin = True
     except HTTPException as exc:
         if exc.status_code != status.HTTP_403_FORBIDDEN:
@@ -178,8 +176,8 @@ async def update_user(
     body: UpdateUserRequest,
     request: Request,
     service: UserService = Depends(get_user_service),
-    _caller_id: str = Depends(require_admin_or_self()),  # noqa: B008
-    actor_permissions: frozenset[str] | None = Depends(get_actor_permissions),
+    _caller_id: str = Depends(require_permission_or_self("members:write")),  # noqa: B008
+    actor_permissions: frozenset[str] = Depends(get_actor_permissions),
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UserResponse:
     """Update user fields.
@@ -190,8 +188,8 @@ async def update_user(
     - At least one field must be provided.
     - ``role`` never changes via this endpoint — any ``role`` key is
       rejected with 422 at the schema boundary (``extra="forbid"``).
-    - ``permissions`` may only be changed by an admin (403 otherwise —
-      the service enforces this via ``is_admin``); you cannot change
+    - ``permissions`` may only be changed by a ``members:write`` holder
+      (403 otherwise — the service enforces this via ``is_admin``); you cannot change
       your own permissions.
     - The root user's role cannot be changed via this endpoint (422).
 
@@ -204,11 +202,11 @@ async def update_user(
             "At least one field (name, email, metadata, permissions) "
             "must be provided for update",
         )
-    # note: reuses the canonical DB-verified gate so the flag cannot drift
-    # from the dependency above; only 403 (non-admin) is absorbed,
+    # note: reuses the explicit-grant gate so the flag cannot drift
+    # from the dependency above; only 403 (no grant) is absorbed,
     # 503 (no cache) still fails closed.
     try:
-        await _ensure_admin(request, _caller_id, db)
+        await _check_permission(request, db, "members:write")
         is_admin = True
     except HTTPException as exc:
         if exc.status_code != status.HTTP_403_FORBIDDEN:
@@ -242,7 +240,7 @@ async def delete_user(
     user_id: UUID,
     request: Request,
     service: UserService = Depends(get_admin_user_service),
-    _writer_id: str = Depends(require_admin),  # noqa: B008
+    _writer_id: str = Depends(require_permission("platform:manage")),  # noqa: B008
 ) -> Response:
     """Delete a user and all associated data.
 
@@ -256,7 +254,7 @@ async def delete_user(
     If you re-create a user with the same ``external_id`` within the 30-day
     grace period, it will be treated as a new user.
 
-    Admin-gated (JWT platform admin only).  You cannot delete
+    Requires the ``platform:manage`` permission.  You cannot delete
     your own account, the user scope's last admin (422), or the root
     account (422).
     """
@@ -278,20 +276,21 @@ async def get_user_summary(
     user_id: UUID,
     request: Request,
     service: UserSummaryService = Depends(get_user_summary_service),
-    _viewer_id: str = Depends(require_admin_or_self()),  # noqa: B008
+    _viewer_id: str = Depends(require_permission_or_self("members:read")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UserSummaryResponse:
     """Get the current summary for a user.
 
-    Readable by the target user themself or a platform admin (JWT only).
+    Readable by the target user themself or a ``members:read`` holder
+    (JWT only).
 
     Returns 404 if no summary has been generated yet.
     """
-    # note: same DB-verified gate as update_user — an admin reading
-    # another member's row runs under a bypass, self reads keep the
-    # tenant session. Only 403 absorbed, 503 re-raised.
+    # note: same explicit-grant gate as update_user — a grant holder
+    # reading another member's row runs under a bypass, self reads keep
+    # the tenant session. Only 403 absorbed, 503 re-raised.
     try:
-        await _ensure_admin(request, _viewer_id, db)
+        await _check_permission(request, db, "members:read")
         is_admin = True
     except HTTPException as exc:
         if exc.status_code != status.HTTP_403_FORBIDDEN:
@@ -322,12 +321,12 @@ async def get_user_summary(
 async def trigger_user_summary(
     user_id: UUID,
     service: UserSummaryService = Depends(get_user_summary_service),
-    _writer_id: str = Depends(require_admin_or_self()),  # noqa: B008
+    _writer_id: str = Depends(require_permission_or_self("members:write")),  # noqa: B008
 ) -> UserSummaryTriggerResponse:
     """Trigger generation of a user summary.
 
     Enqueues an ARQ background job.  Gated on the target user themself or
-    a platform admin (JWT only): this mutates another user's data
+    a ``members:write`` holder (JWT only): this mutates another user's data
     and enqueues paid LLM work.  Rate-limited to once per 5 minutes
     per user (enforced via Redis).
     """
@@ -347,18 +346,19 @@ async def list_user_summary_instructions(
     user_id: UUID,
     request: Request,
     service: UserSummaryService = Depends(get_user_summary_service),
-    _viewer_id: str = Depends(require_admin_or_self()),  # noqa: B008
+    _viewer_id: str = Depends(require_permission_or_self("members:read")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> CustomInstructionsResponse:
     """List custom instructions for a user's summary generation.
 
-    Readable by the target user themself or a platform admin (JWT only).
+    Readable by the target user themself or a ``members:read`` holder
+    (JWT only).
     """
-    # note: same DB-verified gate as update_user — an admin reading
-    # another member's rows runs under a bypass, self reads keep the
-    # tenant session. Only 403 absorbed, 503 re-raised.
+    # note: same explicit-grant gate as update_user — a grant holder
+    # reading another member's rows runs under a bypass, self reads keep
+    # the tenant session. Only 403 absorbed, 503 re-raised.
     try:
-        await _ensure_admin(request, _viewer_id, db)
+        await _check_permission(request, db, "members:read")
         is_admin = True
     except HTTPException as exc:
         if exc.status_code != status.HTTP_403_FORBIDDEN:
@@ -389,20 +389,20 @@ async def set_user_summary_instructions(
     body: SetCustomInstructionsRequest,
     request: Request,
     service: UserSummaryService = Depends(get_user_summary_service),
-    _writer_id: str = Depends(require_admin_or_self()),  # noqa: B008
+    _writer_id: str = Depends(require_permission_or_self("members:write")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> CustomInstructionsResponse:
     """Replace all summary instructions for a user.
 
-    Gated on the target user themself or a platform admin (JWT
-    only): mutates another user's data.
+    Gated on the target user themself or a ``members:write`` holder
+    (JWT only): mutates another user's data.
     """
     instructions_data = [i.model_dump() for i in body.instructions]
-    # note: same DB-verified gate as update_user — an admin writing
-    # another member's rows runs under a bypass, self writes keep the
-    # tenant session.
+    # note: same explicit-grant gate as update_user — a grant holder
+    # writing another member's rows runs under a bypass, self writes keep
+    # the tenant session.
     try:
-        await _ensure_admin(request, _writer_id, db)
+        await _check_permission(request, db, "members:write")
         is_admin = True
     except HTTPException as exc:
         if exc.status_code != status.HTTP_403_FORBIDDEN:
@@ -430,19 +430,19 @@ async def delete_user_summary_instructions(
     user_id: UUID,
     request: Request,
     service: UserSummaryService = Depends(get_user_summary_service),
-    _writer_id: str = Depends(require_admin_or_self()),  # noqa: B008
+    _writer_id: str = Depends(require_permission_or_self("members:write")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     """Clear all summary instructions for a user.
 
-    Gated on the target user themself or a platform admin (JWT
-    only): mutates another user's data.
+    Gated on the target user themself or a ``members:write`` holder
+    (JWT only): mutates another user's data.
     """
-    # note: same DB-verified gate as update_user — an admin clearing
-    # another member's rows runs under a bypass, self writes keep the
-    # tenant session.
+    # note: same explicit-grant gate as update_user — a grant holder
+    # clearing another member's rows runs under a bypass, self writes
+    # keep the tenant session.
     try:
-        await _ensure_admin(request, _writer_id, db)
+        await _check_permission(request, db, "members:write")
         is_admin = True
     except HTTPException as exc:
         if exc.status_code != status.HTTP_403_FORBIDDEN:

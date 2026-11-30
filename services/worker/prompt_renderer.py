@@ -733,10 +733,8 @@ async def _fetch_custom_instructions(
     repo = CustomInstructionRepository(db)
     raw = await repo.get_by_scope(
         user_id=user_id,
-        # user_summary uses scope="user_summary" with user_id;
-        # other scopes use "extraction" without user_id.
+        # user_summary is keyed by user_id; other scopes use "extraction".
         scope="user_summary" if user_id is not None else "extraction",
-        target_id=user_id,
     )
     if raw:
         from services.custom_instruction_service import (  # noqa: PLC0415 — lazy import

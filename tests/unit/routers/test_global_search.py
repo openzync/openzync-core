@@ -27,7 +27,7 @@ def _stub_permission_gate() -> None:
     closure created at router import time that cannot be keyed in
     ``dependency_overrides``.  Patching ``dependencies.auth._check_permission``
     (the shared decision function) stubs the gate while keeping the
-    ``require_user_id`` chain intact.  The real gate matrix is covered by
+    ``get_user_id`` chain intact.  The real gate matrix is covered by
     ``test_admin_gate_matrix.py``.
     """
     with patch("dependencies.auth._check_permission", new=AsyncMock()):
@@ -59,7 +59,7 @@ class TestGlobalSearchRouter:
             ),
         ]
 
-        from dependencies.auth import get_current_user_id, require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.global_search import router
 
@@ -70,8 +70,7 @@ class TestGlobalSearchRouter:
         # on Python 3.14 introspects AsyncMock differently and produces
         # spurious 422 errors for "args" and "kwargs" parameters.
         app.dependency_overrides[get_db] = lambda: AsyncMock()
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
-        app.dependency_overrides[get_current_user_id] = lambda: USER_ID
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
@@ -103,7 +102,7 @@ class TestGlobalSearchRouter:
         mock_instance = AsyncMock()
         mock_search_service.return_value = mock_instance
 
-        from dependencies.auth import get_current_user_id, require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.global_search import router
 
@@ -113,8 +112,7 @@ class TestGlobalSearchRouter:
         # on Python 3.14 introspects AsyncMock differently and produces
         # spurious 422 errors for "args" and "kwargs" parameters.
         app.dependency_overrides[get_db] = lambda: AsyncMock()
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
-        app.dependency_overrides[get_current_user_id] = lambda: USER_ID
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
@@ -139,7 +137,7 @@ class TestGlobalSearchRouter:
         mock_instance = AsyncMock()
         mock_search_service.return_value = mock_instance
 
-        from dependencies.auth import get_current_user_id, require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.global_search import router
 
@@ -149,8 +147,7 @@ class TestGlobalSearchRouter:
         # on Python 3.14 introspects AsyncMock differently and produces
         # spurious 422 errors for "args" and "kwargs" parameters.
         app.dependency_overrides[get_db] = lambda: AsyncMock()
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
-        app.dependency_overrides[get_current_user_id] = lambda: USER_ID
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
@@ -176,7 +173,7 @@ class TestGlobalSearchRouter:
         mock_search_service.return_value = mock_instance
         mock_instance.search.return_value = []
 
-        from dependencies.auth import get_current_user_id, require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.global_search import router
 
@@ -186,8 +183,7 @@ class TestGlobalSearchRouter:
         # on Python 3.14 introspects AsyncMock differently and produces
         # spurious 422 errors for "args" and "kwargs" parameters.
         app.dependency_overrides[get_db] = lambda: AsyncMock()
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
-        app.dependency_overrides[get_current_user_id] = lambda: USER_ID
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
@@ -216,7 +212,7 @@ class TestGlobalSearchRouter:
         mock_search_service.return_value = mock_instance
         mock_instance.search.return_value = []
 
-        from dependencies.auth import get_current_user_id, require_user_id
+        from dependencies.auth import get_user_id
         from dependencies.db import get_db
         from routers.global_search import router
 
@@ -226,8 +222,7 @@ class TestGlobalSearchRouter:
         # on Python 3.14 introspects AsyncMock differently and produces
         # spurious 422 errors for "args" and "kwargs" parameters.
         app.dependency_overrides[get_db] = lambda: AsyncMock()
-        app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
-        app.dependency_overrides[get_current_user_id] = lambda: USER_ID
+        app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):

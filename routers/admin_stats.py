@@ -12,13 +12,14 @@ All endpoints require JWT authentication (dashboard session).
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, time, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from dependencies.auth import require_user, resolve_platform_scope
+from dependencies.auth import get_user_id, resolve_platform_scope
 from dependencies.db import get_db
 from core.rls import rls_bypass
 from schemas.admin_stats import OrgStatsResponse, UsageStatsResponse
@@ -92,7 +93,7 @@ async def get_platform_stats(
     days: int = Query(default=30, ge=1, le=365),
     project_id: UUID | None = Query(default=None),
     target_user_id: UUID | None = Query(default=None, alias="user_id"),
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(get_user_id),
     db: AsyncSession = Depends(get_db),
     service: AdminStatsService = Depends(_get_admin_stats_service),
 ) -> OrgStatsResponse:
@@ -120,17 +121,16 @@ async def get_platform_stats(
         OrgStatsResponse with windowed aggregate counts.
     """
     effective, sitewide = await resolve_platform_scope(
-        request, db, UUID(user_id), target_user_id, project_id
+        request, db, target_user_id, project_id
     )
     start, end_exclusive = _resolve_window(days, None, None)
-    if effective != UUID(user_id) or sitewide:
-        async with rls_bypass(db):
-            return await service.get_platform_stats(
-                effective, start, end_exclusive, project_id, sitewide=sitewide
-            )
-    return await service.get_platform_stats(
-        effective, start, end_exclusive, project_id, sitewide=sitewide
+    ctx = (
+        rls_bypass(db) if (effective != UUID(user_id) or sitewide) else nullcontext()
     )
+    async with ctx:
+        return await service.get_platform_stats(
+            effective, start, end_exclusive, project_id, sitewide=sitewide
+        )
 
 
 @router.get(
@@ -150,7 +150,7 @@ async def get_usage_stats(
     to_date: date | None = Query(default=None, alias="to"),
     project_id: UUID | None = Query(default=None),
     target_user_id: UUID | None = Query(default=None, alias="user_id"),
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(get_user_id),
     db: AsyncSession = Depends(get_db),
     service: AdminStatsService = Depends(_get_admin_stats_service),
 ) -> list[UsageStatsResponse]:
@@ -181,15 +181,14 @@ async def get_usage_stats(
         List of daily usage data points, newest first.
     """
     effective, sitewide = await resolve_platform_scope(
-        request, db, UUID(user_id), target_user_id, project_id
+        request, db, target_user_id, project_id
     )
     start, end_exclusive = _resolve_window(days, from_date, to_date)
-    if effective != UUID(user_id) or sitewide:
-        async with rls_bypass(db):
-            return await service.get_usage_stats(
-                request, effective, start, end_exclusive, project_id,
-                sitewide=sitewide,
-            )
-    return await service.get_usage_stats(
-        request, effective, start, end_exclusive, project_id, sitewide=sitewide
+    ctx = (
+        rls_bypass(db) if (effective != UUID(user_id) or sitewide) else nullcontext()
     )
+    async with ctx:
+        return await service.get_usage_stats(
+            request, effective, start, end_exclusive, project_id,
+            sitewide=sitewide,
+        )

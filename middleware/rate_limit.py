@@ -31,6 +31,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from core.config import get_settings
 from core.exceptions import RateLimitUnavailableError
 from core.net import is_trusted_proxy as _core_is_trusted_proxy
+from core.redis import get_redis_or_none
 
 logger = logging.getLogger(__name__)
 
@@ -247,13 +248,12 @@ class RateLimitMiddleware:
             return
 
         # ── Get Redis client (fail-closed if unavailable) ───────────────
-        app_state = scope.get("app", {}).state if hasattr(scope.get("app"), "state") else {}
-        redis: aioredis.Redis | None = getattr(app_state, "redis", None) if not isinstance(app_state, dict) else None
+        redis: aioredis.Redis | None = get_redis_or_none(scope.get("app"))
 
         if redis is None:
             # Fallback: try scope["app"].state.redis (Starlette app state)
             _app = scope.get("app", None)
-            redis = getattr(_app.state, "redis", None) if _app is not None else None
+            redis = get_redis_or_none(_app)
 
         if redis is None:
             logger.error("rate_limit.redis_not_configured")

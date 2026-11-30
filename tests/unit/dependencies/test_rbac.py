@@ -65,7 +65,7 @@ class TestGetOrgRole:
     @pytest.fixture
     def mock_user_repo(self) -> MagicMock:
         repo = MagicMock()
-        repo.get_by_uuid = AsyncMock()
+        repo.get_user_by_id = AsyncMock()
         return repo
 
     @pytest.fixture
@@ -84,12 +84,12 @@ class TestGetOrgRole:
         redis = AsyncMock()
         redis.get.return_value = b"admin"
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             role = await get_user_role(redis, db_session, USER_ID)
 
         assert role == "admin"
         redis.get.assert_awaited_once_with(f"{RBAC_ROLE_CACHE_PREFIX}{USER_ID}")
-        mock_user_repo.get_by_uuid.assert_not_awaited()
+        mock_user_repo.get_user_by_id.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_cache_miss_looks_up_db_and_writes_cache(
@@ -98,13 +98,13 @@ class TestGetOrgRole:
         """Cache miss → DB lookup → role cached with the 60 s TTL."""
         redis = AsyncMock()
         redis.get.return_value = None
-        mock_user_repo.get_by_uuid.return_value = mock_user
+        mock_user_repo.get_user_by_id.return_value = mock_user
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             role = await get_user_role(redis, db_session, USER_ID)
 
         assert role == "admin"
-        mock_user_repo.get_by_uuid.assert_awaited_once_with(USER_ID)
+        mock_user_repo.get_user_by_id.assert_awaited_once_with(USER_ID, bypass_rls=False)
         redis.setex.assert_awaited_once_with(
             f"{RBAC_ROLE_CACHE_PREFIX}{USER_ID}", RBAC_ROLE_CACHE_TTL, "admin"
         )
@@ -116,9 +116,9 @@ class TestGetOrgRole:
         """Unknown user → ``"member"`` (deny)."""
         redis = AsyncMock()
         redis.get.return_value = None
-        mock_user_repo.get_by_uuid.return_value = None
+        mock_user_repo.get_user_by_id.return_value = None
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             role = await get_user_role(redis, db_session, USER_ID)
 
         assert role == "member"
@@ -131,10 +131,9 @@ class TestGetOrgRole:
         """Inactive (or soft-deleted) user → ``"member"`` — never elevated."""
         redis = AsyncMock()
         redis.get.return_value = None
-        mock_user.is_active = False
-        mock_user_repo.get_by_uuid.return_value = mock_user
+        mock_user_repo.get_user_by_id.return_value = None  # AuthRepository filters inactive
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             role = await get_user_role(redis, db_session, USER_ID)
 
         assert role == "member"
@@ -146,13 +145,13 @@ class TestGetOrgRole:
         """Redis read error → falls through to the DB (source of truth)."""
         redis = AsyncMock()
         redis.get.side_effect = ConnectionError("redis down")
-        mock_user_repo.get_by_uuid.return_value = mock_user
+        mock_user_repo.get_user_by_id.return_value = mock_user
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             role = await get_user_role(redis, db_session, USER_ID)
 
         assert role == "admin"
-        mock_user_repo.get_by_uuid.assert_awaited_once_with(USER_ID)
+        mock_user_repo.get_user_by_id.assert_awaited_once_with(USER_ID, bypass_rls=False)
 
     @pytest.mark.asyncio
     async def test_db_failure_fails_closed_to_member(
@@ -161,9 +160,9 @@ class TestGetOrgRole:
         """DB error → ``"member"`` — a transient outage never elevates."""
         redis = AsyncMock()
         redis.get.return_value = None
-        mock_user_repo.get_by_uuid.side_effect = RuntimeError("db down")
+        mock_user_repo.get_user_by_id.side_effect = RuntimeError("db down")
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             role = await get_user_role(redis, db_session, USER_ID)
 
         assert role == "member"
@@ -180,9 +179,9 @@ class TestGetOrgRole:
         redis = AsyncMock()
         redis.get.return_value = None
         redis.setex.side_effect = ConnectionError("redis down")
-        mock_user_repo.get_by_uuid.return_value = mock_user
+        mock_user_repo.get_user_by_id.return_value = mock_user
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             role = await get_user_role(redis, db_session, USER_ID)
 
         assert role == "admin"
@@ -229,7 +228,7 @@ class TestGetEffectivePermissions:
     @pytest.fixture
     def mock_user_repo(self) -> MagicMock:
         repo = MagicMock()
-        repo.get_by_uuid = AsyncMock()
+        repo.get_user_by_id = AsyncMock()
         return repo
 
     @pytest.fixture
@@ -248,7 +247,7 @@ class TestGetEffectivePermissions:
         redis = AsyncMock()
         redis.get.return_value = b'["project:read","project:write"]'
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             perms = await get_effective_permissions(
                 redis,
                 db_session,
@@ -257,7 +256,7 @@ class TestGetEffectivePermissions:
 
         assert perms == frozenset({"project:read", "project:write"})
         redis.get.assert_awaited_once_with(f"{RBAC_PERMS_CACHE_PREFIX}{USER_ID}")
-        mock_user_repo.get_by_uuid.assert_not_awaited()
+        mock_user_repo.get_user_by_id.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_cache_miss_looks_up_db_and_writes_sorted_json(
@@ -266,9 +265,9 @@ class TestGetEffectivePermissions:
         """Cache miss → DB lookup → sorted JSON cached with the 60 s TTL."""
         redis = AsyncMock()
         redis.get.return_value = None
-        mock_user_repo.get_by_uuid.return_value = mock_user
+        mock_user_repo.get_user_by_id.return_value = mock_user
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             perms = await get_effective_permissions(
                 redis,
                 db_session,
@@ -276,7 +275,7 @@ class TestGetEffectivePermissions:
             )
 
         assert perms == frozenset({"project:read", "project:write"})
-        mock_user_repo.get_by_uuid.assert_awaited_once_with(USER_ID)
+        mock_user_repo.get_user_by_id.assert_awaited_once_with(USER_ID, bypass_rls=False)
         redis.setex.assert_awaited_once_with(
             f"{RBAC_PERMS_CACHE_PREFIX}{USER_ID}",
             RBAC_PERMS_CACHE_TTL,
@@ -290,9 +289,9 @@ class TestGetEffectivePermissions:
         """Unknown user → empty frozenset (deny)."""
         redis = AsyncMock()
         redis.get.return_value = None
-        mock_user_repo.get_by_uuid.return_value = None
+        mock_user_repo.get_user_by_id.return_value = None
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             perms = await get_effective_permissions(
                 redis,
                 db_session,
@@ -309,10 +308,9 @@ class TestGetEffectivePermissions:
         """Inactive (or soft-deleted) user → empty set — never granted."""
         redis = AsyncMock()
         redis.get.return_value = None
-        mock_user.is_active = False
-        mock_user_repo.get_by_uuid.return_value = mock_user
+        mock_user_repo.get_user_by_id.return_value = None  # AuthRepository filters inactive
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             perms = await get_effective_permissions(
                 redis,
                 db_session,
@@ -328,9 +326,9 @@ class TestGetEffectivePermissions:
         """Redis read error → falls through to the DB (source of truth)."""
         redis = AsyncMock()
         redis.get.side_effect = ConnectionError("redis down")
-        mock_user_repo.get_by_uuid.return_value = mock_user
+        mock_user_repo.get_user_by_id.return_value = mock_user
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             perms = await get_effective_permissions(
                 redis,
                 db_session,
@@ -338,7 +336,7 @@ class TestGetEffectivePermissions:
             )
 
         assert perms == frozenset({"project:read", "project:write"})
-        mock_user_repo.get_by_uuid.assert_awaited_once_with(USER_ID)
+        mock_user_repo.get_user_by_id.assert_awaited_once_with(USER_ID, bypass_rls=False)
 
     @pytest.mark.asyncio
     async def test_db_failure_fails_closed_to_empty(
@@ -347,9 +345,9 @@ class TestGetEffectivePermissions:
         """DB error → empty frozenset — an outage never grants permissions."""
         redis = AsyncMock()
         redis.get.return_value = None
-        mock_user_repo.get_by_uuid.side_effect = RuntimeError("db down")
+        mock_user_repo.get_user_by_id.side_effect = RuntimeError("db down")
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             perms = await get_effective_permissions(
                 redis,
                 db_session,
@@ -370,9 +368,9 @@ class TestGetEffectivePermissions:
         redis = AsyncMock()
         redis.get.return_value = None
         redis.setex.side_effect = ConnectionError("redis down")
-        mock_user_repo.get_by_uuid.return_value = mock_user
+        mock_user_repo.get_user_by_id.return_value = mock_user
 
-        with patch("core.rbac.UserRepository", return_value=mock_user_repo):
+        with patch("core.rbac.AuthRepository", return_value=mock_user_repo):
             perms = await get_effective_permissions(
                 redis,
                 db_session,
@@ -410,7 +408,7 @@ class TestInvalidatePermissions:
 
 
 class TestRequirePermission:
-    """require_permission: JWT role wildcard + explicit perms, API-key list."""
+    """require_permission: explicit grants only (role is label-only), API-key list."""
 
     @pytest.fixture
     def db_session(self) -> AsyncMock:
@@ -422,36 +420,31 @@ class TestRequirePermission:
     async def test_jwt_admin_role_passes_any_permission(
         self, db_session: AsyncMock,
     ) -> None:
-        """JWT user with the org admin role → wildcard, returns the user_id."""
+        """JWT holder with explicit grant → passes (role is label-only)."""
         from dependencies.auth import require_permission
 
         checker = require_permission("configuration:write")
         request = _jwt_request()
-        with (
-            patch(
-                "dependencies.auth.get_user_role", new=AsyncMock(return_value="admin")
-            ) as mock_get_role,
-            patch(
-                "dependencies.auth.get_effective_permissions",
-                new=AsyncMock(side_effect=AssertionError("must not be called")),
-            ),
+        with patch(
+            "dependencies.auth.get_effective_permissions",
+            new=AsyncMock(return_value=frozenset({"configuration:write"})),
         ):
             result = await checker(request, ORG_ID_STR, db_session)
 
         assert result == ORG_ID_STR
-        mock_get_role.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_jwt_admin_role_passes_members_write(
         self, db_session: AsyncMock,
     ) -> None:
-        """JWT user with the admin role → wildcard, passes."""
+        """JWT holder with members:write grant → passes."""
         from dependencies.auth import require_permission
 
         checker = require_permission("members:write")
         request = _jwt_request()
         with patch(
-            "dependencies.auth.get_user_role", new=AsyncMock(return_value="admin")
+            "dependencies.auth.get_effective_permissions",
+            new=AsyncMock(return_value=frozenset({"members:write"})),
         ):
             result = await checker(request, ORG_ID_STR, db_session)
         assert result == ORG_ID_STR
@@ -465,14 +458,9 @@ class TestRequirePermission:
 
         checker = require_permission("project:write")
         request = _jwt_request()
-        with (
-            patch(
-                "dependencies.auth.get_user_role", new=AsyncMock(return_value="member")
-            ),
-            patch(
-                "dependencies.auth.get_effective_permissions",
-                new=AsyncMock(return_value=frozenset({"project:read", "project:write"})),
-            ),
+        with patch(
+            "dependencies.auth.get_effective_permissions",
+            new=AsyncMock(return_value=frozenset({"project:read", "project:write"})),
         ):
             result = await checker(request, ORG_ID_STR, db_session)
         assert result == ORG_ID_STR
@@ -487,9 +475,6 @@ class TestRequirePermission:
         checker = require_permission("configuration:read")
         request = _jwt_request()
         with (
-            patch(
-                "dependencies.auth.get_user_role", new=AsyncMock(return_value="member")
-            ),
             patch(
                 "dependencies.auth.get_effective_permissions",
                 new=AsyncMock(return_value=frozenset({"project:read"})),
@@ -566,9 +551,6 @@ class TestRequirePermission:
         checker = require_permission("project:read")
         request = _jwt_request()
         with (
-            patch(
-                "dependencies.auth.get_user_role", new=AsyncMock(return_value="member")
-            ),
             patch(
                 "dependencies.auth.get_effective_permissions",
                 new=AsyncMock(return_value=frozenset()),

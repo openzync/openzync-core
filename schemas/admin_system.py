@@ -1,7 +1,7 @@
 """Pydantic schemas for the platform admin system endpoints.
 
 Member-role changes. These endpoints are reachable only through
-``require_admin`` with the RLS-bypass DB session.
+``require_permission("members:write")`` with the RLS-bypass DB session.
 """
 
 from __future__ import annotations

@@ -17,7 +17,6 @@ class TestCustomInstructionRepository:
     """CustomInstructionRepository unit tests."""
 
     ORG_ID = UUID("00000000-0000-0000-0000-000000000001")
-    TARGET_ID = UUID("00000000-0000-0000-0000-000000000010")
 
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
@@ -34,7 +33,6 @@ class TestCustomInstructionRepository:
         inst.id = overrides.get("id", uuid4())
         inst.user_id = overrides.get("user_id", self.ORG_ID)
         inst.scope = overrides.get("scope", "extraction")
-        inst.target_id = overrides.get("target_id")
         inst.name = overrides.get("name", "test-instruction")
         inst.text = overrides.get("text", "Do the thing")
         return inst
@@ -44,7 +42,7 @@ class TestCustomInstructionRepository:
     async def test_get_by_scope_org_level(
         self, repo: CustomInstructionRepository, mock_db: AsyncMock
     ) -> None:
-        """get_by_scope returns org-level instructions when target_id is None."""
+        """get_by_scope returns instructions for the scope."""
         instructions = [
             self._mock_instruction(scope="extraction"),
             self._mock_instruction(scope="extraction"),
@@ -62,14 +60,14 @@ class TestCustomInstructionRepository:
     async def test_get_by_scope_target_level(
         self, repo: CustomInstructionRepository, mock_db: AsyncMock
     ) -> None:
-        """get_by_scope returns target-specific instructions when target_id given."""
-        instructions = [self._mock_instruction(target_id=self.TARGET_ID)]
+        """get_by_scope returns instructions for a user_summary scope."""
+        instructions = [self._mock_instruction(scope="user_summary")]
         mock_result = MagicMock()
         mock_result.scalars.return_value.all.return_value = instructions
         mock_db.execute.return_value = mock_result
 
         result = await repo.get_by_scope(
-            user_id=self.ORG_ID, scope="user_summary", target_id=self.TARGET_ID
+            user_id=self.ORG_ID, scope="user_summary"
         )
 
         assert result == instructions
@@ -106,7 +104,6 @@ class TestCustomInstructionRepository:
         result = await repo.set_by_scope(
             user_id=self.ORG_ID,
             scope="extraction",
-            target_id=None,
             instructions=instructions,
         )
 
@@ -125,7 +122,6 @@ class TestCustomInstructionRepository:
         result = await repo.set_by_scope(
             user_id=self.ORG_ID,
             scope="extraction",
-            target_id=None,
             instructions=[],
         )
 
@@ -135,7 +131,7 @@ class TestCustomInstructionRepository:
     async def test_set_by_scope_with_target(
         self, repo: CustomInstructionRepository, mock_db: AsyncMock
     ) -> None:
-        """set_by_scope scopes delete and insert by target_id."""
+        """set_by_scope replaces instructions for the scope."""
         instructions = [{"name": "instr", "text": "text"}]
         mock_db.execute.return_value = MagicMock()
         mock_db.add.return_value = None
@@ -145,7 +141,6 @@ class TestCustomInstructionRepository:
         result = await repo.set_by_scope(
             user_id=self.ORG_ID,
             scope="user_summary",
-            target_id=self.TARGET_ID,
             instructions=instructions,
         )
 
@@ -169,13 +164,12 @@ class TestCustomInstructionRepository:
     async def test_delete_by_scope_with_target(
         self, repo: CustomInstructionRepository, mock_db: AsyncMock
     ) -> None:
-        """delete_by_scope removes target-scoped instructions."""
+        """delete_by_scope removes instructions for the scope."""
         mock_db.execute.return_value = MagicMock()
 
         await repo.delete_by_scope(
             user_id=self.ORG_ID,
             scope="user_summary",
-            target_id=self.TARGET_ID,
         )
 
         mock_db.execute.assert_awaited_once()

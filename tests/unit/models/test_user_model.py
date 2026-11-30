@@ -23,10 +23,12 @@ class TestUserModel:
 
     @pytest.mark.unit
     def test_defaults_configured(self) -> None:
-        """metadata, role, is_active, is_deleted, is_email_verified, mfa_enabled have server_defaults."""
-        for col_name in ["metadata", "role", "is_active", "is_deleted", "is_email_verified", "mfa_enabled"]:
+        """metadata, role, is_active, is_deleted, mfa_enabled have server_defaults."""
+        for col_name in ["metadata", "role", "is_active", "is_deleted", "mfa_enabled"]:
             col = User.__table__.columns[col_name]
             assert col.server_default is not None, f"{col_name} missing server_default"
+        assert "is_email_verified" not in User.__table__.columns  # hybrid, not a column
+        assert isinstance(getattr(User, "is_email_verified", None), property.__class__) or hasattr(User, "is_email_verified")
 
     @pytest.mark.unit
     def test_nullable_fields(self) -> None:

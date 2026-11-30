@@ -4,12 +4,9 @@ Closes the structural test hole where 7 of 8 admin-router suites override
 the gate with a pass-through stub: those suites would pass even if a gate
 were deleted from an endpoint.  This suite never overrides the gate.  It
 builds the app with the **real** ``require_permission`` /
-``require_permission`` / ``require_admin`` dependency chains and instead patches the
+``require_permission_or_self`` dependency chains and instead patches the
 infrastructure underneath it:
 
-- ``dependencies.auth.get_user_role`` -> ``"member"`` (the role lookup that
-  the real gate consults; see the same patch pattern in
-  ``test_rbac.py::TestRequirePermission``),
 - ``dependencies.auth.get_effective_permissions`` -> empty frozenset (a
   member with no explicit grants is denied),
 - ``app.state.redis`` (required by ``_check_permission``),
@@ -17,12 +14,12 @@ infrastructure underneath it:
 
 Contract asserted per endpoint:
 - member JWT  -> 403  (permission check denies)
-- no auth     -> 401  (``require_user_id`` denies)
+- no auth     -> 401  (``get_user_id`` denies)
 
 Plus:
 - member ON SELF for the ``require_permission_or_self`` endpoints -> 200.
-- admin role on one representative endpoint -> 200 (proves the 403s come
-  from the permission check, not from a broken harness).
+- an explicit grant on one representative endpoint -> 200 (proves the 403s
+  come from the permission check, not from a broken harness).
 - a coverage guard: the matrix is diffed against every route that actually
   declares a permission gate, so a NEW admin endpoint added without a
   matrix entry fails this suite.
@@ -45,7 +42,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from core.exceptions import register_exception_handlers
-from dependencies.auth import require_admin
+from dependencies.auth import require_permission
 from dependencies.db import get_db
 from routers import admin_custom_instructions, admin_invites, admin_metrics, admin_platform_config, admin_quick_actions, admin_schemas, admin_stats, admin_system, admin_webhooks, audit_log, users
 from routers.admin_schemas import _get_schema_service
@@ -110,7 +107,7 @@ async def test_member_jwt_denied_403(method: str, path_template: str, path_param
     """A member JWT gets 403 on every permission-gated endpoint (real gate)."""
     app = _make_app(authenticated=True)
     path = _request_path(path_template, path_params)
-    with patch('dependencies.auth.get_user_role', new=AsyncMock(return_value='member')), patch('dependencies.auth.get_effective_permissions', new=AsyncMock(return_value=frozenset())):
+    with patch('dependencies.auth.get_effective_permissions', new=AsyncMock(return_value=frozenset())):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url='http://test') as client:
             resp = await client.request(method, path, json={} if method in _MUTATING_METHODS else None, params=query_params)
@@ -125,7 +122,7 @@ async def test_unauthenticated_denied_401(method: str, path_template: str, path_
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url='http://test') as client:
         resp = await client.request(method, path, json={} if method in _MUTATING_METHODS else None, params=query_params)
-    assert resp.status_code == 401, f'{method} {path} returned {resp.status_code} with no auth — require_user_id gate missing or bypassed'
+    assert resp.status_code == 401, f'{method} {path} returned {resp.status_code} with no auth — get_user_id gate missing or bypassed'
 
 @pytest.mark.asyncio
 async def test_member_self_summary_200() -> None:
@@ -134,7 +131,7 @@ async def test_member_self_summary_200() -> None:
     service = AsyncMock()
     service.get_summary.return_value = UserSummaryResponse(user_id=MEMBER_USER_ID, summary='self summary', updated_at=None)
     app.dependency_overrides[get_user_summary_service] = lambda: service
-    with patch('dependencies.auth.get_user_role', new=AsyncMock(return_value='member')), patch('dependencies.auth.get_effective_permissions', new=AsyncMock(return_value=frozenset())):
+    with patch('dependencies.auth.get_effective_permissions', new=AsyncMock(return_value=frozenset())):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url='http://test') as client:
             resp = await client.get(f'/v1/users/{MEMBER_USER_ID}/summary')
@@ -147,7 +144,7 @@ async def test_member_self_summary_instructions_200() -> None:
     service = AsyncMock()
     service.get_instructions.return_value = []
     app.dependency_overrides[get_user_summary_service] = lambda: service
-    with patch('dependencies.auth.get_user_role', new=AsyncMock(return_value='member')), patch('dependencies.auth.get_effective_permissions', new=AsyncMock(return_value=frozenset())):
+    with patch('dependencies.auth.get_effective_permissions', new=AsyncMock(return_value=frozenset())):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url='http://test') as client:
             resp = await client.get(f'/v1/users/{MEMBER_USER_ID}/summary-instructions')
@@ -155,12 +152,12 @@ async def test_member_self_summary_instructions_200() -> None:
 
 @pytest.mark.asyncio
 async def test_admin_role_passes_schema_templates_200() -> None:
-    """Admin role gets 200 through the REAL gate on GET /templates."""
+    """Explicit ``configuration:read`` grant gets 200 through the REAL gate on GET /templates."""
     app = _make_app(authenticated=True)
     service = MagicMock()
     service.list_templates.return_value = [SchemaTemplateResponse(key='invoice', name='Invoice', description='Invoice template', json_schema={'type': 'object'}, sample_text='sample')]
     app.dependency_overrides[_get_schema_service] = lambda: service
-    with patch('dependencies.auth.get_user_role', new=AsyncMock(return_value='admin')):
+    with patch('dependencies.auth.get_effective_permissions', new=AsyncMock(return_value=frozenset({'configuration:read'}))):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url='http://test') as client:
             resp = await client.get('/v1/admin/schemas/templates')
@@ -169,12 +166,12 @@ async def test_admin_role_passes_schema_templates_200() -> None:
 
 @pytest.mark.asyncio
 async def test_admin_role_passes_schema_preview_200() -> None:
-    """Admin role gets 200 through the REAL gate on POST /preview."""
+    """Explicit ``configuration:read`` grant gets 200 through the REAL gate on POST /preview."""
     app = _make_app(authenticated=True)
     service = AsyncMock()
     service.preview_extraction.return_value = PreviewExtractionResponse(data={}, validation_errors=[])
     app.dependency_overrides[_get_schema_service] = lambda: service
-    with patch('dependencies.auth.get_user_role', new=AsyncMock(return_value='admin')):
+    with patch('dependencies.auth.get_effective_permissions', new=AsyncMock(return_value=frozenset({'configuration:read'}))):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url='http://test') as client:
             resp = await client.post('/v1/admin/schemas/preview', json={'json_schema': {'type': 'object'}, 'sample_text': 'hello world'})
@@ -186,13 +183,13 @@ def _admin_gate_on_route(route) -> bool:
 
     Detects ``require_permission("...")`` / ``require_permission_or_self("...")``
     closures (named ``_permission_checker`` / ``_permission_or_self_checker``),
-    ``require_admin`` directly on the route, and the
-    ``require_admin_or_self()`` factory closure (named
+    ``require_permission`` directly on the route, and the
+    ``require_permission_or_self()`` factory closure (named
     ``_admin_or_self_checker`` — the users self-read/self-write gate).
     """
     for dep in route.dependant.dependencies:
         call = dep.call
-        if call in (require_admin,):
+        if call in (require_permission,):
             return True
         if getattr(call, '__name__', '') in ('_permission_checker', '_permission_or_self_checker', '_admin_or_self_checker'):
             return True

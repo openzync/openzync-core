@@ -12,7 +12,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from dependencies.auth import get_current_user_id, require_permission
+from dependencies.auth import get_user_id, require_permission
 from dependencies.db import get_db
 from schemas.search import GlobalSearchResponse
 from schemas.sorting import SearchSort
@@ -43,9 +43,9 @@ async def global_search(
         "``recent`` (created_at DESC).",
     ),
     db: AsyncSession = Depends(get_db),
-    user_id: UUID = Depends(get_current_user_id),
+    user_id: str = Depends(get_user_id),
     _perm: str = Depends(require_permission("project:read")),  # noqa: B008
-    # require_permission already depends on require_user_id and returns it —
+    # require_permission already depends on get_user_id and returns it —
     # no separate user_id dependency needed.
 ) -> GlobalSearchResponse:
     """Search across the user scope for projects, users, and sessions.
@@ -70,7 +70,7 @@ async def global_search(
     """
     service = GlobalSearchService(
         db,
-        user_id,
+        UUID(user_id),
         session_factory=getattr(request.app.state, "db_session_factory", None),
     )
     results = await service.search(query, limit=limit, sort=sort)

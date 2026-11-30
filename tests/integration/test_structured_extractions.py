@@ -24,7 +24,7 @@ from uuid import UUID
 import pytest
 from httpx import AsyncClient
 
-from dependencies.auth import get_current_user_id
+from dependencies.auth import get_user_id
 from tests.integration.conftest import asgi_transport, bootstrap_tenant
 
 
@@ -148,8 +148,8 @@ class TestStructuredExtractionEndpoint:
             user_id_a = UUID(user_resp.json()["id"])
             cli.headers["Authorization"] = f"Bearer {tenant_a['jwt']}"
             # Session creation requires a resolvable current user — the
-            # isolated_app fixture does not override get_current_user_id.
-            isolated_app.dependency_overrides[get_current_user_id] = lambda: user_id_a
+            # isolated_app fixture does not override get_user_id.
+            isolated_app.dependency_overrides[get_user_id] = lambda: str(user_id_a)
 
             session_resp = await cli.post(
                 f"/v1/projects/{tenant_a['project_id']}/sessions",

@@ -6,26 +6,17 @@ state (projects, LLM config, users).  Called by the overview page router.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.platform_config import get_platform_config
+from domain.value_objects.quick_action import QuickAction
+from repositories.auth_repository import AuthRepository
 from repositories.organization_repository import OrganizationRepository
 from repositories.project_repository import ProjectRepository
 from repositories.user_repository import UserRepository
-
-
-@dataclass
-class QuickAction:
-    """A single dashboard quick-action link."""
-
-    label: str
-    href: str
-    icon: str
-    description: str | None = None
 
 
 class QuickActionsService:
@@ -82,7 +73,9 @@ class QuickActionsService:
 
         # Role/permissions gate the admin-only links — read once via RLS
         # on the request session (fail-closed: unknown user sees neither).
-        caller = await self._user_repo.get_by_uuid(user_id)
+        caller = await AuthRepository(self._user_repo.session).get_user_by_id(
+            user_id, bypass_rls=False
+        )
         is_admin = caller is not None and caller.role == "admin"
         can_manage_platform = is_admin or (
             caller is not None and "platform:manage" in (caller.permissions or [])

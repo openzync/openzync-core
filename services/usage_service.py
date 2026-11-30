@@ -20,7 +20,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -203,8 +203,12 @@ async def list_usage_daily(
     limit: int = 365,
     offset: int = 0,
     sitewide: bool = False,
+    sort_dir: Literal["asc", "desc"] = "desc",
 ) -> tuple[list[DailyUsageBucket], int]:
-    """Aggregate metering rows into sparse UTC-day buckets, newest first.
+    """Aggregate metering rows into sparse UTC-day buckets.
+
+    Buckets carry no model/duration_ms, so ``sort_by`` is N/A — only
+    ``sort_dir`` orders them by date (default newest first).
 
     Args:
         db: Active async session (RLS-scoped to the user).
@@ -218,6 +222,7 @@ async def list_usage_daily(
         offset: Pagination offset over day buckets.
         sitewide: When ``True`` read across all users (the caller runs
             under an RLS bypass); ``user_id`` is then only informational.
+        sort_dir: Bucket date direction (``"asc"``/``"desc"``).
 
     Returns:
         Tuple of (buckets, day_count).
@@ -231,6 +236,7 @@ async def list_usage_daily(
             model=model,
             limit=limit,
             offset=offset,
+            sort_dir=sort_dir,
         )
     return await LLMUsageRepository(db).list_daily_buckets(
         user_id,
@@ -241,6 +247,7 @@ async def list_usage_daily(
         model=model,
         limit=limit,
         offset=offset,
+        sort_dir=sort_dir,
     )
 
 

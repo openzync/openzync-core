@@ -23,7 +23,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from core import rls
 from core.cursor import decode_cursor, encode_cursor
 from core.dict_merge import deep_merge
-from core.exceptions import ValidationError
+from core.exceptions import NotFoundError, ValidationError
 from core.sorting import SortSpec, resolve_order_by
 from domain.value_objects.claimed_invite import ClaimedInvite
 from models.episode import Episode
@@ -218,19 +218,25 @@ class UserRepository:
             ``True`` if this caller created the row, ``False`` if it
             already existed.
         """
+        # Lazy import: core.rbac imports repositories.auth_repository, and
+        # repositories/__init__ imports this module — a module-level import
+        # would be circular (see models/user.py note).
+        from core.rbac import ALL_PERMISSIONS
+
         async with rls.rls_bypass(self._db):
             result = await self._db.execute(
                 pg_insert(User)
                 .values(
                     external_id="root",
-                    email="root",
+                    email="root@openzync.tech",
                     name="Platform Root",
                     role="admin",
                     # Explicit (not wildcard-empty): permission-gated
                     # platform reads check the grant, not just the role.
-                    permissions=["platform:manage"],
+                    # Sorted for a deterministic canonical order.
+                    permissions=sorted(ALL_PERMISSIONS),
                     password_hash=password_hash,
-                    is_email_verified=True,
+                    email_verified_at=func.now(),
                     must_change_password=False,
                     is_active=True,
                     metadata_={},
@@ -241,22 +247,6 @@ class UserRepository:
             )
             await self._db.flush()
             return (result.rowcount or 0) > 0
-
-    async def get_by_uuid(self, user_id: UUID) -> User | None:
-        """Look up a user by internal UUID.
-
-        Args:
-            user_id: The internal OpenZync user UUID.
-
-        Returns:
-            The User if found, or ``None``.
-        """
-        result = await self._db.execute(
-            select(User).where(
-                User.id == user_id,
-            )
-        )
-        return result.scalar_one_or_none()
 
     async def find_user_by_email(self, email: str) -> User | None:
         """Find a user by email across the platform (global lookup).
@@ -357,7 +347,6 @@ class UserRepository:
             .values(
                 invite_token_hash=None,
                 password_hash=password_hash,
-                is_email_verified=True,
                 email_verified_at=func.now(),
             )
             .returning(User.id, User.role)
@@ -403,10 +392,31 @@ class UserRepository:
         Returns:
             Number of rows deleted (1 = pending invite revoked, 0 = no
             matching pending invite → caller raises 404).
+
+        Raises:
+            NotFoundError: With a distinct message per pre-read outcome
+                (missing row, already accepted, already deleted). The
+                pre-read is UX-only — the DELETE below stays the source of
+                truth, and its ``rowcount == 0`` fallback covers the
+                concurrent-accept race. Deliberate repo-raise: distinguishing
+                these states needs row columns the service layer filters
+                away, so the exception carries the distinction upward.
         """
         from sqlalchemy import delete
 
         async with rls.rls_bypass(self._db):
+            pre = await self._db.execute(
+                select(User).where(User.id == user_id)
+            )
+            existing = pre.scalar_one_or_none()
+            if existing is None:
+                raise NotFoundError("User records does not exist.")
+            if existing.invite_token_hash is None:
+                raise NotFoundError(
+                    "Invite already accepted — nothing to revoke."
+                )
+            if existing.is_deleted is True:
+                raise NotFoundError("User already deleted.")
             result = await self._db.execute(
                 delete(User).where(
                     User.id == user_id,

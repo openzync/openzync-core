@@ -43,7 +43,7 @@ async def get_current_user_id(request: Request) -> UUID:
     raw: str | None = getattr(request.state, "user_id", None)
     if not raw:
         raise AuthenticationError("User context not set")
-    return UUID(raw)
+    return UUID(str(raw))
 
 
 async def get_project_id(request: Request) -> UUID:

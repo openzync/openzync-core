@@ -2,37 +2,25 @@
 
 Provides the following auth dependencies:
 
-1. ``get_user_id`` — Optional auth.  Returns the user ID if authenticated,
-   ``None`` otherwise.  Works with both API keys and JWT tokens.
+1. ``get_user_id`` — Mandatory auth.  Returns the user ID if authenticated,
+   raises 401 otherwise.  Works with both API keys and JWT tokens.
 
-2. ``require_user_id`` — Mandatory auth.  Raises 401 if not authenticated.
-
-3. ``require_permission(permission)`` — Dependency factory.  Requires the
+2. ``require_permission(permission)`` — Dependency factory.  Requires the
    authenticated principal to hold a specific permission string.  API keys
    are checked against ``request.state.api_key_permissions``; JWT users
-   against their user role (``admin`` is wildcard) or their
-   explicit ``permissions`` column (Redis-cached, fail-closed).  Raises
+   against their explicit ``permissions`` column (Redis-cached,
+   fail-closed — role is label-only).  Raises
    403 if missing.
 
-4. ``require_permission_or_self(permission)`` — Dependency factory.  The
+3. ``require_permission_or_self(permission)`` — Dependency factory.  The
    authenticated user may always access their own sub-resource; otherwise
    the same permission check as ``require_permission`` applies.
 
-5. ``get_dashboard_user`` — Returns ``request.state.user_id`` if the
+4. ``get_dashboard_user`` — Returns ``request.state.user_id`` if the
    request is authenticated via JWT (dashboard session), ``None`` otherwise.
 
-6. ``get_current_user_id`` — Returns the authenticated user's UUID.
-   Works with both JWT and API-key auth.  Raises 401 if not authenticated.
-
-7. ``require_admin`` — Requires a JWT dashboard session AND the
-   platform ``admin`` role.
-
-8. ``require_admin_or_self`` — Dependency factory.  The caller may
-   always act on their own user record; otherwise a DB-verified
-   admin role is required (JWT-only, fail-closed).
-
-9. ``get_actor_permissions`` — Returns the principal's grantable permission
-   set (``None`` for the admin wildcard).  Routers pass it to
+5. ``get_actor_permissions`` — Returns the principal's grantable permission
+   set (fail-closed — an empty set caps to nothing).  Routers pass it to
    services to cap permission grants; raises 503 when Redis is down.
 
 All dependencies rely on ``request.state`` attributes set by
@@ -52,9 +40,8 @@ from sqlalchemy.ext.asyncio import (
 from core.rbac import (
     get_effective_permissions,
     get_must_change_password,
-    get_user_role,
-    has_platform_manage,
 )
+from core.redis import get_redis_or_none
 from core.rls import rls_bypass
 from dependencies.db import get_db
 from repositories.project_repository import ProjectRepository
@@ -99,40 +86,26 @@ until the password is changed.
 async def get_user_id(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),  # noqa: ARG001
-) -> str | None:
-    """Extract the authenticated user ID from the request state.
+) -> str:
+    """Require the authenticated user ID from the request state.
 
     The ``user_id`` is set by :class:`AuthMiddleware` after verifying the
-    API key (key owner's UUID) or JWT token (``sub`` claim).  If no
-    authentication was provided (public endpoint), this returns ``None``.
+    API key (key owner's UUID) or JWT token (``sub`` claim).  Row ownership
+    is enforced by the ``user_isolation`` RLS policies
+    (``row.user_id = app.user_id``); a ``platform:manage`` holder bypasses
+    RLS via ``get_db_admin``.
 
     The ``credentials`` parameter is included to ensure FastAPI parses the
     ``Authorization`` header and adds it to the OpenAPI schema.  Actual
-    authentication is handled by the middleware.
+    authentication is handled by the middleware; the credential presence
+    only selects the 401 payload: a supplied-but-unusable bearer token
+    means no valid authentication was presented, while a missing bearer
+    token means the session carries no user identifier.
 
     Args:
         request: The incoming HTTP request.
-        credentials: Parsed Bearer credentials (used for OpenAPI schema only).
-
-    Returns:
-        The user UUID string, or ``None`` if not authenticated.
-    """
-    return getattr(request.state, "user_id", None)
-
-
-async def require_user_id(
-    user_id: str | None = Depends(get_user_id),
-) -> str:
-    """Require a valid authenticated user ID.
-
-    Works with both API keys (key owner's UUID) and JWT tokens (``sub``).
-    Raises a 401 error if the request has no valid authentication.
-    Row ownership is enforced by the ``user_isolation`` RLS policies
-    (``row.user_id = app.user_id``); an admin bypasses RLS via
-    ``get_db_admin``.
-
-    Args:
-        user_id: The user ID from :func:`get_user_id`.
+        credentials: Parsed Bearer credentials (OpenAPI schema + 401
+            payload selection only).
 
     Returns:
         The authenticated user UUID string.
@@ -140,20 +113,31 @@ async def require_user_id(
     Raises:
         HTTPException: 401 if no valid authentication is present.
     """
+    user_id = getattr(request.state, "user_id", None)
     if user_id is None:
+        if credentials is not None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "type": "https://errors.openzync.tech/authentication_error",
+                    "title": "Authentication Required",
+                    "status": 401,
+                    "detail": (
+                        "A valid API key or JWT token is required for this endpoint. "
+                        "Provide it via the Authorization: Bearer <token> header."
+                    ),
+                },
+            )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={
                 "type": "https://errors.openzync.tech/authentication_error",
-                "title": "Authentication Required",
+                "title": "Invalid Session",
                 "status": 401,
-                "detail": (
-                    "A valid API key or JWT token is required for this endpoint. "
-                    "Provide it via the Authorization: Bearer <token> header."
-                ),
+                "detail": "The JWT token does not contain a valid user identifier.",
             },
         )
-    return user_id
+    return str(user_id)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -163,7 +147,6 @@ async def require_user_id(
 
 async def _check_permission(
     request: Request,
-    user_id: str,
     db: AsyncSession,
     required_permission: str,
 ) -> None:
@@ -174,10 +157,9 @@ async def _check_permission(
     - **API key**: the key's permission list
       (``request.state.api_key_permissions``) must contain the required
       permission.
-    - **JWT (dashboard user)**: the ``admin`` role is
-      wildcard (implicitly holds every permission); any other role must
-      carry the permission in their explicit ``permissions`` column
-      (Redis-cached for 60 s, fail-closed to deny).  Ownership of the
+    - **JWT (dashboard user)**: the user must carry the permission in
+      their explicit ``permissions`` column (Redis-cached for 60 s,
+      fail-closed to deny — role is label-only).  Ownership of the
       target rows is enforced by RLS, not here.
 
     Shared by :func:`require_permission` and
@@ -185,7 +167,6 @@ async def _check_permission(
 
     Args:
         request: The incoming HTTP request.
-        user_id: The authenticated user ID.
         db: Request-scoped async DB session (role/permission lookups).
         required_permission: The permission string the principal must hold.
 
@@ -217,19 +198,9 @@ async def _check_permission(
         return
 
     # JWT (dashboard user)
-    jwt_user_id: str | None = getattr(request.state, "user_id", None)
-    if jwt_user_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "type": "https://errors.openzync.tech/authentication_error",
-                "title": "Invalid Session",
-                "status": 401,
-                "detail": "The JWT token does not contain a valid user identifier.",
-            },
-        )
+    user_id = await get_user_id(request)
 
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     if redis is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -243,10 +214,6 @@ async def _check_permission(
                 ),
             },
         )
-
-    role = await get_user_role(redis, db, UUID(user_id))
-    if role == "admin":
-        return
 
     permissions = await get_effective_permissions(redis, db, UUID(user_id))
     if required_permission not in permissions:
@@ -267,8 +234,8 @@ def require_permission(required_permission: str):
     """Dependency factory requiring a specific permission string.
 
     Works for both API keys (``request.state.api_key_permissions``) and
-    JWT dashboard users (``admin`` role is wildcard,
-    otherwise the user's explicit ``permissions`` column).  Fails closed:
+    JWT dashboard users (the user's explicit ``permissions`` column —
+    role is label-only).  Fails closed:
     any lookup error denies with 403.  Ownership of the target rows is
     enforced by the ``user_isolation`` RLS policies
     (``row.user_id = token.sub``), not here.
@@ -284,7 +251,7 @@ def require_permission(required_permission: str):
 
     async def _permission_checker(
         request: Request,
-        user_id: str = Depends(require_user_id),  # noqa: B008
+        user_id: str = Depends(get_user_id),  # noqa: B008
         db: AsyncSession = Depends(get_db),  # noqa: B008
     ) -> str:
         """Inner dependency that performs the permission check.
@@ -300,23 +267,10 @@ def require_permission(required_permission: str):
         Raises:
             HTTPException: 401/403/503 via :func:`_check_permission`.
         """
-        await _check_permission(request, user_id, db, required_permission)
+        await _check_permission(request, db, required_permission)
         return user_id
 
     return _permission_checker
-
-
-async def require_user(
-    request: Request,
-    user_id: str = Depends(require_user_id),  # noqa: B008
-) -> str:
-    """Require authentication and return the caller's user ID.
-
-    Ownership check helper: compare the returned ID against the target
-    row's ``user_id`` (``row.user_id == token.sub``).  Admins bypass
-    via ``get_db_admin`` instead of this dependency.
-    """
-    return user_id
 
 
 def require_permission_or_self(required_permission: str):
@@ -338,7 +292,7 @@ def require_permission_or_self(required_permission: str):
     async def _permission_or_self_checker(
         request: Request,
         user_id: UUID = Path(...),  # noqa: B008
-        caller_id: str = Depends(require_user_id),  # noqa: B008
+        caller_id: str = Depends(get_user_id),  # noqa: B008
         db: AsyncSession = Depends(get_db),  # noqa: B008
     ) -> str:
         """Inner dependency that performs the self-or-permission check.
@@ -360,14 +314,10 @@ def require_permission_or_self(required_permission: str):
         # key owner's UUID, and must not reach personal endpoints via a
         # creator identity.
         auth_type: str | None = getattr(request.state, "auth_type", None)
-        actor_user_id: str | None = getattr(request.state, "user_id", None)
-        if (
-            auth_type == "jwt"
-            and actor_user_id is not None
-            and str(user_id) == actor_user_id
-        ):
+        actor_user_id = await get_user_id(request)
+        if auth_type == "jwt" and str(user_id) == actor_user_id:
             return caller_id
-        await _check_permission(request, caller_id, db, required_permission)
+        await _check_permission(request, db, required_permission)
         return caller_id
 
     return _permission_or_self_checker
@@ -376,24 +326,23 @@ def require_permission_or_self(required_permission: str):
 async def get_actor_permissions(
     request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> frozenset[str] | None:
+) -> frozenset[str]:
     """Resolve the calling principal's grantable permission set.
 
     Used to cap permission grants so a principal can never escalate beyond
     its own set.  API keys resolve from
     ``request.state.api_key_permissions`` (always populated by
     :class:`AuthMiddleware` — ``None`` is treated as an empty set,
-    fail-closed).  JWT sessions resolve via the user role
-    (``admin`` is wildcard) or the cached explicit
-    permission set.
+    fail-closed).  JWT sessions resolve via the cached explicit
+    permission set (role is label-only).
 
     Args:
         request: The incoming HTTP request.
-        db: Request-scoped async DB session (role/permission lookups).
+        db: Request-scoped async DB session (permission lookup).
 
     Returns:
-        ``None`` for the admin (uncapped — wildcard), otherwise the
-        actor's permission set used to cap grants.
+        The actor's permission set used to cap grants (empty caps to
+        nothing — fail-closed).
 
     Raises:
         HTTPException: 401 if a JWT session is missing a user id or org id.
@@ -405,19 +354,9 @@ async def get_actor_permissions(
         )
         return frozenset(key_permissions or [])
 
-    user_id: str | None = getattr(request.state, "user_id", None)
-    if user_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "type": "https://errors.openzync.tech/authentication_error",
-                "title": "Invalid Session",
-                "status": 401,
-                "detail": "The JWT token does not contain a valid user identifier.",
-            },
-        )
+    user_id = await get_user_id(request)
 
-    redis = getattr(request.app.state, "redis", None)
+    redis = get_redis_or_none(request)
     if redis is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -432,9 +371,6 @@ async def get_actor_permissions(
             },
         )
 
-    role = await get_user_role(redis, db, UUID(user_id))
-    if role == "admin":
-        return None
     return await get_effective_permissions(redis, db, UUID(user_id))
 
 
@@ -445,7 +381,7 @@ async def get_actor_permissions(
 
 async def get_dashboard_user(
     request: Request,
-    user_id: str = Depends(require_user_id),  # noqa: B008
+    user_id: str = Depends(get_user_id),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> str:
     """Require a JWT-authenticated dashboard user.
@@ -463,7 +399,7 @@ async def get_dashboard_user(
 
     Args:
         request: The incoming HTTP request.
-        user_id: The authenticated user ID (from ``require_user_id``).
+        user_id: The authenticated user ID (from ``get_user_id``).
         db: Request-scoped async DB session (flag lookup).
 
     Returns:
@@ -489,17 +425,7 @@ async def get_dashboard_user(
             },
         )
 
-    user_id: str | None = getattr(request.state, "user_id", None)
-    if user_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "type": "https://errors.openzync.tech/authentication_error",
-                "title": "Invalid Session",
-                "status": 401,
-                "detail": "The JWT token does not contain a valid user identifier.",
-            },
-        )
+    user_id = await get_user_id(request)
 
     # ── Must-change-password gate (JWT dashboard sessions only) ──────────
     # Fail closed: absent Redis (or a lookup error inside
@@ -507,7 +433,7 @@ async def get_dashboard_user(
     # let a session through that the DB would have blocked.
     path = request.url.path
     if (request.method, path) not in MUST_CHANGE_PASSWORD_EXEMPT_PATHS:
-        redis = getattr(request.app.state, "redis", None)
+        redis = get_redis_or_none(request)
         if redis is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -543,200 +469,22 @@ async def get_dashboard_user(
     return user_id
 
 
-async def get_current_user_id(
-    request: Request,
-    user_id: str = Depends(require_user_id),
-) -> UUID:
-    """Require an authenticated user and return their UUID.
-
-    Works with both JWT tokens and API keys.  The user ID is extracted
-    from ``request.state.user_id`` (set by :class:`AuthMiddleware`).
-
-    Use this dependency in project-scoped endpoints to obtain the
-    ``created_by`` value for attribution.
-
-    Args:
-        request: The incoming HTTP request.
-        user_id: The authenticated user ID (from ``require_user_id``).
-
-    Returns:
-        The authenticated user's UUID.
-
-    Raises:
-        HTTPException: 401 if the user is not authenticated.
-    """
-    user_id: str | None = getattr(request.state, "user_id", None)
-    if user_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "type": "https://errors.openzync.tech/authentication_error",
-                "title": "Authentication Required",
-                "status": 401,
-                "detail": (
-                    "A valid user session or API key is required for this endpoint. "
-                    "Provide it via the Authorization: Bearer <token> header."
-                ),
-            },
-        )
-    return UUID(user_id)
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# Platform admin
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-async def _ensure_admin(
-    request: Request,
-    user_id: str,
-    db: AsyncSession,
-) -> None:
-    """Raise 403 unless the JWT session is a DB-verified admin.
-
-    Requires both of:
-    1. A JWT dashboard session (``get_dashboard_user`` has already raised
-       401 otherwise).
-    2. A DB-verified role of ``admin`` (Redis-cached, fail-closed to
-       ``member``) — the JWT ``role`` claim is never trusted.
-
-    Fail-closed: any Redis/DB error degrades the role lookup to
-    ``member``, which denies.  This is the gate that authorises the RLS
-    bypass in ``get_db_admin`` — no admin check, no bypass.
-
-    Args:
-        request: The incoming HTTP request (for ``app.state.redis``).
-        user_id: The authenticated dashboard user's UUID string.
-        db: Request-scoped async DB session (role lookup).
-
-    Returns:
-        None.
-
-    Raises:
-        HTTPException: 503 if Redis is not configured on app state.
-        HTTPException: 403 if the role is not ``admin``.
-    """
-    redis = getattr(request.app.state, "redis", None)
-    if redis is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "type": "https://errors.openzync.tech/service_unavailable",
-                "title": "Service Unavailable",
-                "status": 503,
-                "detail": (
-                    "The authorization cache is not configured. "
-                    "Contact the administrator."
-                ),
-            },
-        )
-    role = await get_user_role(redis, db, UUID(user_id))
-    if role != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "type": "https://errors.openzync.tech/authorization_error",
-                "title": "Insufficient Permissions",
-                "status": 403,
-                "detail": "This action requires the platform admin role.",
-            },
-        )
-
-
-async def require_admin(
-    request: Request,
-    user_id: str = Depends(get_dashboard_user),  # noqa: B008
-    db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> str:
-    """Require a JWT dashboard session with the platform admin role.
-
-    Raises 401 for API-key auth or a missing user id (via
-    :func:`get_dashboard_user`), 403 for any non-``admin`` role or a
-    user who must still change their password.  The gate is role-only —
-    there is no org check (single platform org).  The role is verified
-    against the DB (Redis-cached for 60 s, fail-closed) — never trusted
-    from the JWT ``role`` claim.
-
-    Args:
-        request: The incoming HTTP request.
-        user_id: The authenticated user ID (from ``require_user_id``).
-        user_id: The dashboard user's UUID string (from ``get_dashboard_user``).
-        db: Request-scoped async DB session.
-
-    Returns:
-        The authenticated admin's UUID string.
-
-    Raises:
-        HTTPException: 401 if not a JWT-authenticated session.
-        HTTPException: 403 if not a platform admin.
-    """
-    await _ensure_admin(request, user_id, db)
-    return user_id
-
-
-def require_admin_or_self():
-    """Dependency factory requiring admin, or acting on oneself.
-
-    JWT-only via :func:`get_dashboard_user` (API keys raise 401).  The
-    caller may always act on their own user record
-    (``str(user_id) == caller_id``); otherwise a DB-verified
-    ``admin`` role is required via :func:`_ensure_admin`
-    (fail-closed — the JWT ``role`` claim is never trusted).  Intended
-    for user-management endpoints (``GET/PATCH /v1/users/{user_id}``)
-    where self-read/self-edit is allowed but cross-user access is a
-    admin operation.
-
-    Returns:
-        A dependency callable that returns the caller's ``user_id``.
-    """
-
-    async def _admin_or_self_checker(
-        request: Request,
-        user_id: UUID = Path(...),  # noqa: B008
-        caller_id: str = Depends(get_dashboard_user),  # noqa: B008
-        db: AsyncSession = Depends(get_db),  # noqa: B008
-    ) -> str:
-        """Inner dependency that performs the self-or-admin check.
-
-        Args:
-            request: The incoming HTTP request.
-            user_id: The target user's UUID (path param).
-            caller_id: The authenticated dashboard user's ID.
-            db: Request-scoped async DB session (role lookup).
-
-        Returns:
-            The caller's ``user_id`` if the caller is the target user or
-            a DB-verified admin.
-
-        Raises:
-            HTTPException: 401 for non-JWT auth, 403 for a non-admin
-                acting on another user, 503 if Redis is not configured.
-        """
-        if str(user_id) == caller_id:
-            return caller_id
-        await _ensure_admin(request, caller_id, db)
-        return caller_id
-
-    return _admin_or_self_checker
-
-
 async def resolve_platform_scope(
     request: Request,
     db: AsyncSession,
-    caller_id: UUID,
     target_user_id: UUID | None,
     project_id: UUID | None,
 ) -> tuple[UUID, bool]:
     """Gate the ``user_id``/``project_id`` filters on platform read endpoints.
 
-    ``platform:manage`` holders (and the admin wildcard) read site-wide
+    ``platform:manage`` holders read site-wide
     by default; everyone else stays caller-scoped:
 
     - Both filters together → 422.
     - ``target_user_id`` from a non-holder → 403; from a holder it
       scopes the read to that user (under an RLS bypass at the call site).
-    - ``project_id`` is owner-validated for ALL callers (holders and
-      admins included): unknown ids → 404, ids owned by another user →
+    - ``project_id`` is owner-validated for ALL callers (grant holders
+      included): unknown ids → 404, ids owned by another user →
       403.  Only then does the holder branch narrow the site-wide read
       to that project (under an RLS bypass at the call site) while
       non-holders stay caller-scoped.
@@ -745,9 +493,11 @@ async def resolve_platform_scope(
     Args:
         request: The incoming HTTP request (app-state Redis).
         db: Request-scoped async DB session (role/permission/project reads).
-        caller_id: The authenticated caller's UUID.
         target_user_id: Optional ``user_id`` query filter (holder-only).
         project_id: Optional project filter (owner-verified for all callers).
+
+    Caller identity is resolved internally from the request (401
+    fail-closed if unauthenticated).
 
     Returns:
         ``(effective_user_id, sitewide)`` — the user scope to query and
@@ -759,15 +509,19 @@ async def resolve_platform_scope(
             non-holder filters by user or by a project they do not own,
             404 if the project does not exist.
     """
+    caller_id = UUID(await get_user_id(request))
     if target_user_id is not None and project_id is not None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Pass either user_id or project_id, not both.",
         )
-    redis = getattr(request.app.state, "redis", None)
-    holder = await has_platform_manage(redis, db, caller_id)
+    redis = get_redis_or_none(request)
+    # Role is label-only — only the explicit grant counts.
+    holder_has_platform_perm = "platform:manage" in await get_effective_permissions(
+        redis, db, caller_id
+    )
     if target_user_id is not None:
-        if not holder:
+        if not holder_has_platform_perm:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
@@ -782,7 +536,7 @@ async def resolve_platform_scope(
             )
         return target_user_id, False
     if project_id is not None:
-        # Owner validation runs for EVERY caller — holders and admins
+        # Owner validation runs for EVERY caller — grant holders
         # included (previously holders skipped it and read site-wide on a
         # fake id).  Bypassed lookup so a real-but-unowned project 403s
         # instead of collapsing into 404 under creator-only RLS.
@@ -809,4 +563,4 @@ async def resolve_platform_scope(
                     "detail": "This project does not belong to the caller.",
                 },
             )
-    return caller_id, holder
+    return caller_id, holder_has_platform_perm

@@ -7,7 +7,7 @@ Tests ``POST /v1/admin/users/invite`` and ``DELETE /v1/admin/users/invites/{user
 - 401 for unauthenticated requests.
 - 409 duplicate email, 404 no-pending-invite, 502 email-send failure.
 
-Observed contract: both endpoints are admin-only (JWT + org ``admin`` role).
+Observed contract: both endpoints require the ``members:write`` permission.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from core.exceptions import (
     NotFoundError,
     register_exception_handlers,
 )
-from dependencies.auth import get_dashboard_user, require_user_id
+from dependencies.auth import get_dashboard_user, get_user_id
 from dependencies.services import get_invite_service
 from routers.admin_invites import router
 from schemas.auth import InviteResponse
@@ -33,6 +33,23 @@ from schemas.auth import InviteResponse
 ORG_ID = UUID("00000000-0000-0000-0000-000000000001")
 USER_ID = UUID("00000000-0000-0000-0000-000000000002")
 INVITEE_ID = UUID("00000000-0000-0000-0000-000000000003")
+
+
+@pytest.fixture(autouse=True)
+def _stub_admin_perms():
+    """Admin-path tests present the ``members:write`` grant.
+
+    The router gates with ``require_permission("members:write")`` — a
+    closure that cannot be keyed in ``dependency_overrides``.  Patching
+    ``dependencies.auth.get_effective_permissions`` keeps the real
+    ``get_user_id`` + redis chain intact while granting the permission.
+    The 403 tests narrow it with their own inner patch.
+    """
+    with patch(
+        "dependencies.auth.get_effective_permissions",
+        new=AsyncMock(return_value=frozenset({"members:write"})),
+    ):
+        yield
 
 
 def _make_app() -> tuple[FastAPI, AsyncMock]:
@@ -44,14 +61,20 @@ def _make_app() -> tuple[FastAPI, AsyncMock]:
 
     from dependencies.services import get_admin_invite_service
 
-    from dependencies.auth import require_admin
+    app.state.redis = AsyncMock()
+
+    @app.middleware("http")
+    async def _mock_auth(request, call_next):
+        # ``_check_permission`` calls ``get_user_id`` directly (not via
+        # ``dependency_overrides``), so the JWT session must be on state.
+        request.state.user_id = str(USER_ID)
+        request.state.auth_type = "jwt"
+        response = await call_next(request)
+        return response
 
     app.dependency_overrides[get_db] = lambda: AsyncMock()
-    app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+    app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
     app.dependency_overrides[get_dashboard_user] = lambda: str(USER_ID)
-    # note: gate stubbed per-app (not via global patch) so the 403 tests
-    # below keep the real ``require_admin`` wiring.
-    app.dependency_overrides[require_admin] = lambda: str(USER_ID)
     app.dependency_overrides[get_invite_service] = lambda: service_mock
     app.dependency_overrides[get_admin_invite_service] = lambda: service_mock
     app.include_router(router)
@@ -121,11 +144,11 @@ async def test_invite_admin_201() -> None:
 
 @pytest.mark.asyncio
 async def test_invite_member_403() -> None:
-    """POST invite returns 403 for a JWT member (role check)."""
+    """POST invite returns 403 for a JWT member (permission check)."""
     app = _make_member_app()
 
     with patch(
-        "dependencies.auth.get_user_role", new=AsyncMock(return_value="member"),
+        "dependencies.auth.get_effective_permissions", new=AsyncMock(return_value=frozenset()),
     ):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -240,7 +263,7 @@ async def test_revoke_member_403() -> None:
     app = _make_member_app()
 
     with patch(
-        "dependencies.auth.get_user_role", new=AsyncMock(return_value="member"),
+        "dependencies.auth.get_effective_permissions", new=AsyncMock(return_value=frozenset()),
     ):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:

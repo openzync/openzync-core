@@ -31,10 +31,9 @@ class TestUserService:
     def _make_service(self) -> tuple[UserService, AsyncMock]:
         """Create ``UserService`` with mocked repository."""
         mock_repo = AsyncMock()
-        # note: create/update paths run under ``rls_bypass(session)`` —
-        # an AsyncMock session keeps ``await db.execute(...)`` awaitable.
         mock_repo.session = AsyncMock()
         service = UserService(repo=mock_repo)
+        patch("services.user_service.AuthRepository", return_value=mock_repo).start()
         return service, mock_repo
 
     def _make_service_with_webhook(
@@ -45,6 +44,7 @@ class TestUserService:
         mock_repo.session = AsyncMock()
         mock_webhook = AsyncMock()
         service = UserService(repo=mock_repo, webhook_service=mock_webhook)
+        patch("services.user_service.AuthRepository", return_value=mock_repo).start()
         return service, mock_repo, mock_webhook
 
     def _make_user(
@@ -203,7 +203,7 @@ class TestUserService:
         """``get_user`` returns a ``UserResponseWithStats`` with aggregate
         counts when the user exists and is not deleted."""
         service, mock_repo = self._make_service()
-        mock_repo.get_by_uuid.return_value = self._make_user()
+        mock_repo.get_user_by_id.return_value = self._make_user()
         mock_repo.get_stats.return_value = self._make_stats(
             message_count=10, fact_count=4, session_count=3
         )
@@ -217,7 +217,7 @@ class TestUserService:
         assert result.message_count == 10
         assert result.fact_count == 4
         assert result.session_count == 3
-        mock_repo.get_by_uuid.assert_awaited_once_with(self.USER_ID)
+        mock_repo.get_user_by_id.assert_awaited_once_with(self.USER_ID, bypass_rls=False)
         mock_repo.get_stats.assert_awaited_once_with(self.USER_ID)
 
     @pytest.mark.asyncio
@@ -225,7 +225,7 @@ class TestUserService:
         """``get_user`` raises ``NotFoundError`` when the user is
         soft-deleted (``is_deleted`` is ``True``)."""
         service, mock_repo = self._make_service()
-        mock_repo.get_by_uuid.return_value = self._make_user(is_deleted=True)
+        mock_repo.get_user_by_id.return_value = None  # AuthRepository filters soft-deleted
 
         with pytest.raises(NotFoundError):
             await service.get_user(
@@ -239,7 +239,7 @@ class TestUserService:
         """``get_user`` raises ``NotFoundError`` when the user does not
         exist."""
         service, mock_repo = self._make_service()
-        mock_repo.get_by_uuid.return_value = None
+        mock_repo.get_user_by_id.return_value = None
 
         with pytest.raises(NotFoundError):
             await service.get_user(
@@ -292,7 +292,7 @@ class TestUserService:
         """``delete_user`` calls ``repo.soft_delete`` and returns ``None``
         on success."""
         service, mock_repo = self._make_service()
-        mock_repo.get_by_uuid.return_value = self._make_user()
+        mock_repo.get_user_by_id.return_value = self._make_user()
         mock_repo.soft_delete.return_value = self._make_user()
 
         result = await service.delete_user(
@@ -309,7 +309,7 @@ class TestUserService:
         """``delete_user`` raises ``NotFoundError`` when the user does not
         exist."""
         service, mock_repo = self._make_service()
-        mock_repo.get_by_uuid.return_value = None
+        mock_repo.get_user_by_id.return_value = None
         mock_repo.soft_delete.return_value = None
 
         with pytest.raises(NotFoundError):
@@ -441,6 +441,7 @@ class TestUserServiceRoleGuards:
         mock_repo.session = AsyncMock()
         mock_redis = AsyncMock() if with_redis else None
         service = UserService(repo=mock_repo, redis=mock_redis)
+        patch("services.user_service.AuthRepository", return_value=mock_repo).start()
         return service, mock_repo, mock_redis
 
     def _make_user(self, role: str = "member", user_id: UUID | None = None) -> MagicMock:
@@ -465,7 +466,7 @@ class TestUserServiceRoleGuards:
     async def test_changing_own_role_rejected(self) -> None:
         """Actor changing their OWN role → ValidationError, no repo update."""
         service, mock_repo, _ = self._make_service()
-        mock_repo.get_by_uuid.return_value = MagicMock(role="admin")
+        mock_repo.get_user_by_id.return_value = MagicMock(role="admin")
 
         with pytest.raises(ValidationError) as exc:
             await service.update_user(
@@ -538,7 +539,7 @@ class TestUserServiceRoleGuards:
     async def test_deleting_last_admin_rejected(self) -> None:
         """Deleting the org's last admin → ValidationError."""
         service, mock_repo, _ = self._make_service()
-        mock_repo.get_by_uuid.return_value = MagicMock(role="admin")
+        mock_repo.get_user_by_id.return_value = MagicMock(role="admin")
         mock_repo.count_active_admins.return_value = 1
 
         with pytest.raises(ValidationError) as exc:
@@ -570,7 +571,7 @@ class TestUserServiceRoleGuards:
     async def test_delete_admin_allowed_when_more_than_one(self) -> None:
         """Deleting an admin when another active admin exists → proceeds."""
         service, mock_repo, _ = self._make_service()
-        mock_repo.get_by_uuid.return_value = MagicMock(role="admin")
+        mock_repo.get_user_by_id.return_value = MagicMock(role="admin")
         mock_repo.count_active_admins.return_value = 2
         mock_repo.soft_delete.return_value = MagicMock(role="admin")
 
@@ -590,7 +591,7 @@ class TestUserServiceRoleGuards:
     async def test_role_change_invalidates_cached_role(self) -> None:
         """A successful demotion via ``update_member_role`` invalidates RBAC caches."""
         service, mock_repo, _mock_redis = self._make_service(with_redis=True)
-        mock_repo.get_by_uuid.return_value = self._make_user(role="admin")
+        mock_repo.get_user_by_id.return_value = self._make_user(role="admin")
         mock_repo.count_active_admins.return_value = 2
         mock_repo.update.return_value = self._make_user(role="member")
 
@@ -614,7 +615,7 @@ class TestUserServiceRoleGuards:
     async def test_delete_invalidates_cached_role(self) -> None:
         """Deleting a user invalidates their cached RBAC role."""
         service, mock_repo, _mock_redis = self._make_service(with_redis=True)
-        mock_repo.get_by_uuid.return_value = MagicMock(role="member")
+        mock_repo.get_user_by_id.return_value = MagicMock(role="member")
         mock_repo.soft_delete.return_value = MagicMock(role="member")
 
         with patch(
@@ -654,6 +655,7 @@ class TestUserServicePermissionSeeding:
         mock_repo.session = AsyncMock()
         mock_redis = AsyncMock() if with_redis else None
         service = UserService(repo=mock_repo, redis=mock_redis)
+        patch("services.user_service.AuthRepository", return_value=mock_repo).start()
         return service, mock_repo, mock_redis
 
     def _make_user(
@@ -720,7 +722,7 @@ class TestUserServicePermissionSeeding:
         """A ``role`` key in ``update_user`` is rejected — grants and caches
         untouched (demotions go through ``update_member_role``)."""
         service, mock_repo, mock_redis = self._make_service(with_redis=True)
-        mock_repo.get_by_uuid.return_value = self._make_user(
+        mock_repo.get_user_by_id.return_value = self._make_user(
             role="member", permissions=["project:read"],
         )
 
@@ -814,6 +816,7 @@ class TestUserServiceAdminSurface:
         mock_repo = AsyncMock()
         mock_repo.session = AsyncMock()
         service = UserService(repo=mock_repo, redis=AsyncMock())
+        patch("services.user_service.AuthRepository", return_value=mock_repo).start()
         return service, mock_repo
 
     def _make_user(self) -> MagicMock:
@@ -827,7 +830,7 @@ class TestUserServiceAdminSurface:
     async def test_update_member_role_demote_persists_and_returns_user(self) -> None:
         """update_member_role demotion persists via repo.update (admin frozen)."""
         service, mock_repo = self._make_service()
-        mock_repo.get_by_uuid.return_value = self._make_user()
+        mock_repo.get_user_by_id.return_value = self._make_user()
         mock_repo.count_active_admins.return_value = 2
         demoted = self._make_user()
         demoted.role = "member"
@@ -909,6 +912,7 @@ class TestUserServiceAdminImmortalGuard:
         mock_repo.session = AsyncMock()
         mock_redis = AsyncMock() if with_redis else None
         service = UserService(repo=mock_repo, redis=mock_redis)
+        patch("services.user_service.AuthRepository", return_value=mock_repo).start()
         return service, mock_repo, mock_redis
 
     def _make_user(
@@ -934,7 +938,7 @@ class TestUserServiceAdminImmortalGuard:
     async def test_delete_non_last_admin_allowed(self) -> None:
         """Deleting a non-last admin proceeds (only the last admin is guarded)."""
         service, mock_repo, _ = self._make_service()
-        mock_repo.get_by_uuid.return_value = self._make_user(
+        mock_repo.get_user_by_id.return_value = self._make_user(
             role="admin", user_id=self.TARGET_ADMIN_ID,
         )
         mock_repo.count_active_admins.return_value = 2
@@ -956,7 +960,7 @@ class TestUserServiceAdminImmortalGuard:
     async def test_update_admin_demote_blocked(self) -> None:
         """Demoting an admin via ``update_user`` → ValidationError (disabled)."""
         service, mock_repo, _ = self._make_service()
-        mock_repo.get_by_uuid.return_value = self._make_user(
+        mock_repo.get_user_by_id.return_value = self._make_user(
             role="admin", user_id=self.TARGET_ADMIN_ID,
         )
 
@@ -977,7 +981,7 @@ class TestUserServiceAdminImmortalGuard:
     async def test_update_admin_same_role_rejected(self) -> None:
         """Patching an admin with the same role is rejected (disabled)."""
         service, mock_repo, _ = self._make_service()
-        mock_repo.get_by_uuid.return_value = self._make_user(
+        mock_repo.get_user_by_id.return_value = self._make_user(
             role="admin", user_id=self.TARGET_ADMIN_ID,
         )
 
@@ -998,7 +1002,7 @@ class TestUserServiceAdminImmortalGuard:
     async def test_delete_admin_still_blocks_last_admin(self) -> None:
         """Regression: deleting the last admin is still blocked (last-admin guard intact)."""
         service, mock_repo, _ = self._make_service()
-        mock_repo.get_by_uuid.return_value = self._make_user(
+        mock_repo.get_user_by_id.return_value = self._make_user(
             role="admin", user_id=self.TARGET_ADMIN_ID,
         )
         mock_repo.count_active_admins.return_value = 1

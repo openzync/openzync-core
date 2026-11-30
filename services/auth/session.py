@@ -54,7 +54,14 @@ class SessionMixin:
         user = await self._repo.find_user_by_email(payload.email)
         from services import auth_service as _facade  # via facade (patchable)
         if user is None:
-            raise AuthenticationError("Invalid email or password.")
+            if payload.email.strip().lower() == "root":
+                from repositories.user_repository import UserRepository
+
+                user = await UserRepository(
+                    self._repo.session
+                ).get_platform_root()
+            if user is None:
+                raise AuthenticationError("Invalid email or password.")
 
         if user.password_hash is None:
             raise AuthenticationError(
@@ -83,7 +90,7 @@ class SessionMixin:
 
             # Send MFA OTP FIRST — if this fails, no session is orphaned
             await self._otp_service.generate_and_send(
-                email=payload.email,
+                email=user.email,
                 purpose="mfa",
             )
 
@@ -95,7 +102,7 @@ class SessionMixin:
                 # Bound at creation: the OTP is verified against this address,
                 # never against caller-supplied input (stops session fixation
                 # where an attacker verifies their own OTP for a victim login).
-                "email": payload.email,
+                "email": user.email,
             }
             await self._redis.setex(
                 redis_key,

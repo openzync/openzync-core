@@ -31,9 +31,15 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from core.config import get_settings
-from core.exceptions import ConflictError, ExternalServiceError, NotFoundError
+from core.exceptions import (
+    ConflictError,
+    ExternalServiceError,
+    NotFoundError,
+    ValidationError,
+)
 from core.rbac import MEMBER_DEFAULT_PERMISSIONS
 from core.rls import rls_bypass
+from repositories.auth_repository import AuthRepository
 from repositories.user_repository import UserRepository  # noqa: TC001
 from schemas.auth import (
     InviteInfoResponse,
@@ -198,7 +204,7 @@ class InviteService:
         """
         # find_user_by_email self-bypasses via AuthRepository — keep it
         # outside any outer bypass: nesting resets the flag in the inner
-        # finally before get_by_uuid/create run (RLS 500).
+        # finally before get_user_by_id/create run (RLS 500).
         existing = await self._repo.find_user_by_email(payload.email)
         if existing is not None:
             logger.warning(
@@ -209,27 +215,32 @@ class InviteService:
             )
             raise ConflictError("An account with this email already exists.")
 
-        # Admin invite runs without a tenant context — the users-table
-        # RLS policies would hide/match-zero every row, so the admin read +
-        # the insert run under a transaction-local bypass (router gate is
-        # the authz). get_by_uuid/create carry no inner bypass.
+        # Admin invite runs without a tenant context — the admin read
+        # self-bypasses via AuthRepository (bypass_rls=True); the insert
+        # below runs under a transaction-local bypass (router gate is
+        # the authz).
+        admin = await AuthRepository(self._repo.session).get_user_by_id(
+            admin_user_id, bypass_rls=True
+        )
+        if admin is None:
+            raise NotFoundError(f"Admin user {admin_user_id} not found.")
+        if not admin.name or not admin.name.strip():
+            raise ValidationError(
+                "Inviting admin has no display name — set a name before inviting."
+            )
+
         async with rls_bypass(self._repo.session):
             # ⚠️ RACE: the email uniqueness check is application-level only — the
             # `ix_user_email_unique` index is non-unique, so two concurrent
             # invites for the same email can both pass and create two pending
             # rows (same as signup/join — pre-existing gap).  A unique partial
             # index on (email) would close it; out of scope here.
-            admin = await self._repo.get_by_uuid(admin_user_id)
-            if admin is None:
-                raise NotFoundError(f"Admin user {admin_user_id} not found.")
-
             raw_token = secrets.token_urlsafe(32)
             token_hash = _hash_invite_token(raw_token)
 
             # Create the row FIRST — the token credential and the pending user
             # are born atomically; the email send happens after.
             user = await self._repo.create(
-
                 external_id=payload.email,
                 name=payload.name,
                 email=payload.email,
@@ -248,7 +259,7 @@ class InviteService:
 
         await self._send_invite_email(
             org_name="OpenZync",
-            inviter_name=admin.name or "An admin",
+            inviter_name=admin.name,
             invitee_name=payload.name,
             invitee_email=payload.email,
             raw_token=raw_token,
@@ -279,7 +290,10 @@ class InviteService:
             pending_user_id: The pending user's UUID.
 
         Raises:
-            NotFoundError: If there is no pending invite for this user.
+            NotFoundError: If there is no pending invite for this user
+                (distinct pre-read messages from the repository propagate
+                unchanged; ``deleted == 0`` is the concurrent-accept race
+                fallback).
         """
         deleted = await self._repo.hard_delete_pending_user(
             user_id=pending_user_id,

@@ -30,7 +30,7 @@ from uuid import UUID
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from dependencies.auth import get_current_user_id
+from dependencies.auth import get_user_id
 from tests.integration.conftest import bootstrap_tenant
 
 
@@ -420,11 +420,11 @@ class TestSessionCrud:
                 f"Bearer {await superadmin_jwt(isolated_app)}"  # type: ignore[arg-type]
             )
 
-            # Create a user so get_current_user_id has something to return
+            # Create a user so get_user_id has something to return
             user_resp = await cli.post("/v1/users", json={"external_id": "org_a_user"})
             assert user_resp.status_code == 201
             user_id_a = UUID(user_resp.json()["id"])
-            isolated_app.dependency_overrides[get_current_user_id] = lambda: user_id_a
+            isolated_app.dependency_overrides[get_user_id] = lambda: str(user_id_a)
 
         # ── Bootstrap org B ─────────────────────────────────────────────
         async with AsyncClient(
@@ -444,14 +444,14 @@ class TestSessionCrud:
             user_resp = await cli.post("/v1/users", json={"external_id": "org_b_user"})
             assert user_resp.status_code == 201
             user_id_b = UUID(user_resp.json()["id"])
-            isolated_app.dependency_overrides[get_current_user_id] = lambda: user_id_b
+            isolated_app.dependency_overrides[get_user_id] = lambda: str(user_id_b)
 
         # ── Org A: create session ───────────────────────────────────────
         async with AsyncClient(
             transport=ASGITransport(app=isolated_app), base_url="http://test"  # type: ignore[arg-type]
         ) as cli:
             cli.headers["Authorization"] = f"Bearer {tenant_a['api_key']}"
-            isolated_app.dependency_overrides[get_current_user_id] = lambda: user_id_a
+            isolated_app.dependency_overrides[get_user_id] = lambda: str(user_id_a)
 
             session_resp = await cli.post(
                 f"/v1/projects/{project_id_a}/sessions",

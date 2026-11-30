@@ -30,10 +30,12 @@ def _service(
     project_repo.count_active = AsyncMock(return_value=3)
     user_repo = AsyncMock()
     user_repo.count_active = AsyncMock(return_value=user_count)
-    user_repo.get_by_uuid = AsyncMock(
+    user_repo.get_user_by_id = AsyncMock(
         return_value=SimpleNamespace(role=role, permissions=permissions)
     )
+    user_repo.session = AsyncMock()
     org_repo = AsyncMock()
+    patch("services.quick_actions_service.AuthRepository", return_value=user_repo).start()
     return QuickActionsService(
         project_repo=project_repo,
         user_repo=user_repo,

@@ -31,7 +31,7 @@ def _build_app(state_overrides: dict | None = None) -> FastAPI:
     app = FastAPI()
     app.include_router(router)
 
-    from dependencies.auth import require_user_id
+    from dependencies.auth import get_user_id
 
     merged_state = {
         "user_id": str(ORG_ID),
@@ -42,11 +42,11 @@ def _build_app(state_overrides: dict | None = None) -> FastAPI:
     if state_overrides:
         merged_state.update(state_overrides)
 
-    # Only override require_user_id when user_id is set — otherwise let the
+    # Only override get_user_id when user_id is set — otherwise let the
     # real dependency run and raise 401 for the "without auth" test case.
     app.dependency_overrides = {}
     if merged_state.get("user_id"):
-        app.dependency_overrides[require_user_id] = lambda: merged_state["user_id"]
+        app.dependency_overrides[get_user_id] = lambda: merged_state["user_id"]
 
     @app.middleware("http")
     async def _mock_auth(request: Request, call_next):
@@ -107,7 +107,7 @@ class TestGetApiKeyProjectId:
         assert body["project_id"] is None
 
     async def test_returns_401_without_auth(self) -> None:
-        """Should return 401 when no auth is provided (require_user_id raises)."""
+        """Should return 401 when no auth is provided (get_user_id raises)."""
         app = _build_app(
             state_overrides={
                 "user_id": None,

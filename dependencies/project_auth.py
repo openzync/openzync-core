@@ -51,7 +51,7 @@ async def require_project_membership(
     2. The API key is scoped to the requested project (403 if mismatch).
 
     Use this as the sole auth dependency for all ``/v1/projects/...``
-    endpoints — it replaces both ``require_user_id`` and a separate
+    endpoints — it replaces both ``get_user_id`` and a separate
     membership check.
 
     Raises:

@@ -14,10 +14,11 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.exceptions import ValidationError
-from models.custom_instruction import CustomInstruction
+from models.custom_instruction import CustomInstruction, CustomInstructionScope
 from repositories.custom_instruction_repository import (
     CustomInstructionRepository,
 )
+from schemas.custom_instructions import CustomInstructionSchema
 
 
 def format_custom_instructions(instructions: list[dict]) -> str:
@@ -67,27 +68,23 @@ class CustomInstructionService:
     async def list_for_scope(
         self,
         user_id: UUID,
-        scope: str,
-        target_id: UUID | None = None,
+        scope: CustomInstructionScope,
     ) -> list[CustomInstruction]:
-        """List instructions for a scope + target, ordered by name."""
-        return await self._repo.get_by_scope(
-            user_id=user_id, scope=scope, target_id=target_id
-        )
+        """List instructions for a scope, ordered by name."""
+        return await self._repo.get_by_scope(user_id=user_id, scope=scope)
 
     async def set_for_scope(
         self,
         user_id: UUID,
-        scope: str,
-        target_id: UUID | None,
-        instructions: list[dict],
+        scope: CustomInstructionScope,
+        instructions: list[CustomInstructionSchema],
     ) -> list[CustomInstruction]:
-        """Replace all instructions for a scope + target.
+        """Replace all instructions for a scope.
 
         Raises:
             ValidationError: If ``instructions`` contains duplicate names.
         """
-        counts = Counter(instr["name"] for instr in instructions)
+        counts = Counter(instr.name for instr in instructions)
         dupes = sorted(name for name, n in counts.items() if n > 1)
         if dupes:
             raise ValidationError(
@@ -97,17 +94,13 @@ class CustomInstructionService:
         return await self._repo.set_by_scope(
             user_id=user_id,
             scope=scope,
-            target_id=target_id,
-            instructions=instructions,
+            instructions=[instruction.model_dump() for instruction in instructions],
         )
 
     async def clear_for_scope(
         self,
         user_id: UUID,
-        scope: str,
-        target_id: UUID | None = None,
+        scope: CustomInstructionScope,
     ) -> None:
-        """Delete all instructions for a scope + target."""
-        await self._repo.delete_by_scope(
-            user_id=user_id, scope=scope, target_id=target_id
-        )
+        """Delete all instructions for a scope."""
+        await self._repo.delete_by_scope(user_id=user_id, scope=scope)

@@ -34,7 +34,7 @@ def _stub_permission_gate() -> None:
     closure created at router import time that cannot be keyed in
     ``dependency_overrides``.  Patching ``dependencies.auth._check_permission``
     (the shared decision function) stubs the gate while keeping the
-    ``require_user_id`` chain intact.  The real gate matrix is covered by
+    ``get_user_id`` chain intact.  The real gate matrix is covered by
     ``test_admin_gate_matrix.py``.
     """
     with patch("dependencies.auth._check_permission", new=AsyncMock()):
@@ -68,13 +68,13 @@ def _build_app(mock_service: AsyncMock) -> FastAPI:
     app = FastAPI()
     app.include_router(router)
 
-    from dependencies.auth import require_user_id
+    from dependencies.auth import get_user_id
     from dependencies.db import get_db
 
     app.dependency_overrides = {}
     app.dependency_overrides[get_db] = lambda: mock_service._db  # not used directly
     # Permission-gated: the endpoint is org-wide (IPs, actors, resources, bodies).
-    app.dependency_overrides[require_user_id] = lambda: str(USER_ID)
+    app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
     @app.middleware("http")
     async def _mock_auth(request: Request, call_next):

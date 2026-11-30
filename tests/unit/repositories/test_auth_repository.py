@@ -41,7 +41,6 @@ class TestAuthRepository:
         user.password_hash = overrides.get("password_hash", "$2b$12$abc123")
         user.role = overrides.get("role", "admin")
         user.is_deleted = overrides.get("is_deleted", False)
-        user.is_email_verified = overrides.get("is_email_verified", False)
         user.email_verified_at = overrides.get("email_verified_at")
         user.mfa_enabled = overrides.get("mfa_enabled", False)
         user.metadata_ = overrides.get("metadata_", {})
@@ -282,15 +281,14 @@ class TestAuthRepository:
     async def test_mark_email_verified(
         self, repo: AuthRepository, mock_db: AsyncMock
     ) -> None:
-        """mark_email_verified sets is_email_verified and timestamp."""
-        user = self._mock_user(is_email_verified=False, email_verified_at=None)
+        """mark_email_verified sets email_verified_at timestamp."""
+        user = self._mock_user(email_verified_at=None)
         mock_result = MagicMock()
         mock_result.scalar_one_or_none.return_value = user
         mock_db.execute.return_value = mock_result
 
         result = await repo.mark_email_verified(self.USER_ID)
 
-        assert result.is_email_verified is True
         assert result.email_verified_at is not None
         mock_db.flush.assert_awaited_once()
         mock_db.refresh.assert_awaited_once()
@@ -315,7 +313,6 @@ class TestAuthRepository:
     ) -> None:
         """reset_email_verification clears email verification state."""
         user = self._mock_user(
-            is_email_verified=True,
             email_verified_at=datetime.now(UTC),
         )
         mock_result = MagicMock()
@@ -324,7 +321,6 @@ class TestAuthRepository:
 
         result = await repo.reset_email_verification(self.USER_ID)
 
-        assert result.is_email_verified is False
         assert result.email_verified_at is None
 
     async def test_reset_email_verification_not_found(

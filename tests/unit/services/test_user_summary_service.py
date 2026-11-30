@@ -139,7 +139,6 @@ class TestUserSummaryService:
         mock_ci_repo.get_by_scope.assert_awaited_once_with(
             user_id=USER_ID,
             scope="user_summary",
-            target_id=USER_ID,
         )
 
     async def test_get_instructions_empty(self) -> None:
@@ -173,7 +172,6 @@ class TestUserSummaryService:
         mock_ci_repo.set_by_scope.assert_awaited_once_with(
             user_id=USER_ID,
             scope="user_summary",
-            target_id=USER_ID,
             instructions=[{"name": "tone", "text": "Formal tone."}],
         )
 
@@ -188,5 +186,4 @@ class TestUserSummaryService:
         mock_ci_repo.delete_by_scope.assert_awaited_once_with(
             user_id=USER_ID,
             scope="user_summary",
-            target_id=USER_ID,
         )

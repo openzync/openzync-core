@@ -405,7 +405,7 @@ class TestMemoryWipe:
         4. Org B tries to DELETE /v1/projects/{project_id}/memory on
            org A's project UUID → 403 (key scoping).
         """
-        from dependencies.auth import get_current_user_id
+        from dependencies.auth import get_user_id
 
         # ── Bootstrap org A ───────────────────────────────────────────────
         transport_a = ASGITransport(app=isolated_app)  # type: ignore[arg-type]
@@ -432,7 +432,7 @@ class TestMemoryWipe:
             user_id_b = UUID(user_resp_b.json()["id"])
 
             # Override get_current_user_id so the session creation works
-            isolated_app.dependency_overrides[get_current_user_id] = lambda: user_id_b
+            isolated_app.dependency_overrides[get_user_id] = lambda: str(user_id_b)
 
             # Create a session for org B to verify its own resources work
             cli.headers["Authorization"] = f"Bearer {tenant_b['api_key']}"

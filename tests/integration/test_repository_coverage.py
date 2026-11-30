@@ -165,7 +165,6 @@ class TestCustomInstructionRepository:
             created = await repo.set_by_scope(
                 ORG_ID,
                 scope="extraction",
-                target_id=None,
                 instructions=[
                     {"name": "beta", "text": "Instruction B"},
                     {"name": "alpha", "text": "Instruction A"},
@@ -177,16 +176,15 @@ class TestCustomInstructionRepository:
             assert [i.name for i in found] == ["alpha", "beta"]
 
     async def test_get_by_scope_target_isolation(self, engine, db_session) -> None:
-        """Org-level and target-level instructions do not leak into each other."""
+        """Different scopes do not leak into each other."""
         async with AsyncSession(engine) as db:
             repo = CustomInstructionRepository(db)
-            target = UUID("12345678-1234-5678-1234-567812345678")
             await repo.set_by_scope(
-                ORG_ID, scope="user_summary", target_id=None,
+                ORG_ID, scope="user_summary",
                 instructions=[{"name": "org_level", "text": "Org-wide"}],
             )
             await repo.set_by_scope(
-                ORG_ID, scope="user_summary", target_id=target,
+                ORG_ID, scope="extraction",
                 instructions=[{"name": "target_level", "text": "Per-user"}],
             )
 
@@ -194,20 +192,20 @@ class TestCustomInstructionRepository:
             assert [i.name for i in org_level] == ["org_level"]
 
             target_level = await repo.get_by_scope(
-                ORG_ID, scope="user_summary", target_id=target
+                ORG_ID, scope="extraction"
             )
             assert [i.name for i in target_level] == ["target_level"]
 
     async def test_set_by_scope_replaces_existing(self, engine, db_session) -> None:
-        """set_by_scope atomically replaces rows for the same scope + target."""
+        """set_by_scope atomically replaces rows for the same scope."""
         async with AsyncSession(engine) as db:
             repo = CustomInstructionRepository(db)
             await repo.set_by_scope(
-                ORG_ID, scope="extraction", target_id=None,
+                ORG_ID, scope="extraction",
                 instructions=[{"name": "old", "text": "Old text"}],
             )
             await repo.set_by_scope(
-                ORG_ID, scope="extraction", target_id=None,
+                ORG_ID, scope="extraction",
                 instructions=[{"name": "new", "text": "New text"}],
             )
 
@@ -219,11 +217,11 @@ class TestCustomInstructionRepository:
         async with AsyncSession(engine) as db:
             repo = CustomInstructionRepository(db)
             await repo.set_by_scope(
-                ORG_ID, scope="extraction", target_id=None,
+                ORG_ID, scope="extraction",
                 instructions=[{"name": "gone", "text": "Bye"}],
             )
             await repo.set_by_scope(
-                ORG_ID, scope="user_summary", target_id=None,
+                ORG_ID, scope="user_summary",
                 instructions=[{"name": "kept", "text": "Hello"}],
             )
 

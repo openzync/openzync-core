@@ -9,7 +9,7 @@ from models.custom_instruction import CustomInstruction
 
 
 class TestCustomInstructionModel:
-    """Cover CustomInstruction fields — scope, name, text, target_id."""
+    """Cover CustomInstruction fields — scope, name, text."""
 
     @pytest.mark.unit
     def test_required_fields(self) -> None:
@@ -26,15 +26,15 @@ class TestCustomInstructionModel:
         assert inst.text == "Focus on legal terminology."
 
     @pytest.mark.unit
-    def test_nullable_target_id(self) -> None:
-        """target_id defaults to None (org-level instruction)."""
+    def test_no_target_id_column(self) -> None:
+        """target_id column dropped — instructions are scope-keyed only."""
         inst = CustomInstruction(
             user_id=uuid.uuid4(),
             scope="user_summary",
             name="user_prefs",
             text="User prefers concise responses.",
         )
-        assert inst.target_id is None
+        assert not hasattr(inst, "target_id")
 
     @pytest.mark.unit
     def test_table_name(self) -> None:
@@ -43,7 +43,7 @@ class TestCustomInstructionModel:
 
     @pytest.mark.unit
     def test_repr(self) -> None:
-        """repr includes name, scope, and target info."""
+        """repr includes name and scope."""
         inst = CustomInstruction(
             user_id=uuid.uuid4(),
             scope="extraction",
@@ -52,4 +52,4 @@ class TestCustomInstructionModel:
         )
         assert "CustomInstruction" in repr(inst)
         assert "test" in repr(inst)
-        assert "platform-level" in repr(inst)
+        assert "extraction" in repr(inst)

@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.exceptions import ValidationError
+from repositories.auth_repository import AuthRepository
 from repositories.user_repository import UserRepository
 
 pytestmark = pytest.mark.unit
@@ -178,14 +179,15 @@ class TestUserRepository:
     async def test_get_by_uuid_found(
         self, repo: UserRepository, mock_db: AsyncMock
     ) -> None:
-        """get_by_uuid returns user when found."""
+        """get_user_by_id returns user when found (retargeted from deleted get_by_uuid)."""
         user = self._mock_user()
         mock_result = MagicMock()
         mock_result.scalar_one_or_none.return_value = user
         mock_db.execute.return_value = mock_result
 
-        result = await repo.get_by_uuid(
-            user_id=self.USER_ID
+        auth_repo = AuthRepository(db=mock_db)
+        result = await auth_repo.get_user_by_id(
+            self.USER_ID, bypass_rls=True
         )
 
         assert result == user
@@ -193,13 +195,14 @@ class TestUserRepository:
     async def test_get_by_uuid_not_found(
         self, repo: UserRepository, mock_db: AsyncMock
     ) -> None:
-        """get_by_uuid returns None when user does not exist."""
+        """get_user_by_id returns None when user does not exist (retargeted from deleted get_by_uuid)."""
         mock_result = MagicMock()
         mock_result.scalar_one_or_none.return_value = None
         mock_db.execute.return_value = mock_result
 
-        result = await repo.get_by_uuid(
-            user_id=uuid4()
+        auth_repo = AuthRepository(db=mock_db)
+        result = await auth_repo.get_user_by_id(
+            uuid4(), bypass_rls=True
         )
 
         assert result is None

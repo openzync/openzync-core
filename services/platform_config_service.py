@@ -24,7 +24,6 @@ from core.platform_config import (
 )
 from schemas.platform_config import (
     PlatformConfigBase,
-    PlatformConfigResponse,
     UpdatePlatformConfigRequest,
 )
 
@@ -56,18 +55,6 @@ class PlatformConfigService:
             redis=self._redis,
             db=self._db,
         )
-
-    async def get_config_response(self, user_id: UUID) -> PlatformConfigResponse:
-        """Return the stored config wrapped in an ``PlatformConfigResponse``.
-
-        Args:
-            user_id: The owner user UUID.
-
-        Returns:
-            An ``PlatformConfigResponse`` containing the stored config.
-        """
-        stored = await self.get_config(user_id)
-        return PlatformConfigResponse(stored=stored)
 
     async def update_config(
         self, user_id: UUID, payload: UpdatePlatformConfigRequest

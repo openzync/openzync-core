@@ -12,7 +12,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from dependencies.auth import get_current_user_id
+from dependencies.auth import get_user_id
 from dependencies.project_auth import require_project_membership
 from dependencies.services import get_fact_service
 from routers.facts import router
@@ -36,7 +36,7 @@ def _stub_permission_gate() -> None:
     ``require_permission("project:write")`` — closures created at router
     import time that cannot be keyed in ``dependency_overrides``.  Patching
     ``dependencies.auth._check_permission`` (the shared decision function)
-    stubs the gate while keeping the ``require_user_id`` chain intact.  The
+    stubs the gate while keeping the ``get_user_id`` chain intact.  The
     real gate matrix is covered by ``test_admin_gate_matrix.py``.
     """
     with patch("dependencies.auth._check_permission", new=AsyncMock()):
@@ -61,7 +61,7 @@ def _create_app() -> FastAPI:
     app.dependency_overrides[get_db] = lambda: AsyncMock()
     app.dependency_overrides[get_fact_service] = lambda: MOCK_FACT_SERVICE
     app.dependency_overrides[require_project_membership] = lambda: None
-    app.dependency_overrides[get_current_user_id] = lambda: USER_ID
+    app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
 
     app.include_router(router)
     return app

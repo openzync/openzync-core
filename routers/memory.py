@@ -42,7 +42,7 @@ from core.exceptions import (
     PayloadTooLargeError,
 )
 from core.exceptions import ValidationError as DomainValidationError
-from dependencies.auth import get_current_user_id, require_permission
+from dependencies.auth import get_user_id, require_permission
 from dependencies.project_auth import require_project_membership
 from dependencies.services import get_memory_service
 from schemas.memory import (
@@ -114,7 +114,7 @@ async def ingest_messages(
     service: MemoryService = Depends(get_memory_service),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:write")),
-    created_by: UUID = Depends(get_current_user_id),
+    created_by: str = Depends(get_user_id),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> IngestMemoryResponse:
     """Ingest messages into a project's memory.
@@ -248,7 +248,7 @@ async def ingest_messages(
     result = await service.ingest(
         user_id=user_id,
         project_id=project_id,
-        created_by=created_by,
+        created_by=UUID(created_by),
         session_external_id=payload.session_id,
         messages=payload.messages,
         uploaded_blobs=blobs,
@@ -292,7 +292,7 @@ async def delete_project_memory(
     service: MemoryService = Depends(get_memory_service),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:write")),
-    actor: UUID = Depends(get_current_user_id),
+    actor: str = Depends(get_user_id),
 ) -> Response:
     """Delete all memory for a project.
 
@@ -316,7 +316,7 @@ async def delete_project_memory(
             user_id=user_id,
             project_id=project_id,
             confirm=body.confirm,
-            actor_id=actor,
+            actor_id=UUID(actor),
         )
     )
     if failed:

@@ -32,6 +32,7 @@ from core.rbac import (
 from core.rls import rls_bypass
 from core.sorting import SortSpec
 from models.user import User
+from repositories.auth_repository import AuthRepository
 from repositories.user_repository import UserRepository
 from schemas.users import UserListResponse, UserResponse, UserResponseWithStats
 from services.webhook_service import WebhookService
@@ -226,8 +227,10 @@ class UserService:
             NotFoundError: No user with this UUID (or the user is
                 soft-deleted).
         """
-        user = await self._repo.get_by_uuid(user_id)
-        if user is None or user.is_deleted:
+        user = await AuthRepository(self._repo.session).get_user_by_id(
+            user_id, bypass_rls=False
+        )
+        if user is None:
             raise NotFoundError(f"User {user_id} not found")
 
         stats = await self._repo.get_stats(user_id)
@@ -361,7 +364,9 @@ class UserService:
                 or the last admin is demoted.
             NotFoundError: If the user does not exist.
         """
-        target = await self._repo.get_by_uuid(user_id)
+        target = await AuthRepository(self._repo.session).get_user_by_id(
+            user_id, bypass_rls=False
+        )
         if target is None:
             raise NotFoundError(
                 f"User {user_id} not found in user scope {user_id}."
@@ -432,7 +437,9 @@ class UserService:
         if user_id == actor_user_id:
             raise ValidationError("You cannot delete your own account.")
 
-        user = await self._repo.get_by_uuid(user_id)
+        user = await AuthRepository(self._repo.session).get_user_by_id(
+            user_id, bypass_rls=False
+        )
         if user is None:
             raise NotFoundError(
                 f"User {user_id} not found in user scope {user_id}"
