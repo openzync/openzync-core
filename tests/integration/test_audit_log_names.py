@@ -33,7 +33,7 @@ class TestAuditLogDisplayNames:
         self, isolated_app: Any, isolated_org_and_key: dict,
     ) -> None:
         """User → name/email, system → 'System', anonymous → '—'."""
-        from repositories.user_repository import UserRepository
+        from repositories.auth_repository import AuthRepository
 
         user_id = isolated_org_and_key["user_id"]
         entries = [
@@ -45,7 +45,7 @@ class TestAuditLogDisplayNames:
         async with isolated_app.state.db_session_factory() as db:
             service = AuditLogService(db)
             resolved = await service.resolve_actor_display_names(entries)
-            user = await UserRepository(db).get_by_uuid(user_id)
+            user = await AuthRepository(db).get_user_by_id(user_id)
 
         assert set(resolved) == {e.id for e in entries}
         expected_user = (

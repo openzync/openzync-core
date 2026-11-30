@@ -68,22 +68,28 @@ class TestUserRepository:
             assert found is None
 
     async def test_get_by_uuid_found(self, engine) -> None:
-        """get_by_uuid returns the user for the correct org."""
+        """get_user_by_id returns the user for the correct org."""
         async with AsyncSession(engine) as db:
             repo = UserRepository(db)
             user = await self._seed_user(repo)
 
-            found = await repo.get_by_uuid(user.id)
+            from repositories.auth_repository import AuthRepository
+
+            found = await AuthRepository(db).get_user_by_id(user.id)
             assert found is not None
             assert found.id == user.id
 
     async def test_get_by_uuid_unknown_id_returns_none(self, engine) -> None:
-        """get_by_uuid returns None for an unknown id."""
+        """get_user_by_id returns None for an unknown id."""
         async with AsyncSession(engine) as db:
             repo = UserRepository(db)
             user = await self._seed_user(repo)
 
-            found = await repo.get_by_uuid(UUID("00000000-0000-0000-0000-000000000099"))
+            from repositories.auth_repository import AuthRepository
+
+            found = await AuthRepository(db).get_user_by_id(
+                UUID("00000000-0000-0000-0000-000000000099")
+            )
             assert found is None
 
     async def test_update_user(self, engine) -> None:

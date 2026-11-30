@@ -254,7 +254,7 @@ class TestApiKeyPlatformManage:
         request = self._api_key_request(["project:read", "platform:manage"])
         # No raise == pass (covers GET audit-logs and GET /v1/users).
         await _check_permission(
-            request, str(uuid4()), AsyncMock(), "platform:manage"
+            request, AsyncMock(), "platform:manage"
         )
 
     @pytest.mark.asyncio
@@ -263,6 +263,6 @@ class TestApiKeyPlatformManage:
         request = self._api_key_request(["project:read"])
         with pytest.raises(HTTPException) as exc_info:
             await _check_permission(
-                request, str(uuid4()), AsyncMock(), "platform:manage"
+                request, AsyncMock(), "platform:manage"
             )
         assert exc_info.value.status_code == 403

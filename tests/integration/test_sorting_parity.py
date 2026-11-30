@@ -960,11 +960,11 @@ class TestAuditLogsParity:
         """
         from core.rbac import invalidate_permissions
         from repositories.audit_log_repository import AuditLogRepository
-        from repositories.user_repository import UserRepository
+        from repositories.auth_repository import AuthRepository
 
         user_id = isolated_org_and_key["user_id"]
         async with isolated_app.state.db_session_factory() as db:
-            user = await UserRepository(db).get_by_uuid(user_id)
+            user = await AuthRepository(db).get_user_by_id(user_id)
             assert user is not None
             user.permissions = sorted(set(user.permissions or []) | {"platform:manage"})
             await db.commit()

@@ -218,5 +218,5 @@ class TestRefreshTokenAtomicClaim:
 
         async with AsyncSession(engine) as db:
             service = _make_service(db)
-            with pytest.raises(AuthenticationError, match="deactivated"):
+            with pytest.raises(AuthenticationError, match="User no longer exists."):
                 await service.refresh(raw)
