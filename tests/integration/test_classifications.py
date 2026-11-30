@@ -139,7 +139,7 @@ class TestClassificationEndpoint:
             cli.headers["Authorization"] = f"Bearer {tenant_a['jwt']}"
             # Session creation requires a resolvable current user — the
             # isolated_app fixture does not override get_user_id.
-            isolated_app.dependency_overrides[get_user_id] = lambda: user_id_a
+            isolated_app.dependency_overrides[get_user_id] = lambda: str(user_id_a)
 
             session_resp = await cli.post(
                 f"/v1/projects/{tenant_a['project_id']}/sessions",
