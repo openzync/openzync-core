@@ -74,7 +74,7 @@ class TestProjectApiKeysRouter:
         from core.redis import get_redis
         from dependencies.auth import get_user_id
         from dependencies.db import get_db
-        from routers.project_api_keys import _get_service, router
+        from routers.project_api_keys import get_api_key_service, router
 
         app = FastAPI()
         app.include_router(router)
@@ -82,7 +82,7 @@ class TestProjectApiKeysRouter:
         app.dependency_overrides[get_db] = lambda: AsyncMock()
         app.dependency_overrides[get_redis] = lambda: AsyncMock()
         app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
-        app.dependency_overrides[_get_service] = lambda: mock_instance
+        app.dependency_overrides[get_api_key_service] = lambda: mock_instance
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
@@ -115,7 +115,7 @@ class TestProjectApiKeysRouter:
         from core.redis import get_redis
         from dependencies.auth import get_user_id
         from dependencies.db import get_db
-        from routers.project_api_keys import _get_service, router
+        from routers.project_api_keys import get_api_key_service, router
 
         app = FastAPI()
         app.include_router(router)
@@ -123,7 +123,7 @@ class TestProjectApiKeysRouter:
         app.dependency_overrides[get_db] = lambda: AsyncMock()
         app.dependency_overrides[get_redis] = lambda: AsyncMock()
         app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
-        app.dependency_overrides[_get_service] = lambda: mock_instance
+        app.dependency_overrides[get_api_key_service] = lambda: mock_instance
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
@@ -163,7 +163,7 @@ class TestProjectApiKeysRouter:
             get_user_id,
         )
         from dependencies.db import get_db
-        from routers.project_api_keys import _get_service, router
+        from routers.project_api_keys import get_api_key_service, router
 
         app = FastAPI()
         app.include_router(router)
@@ -171,7 +171,7 @@ class TestProjectApiKeysRouter:
         app.dependency_overrides[get_db] = lambda: AsyncMock()
         app.dependency_overrides[get_redis] = lambda: AsyncMock()
         app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
-        app.dependency_overrides[_get_service] = lambda: mock_instance
+        app.dependency_overrides[get_api_key_service] = lambda: mock_instance
         app.dependency_overrides[get_actor_permissions] = lambda: None
 
         @app.middleware("http")
@@ -210,7 +210,7 @@ class TestProjectApiKeysRouter:
             get_user_id,
         )
         from dependencies.db import get_db
-        from routers.project_api_keys import _get_service, router
+        from routers.project_api_keys import get_api_key_service, router
 
         app = FastAPI()
         app.include_router(router)
@@ -218,7 +218,7 @@ class TestProjectApiKeysRouter:
         app.dependency_overrides[get_db] = lambda: AsyncMock()
         app.dependency_overrides[get_redis] = lambda: AsyncMock()
         app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
-        app.dependency_overrides[_get_service] = lambda: mock_instance
+        app.dependency_overrides[get_api_key_service] = lambda: mock_instance
         app.dependency_overrides[get_actor_permissions] = lambda: None
 
         @app.middleware("http")
@@ -252,7 +252,7 @@ class TestProjectApiKeysRouter:
         from core.redis import get_redis
         from dependencies.auth import get_user_id
         from dependencies.db import get_db
-        from routers.project_api_keys import _get_service, router
+        from routers.project_api_keys import get_api_key_service, router
 
         app = FastAPI()
         app.include_router(router)
@@ -260,7 +260,7 @@ class TestProjectApiKeysRouter:
         app.dependency_overrides[get_db] = lambda: AsyncMock()
         app.dependency_overrides[get_redis] = lambda: AsyncMock()
         app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
-        app.dependency_overrides[_get_service] = lambda: mock_instance
+        app.dependency_overrides[get_api_key_service] = lambda: mock_instance
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):
@@ -291,7 +291,7 @@ class TestProjectApiKeysRouter:
         from core.redis import get_redis
         from dependencies.auth import get_user_id
         from dependencies.db import get_db
-        from routers.project_api_keys import _get_service, router
+        from routers.project_api_keys import get_api_key_service, router
 
         app = FastAPI()
         app.include_router(router)
@@ -299,7 +299,7 @@ class TestProjectApiKeysRouter:
         app.dependency_overrides[get_db] = lambda: AsyncMock()
         app.dependency_overrides[get_redis] = lambda: AsyncMock()
         app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
-        app.dependency_overrides[_get_service] = lambda: mock_instance
+        app.dependency_overrides[get_api_key_service] = lambda: mock_instance
 
         @app.middleware("http")
         async def _mock_auth(request: Request, call_next):

@@ -261,7 +261,8 @@ class TestMemoryService:
         mock_episode.metadata_ = {}
         service._episode_repo.batch_create.return_value = [mock_episode]
 
-        # Track call order across two different mocks (db vs service method).
+        # Track call order across two different mocks (repo commit vs service
+        # method). The commit lives on the repository seam, not the raw session.
         # NOTE: We use a list as a side_effect and *do not* call the original
         # mock — doing so would re-trigger the side_effect (infinite recursion).
         call_order: list[str] = []
@@ -269,7 +270,7 @@ class TestMemoryService:
         async def _tracked_commit() -> None:  # type: ignore[misc]
             call_order.append("commit")
 
-        service._db.commit.side_effect = _tracked_commit
+        service._episode_repo.commit.side_effect = _tracked_commit
 
         with patch.object(service, "_enqueue_arq_tasks") as mock_enqueue:
             def _tracked_enqueue(*args: object, **kwargs: object) -> None:
@@ -292,7 +293,7 @@ class TestMemoryService:
         assert call_order == ["commit", "enqueue"], (
             f"Expected commit before enqueue, got {call_order}"
         )
-        service._db.commit.assert_awaited_once()
+        service._episode_repo.commit.assert_awaited_once()
         mock_enqueue.assert_awaited_once()
 
     # ------------------------------------------------------------------
@@ -782,6 +783,13 @@ class TestMemoryServiceInfrastructure:
         """_enqueue_arq_tasks enqueues enrichment/embedding/linking for each episode."""
         mock_pool = AsyncMock()
         mock_pool.enqueue = AsyncMock()
+
+        # The dedup claim is one Redis pipeline: ``pipeline()`` and ``set()``
+        # are sync, only ``execute()`` is awaited.
+        pipe = MagicMock()
+        pipe.execute = AsyncMock(return_value=[True, True, True])
+        service._redis = MagicMock()
+        service._redis.pipeline = MagicMock(return_value=pipe)
 
         with patch("services.memory_service.get_arq", return_value=mock_pool):
             await service._enqueue_arq_tasks(

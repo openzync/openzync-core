@@ -112,11 +112,10 @@ async def test_get_metrics_summary_success() -> None:
     app.state.graph_backend_dispatcher.resolve_and_create = MagicMock(
         return_value=backend
     )
-    backend.get_all_entities = AsyncMock(
-        return_value=[
-            {"id": f"e{i}", "created_at": _within(hours=1 if i < 5 else 48)}
-            for i in range(100)
-        ]
+    # Per-project day buckets (the admin path never pulls entity rows):
+    # one project, 5 entities today, 95 two days ago — 100 total, 5 in 24h.
+    backend.count_entities_by_day = AsyncMock(
+        side_effect=[{_within(hours=1): 5, _within(hours=48): 95}]
     )
 
     # Mock MetricsService via its dependency factory

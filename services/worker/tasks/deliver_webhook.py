@@ -19,7 +19,6 @@ from arq import Retry
 
 from core.config import get_settings
 from core.db import get_async_session, init_db_engine
-from core.prom_client import get_shared_prom_client
 from core.exceptions import ExternalServiceError
 from core.webhook_security import (
     assert_webhook_url_safe,
@@ -44,18 +43,19 @@ _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 """Statuses treated as redirects during manual redirect following."""
 
 
-async def _pin_delivery_target(url: str) -> tuple[str, str, dict]:
+async def _pin_delivery_target(url: str) -> tuple[str, str, dict[str, str]]:
     """Enforce https + literal-IP block + DNS-resolution block on a URL.
 
     Args:
         url: The candidate delivery URL (initial endpoint or redirect hop).
 
     Returns:
-        Tuple of ``(pinned_url, host, extensions)`` — ``pinned_url``
+        Tuple of ``(request_url, pin_host, extensions)`` — ``request_url``
         rewrites a DNS hostname to its pinned IP (literal-IP URLs pass
-        through unchanged); ``host`` is the original hostname for the
-        ``Host`` header; ``extensions`` carries the ``sni_hostname``
-        override for httpx (empty for literal-IP URLs).
+        through unchanged); ``pin_host`` is the original hostname, plus
+        ``:port`` when the URL names a non-default port, for the ``Host``
+        header; ``extensions`` carries the ``sni_hostname`` override for
+        httpx (empty for literal-IP URLs).
 
     Raises:
         ValueError: If the URL or any IP it resolves to is blocked.
@@ -63,6 +63,9 @@ async def _pin_delivery_target(url: str) -> tuple[str, str, dict]:
     assert_webhook_url_safe(url)
     parsed = urlparse(url)
     host = parsed.hostname or ""
+    # Host header keeps the URL authority (brackets + non-default port);
+    # SNI stays the bare hostname, and IP literals get no SNI at all.
+    pin_host = parsed.netloc.rsplit("@", 1)[-1] or host
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -71,12 +74,14 @@ async def _pin_delivery_target(url: str) -> tuple[str, str, dict]:
         pinned_ip = await resolve_webhook_host_pinned_ip_async(host)
         # note: bracket IPv6 literals when rebuilding the netloc.
         bare = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        # Pin the request target only. The logical URL (real hostname)
+        # stays untouched for resolving the next redirect hop.
         netloc = bare + (f":{parsed.port}" if parsed.port else "")
         pinned = parsed._replace(netloc=netloc).geturl()
         # SNI must follow the Host header, not the pinned IP — otherwise
         # TLS verification fails against every hostname-pinned delivery.
-        return pinned, host, {"sni_hostname": host}
-    return url, host, {}
+        return pinned, pin_host, {"sni_hostname": host}
+    return url, pin_host, {}
 
 
 @with_task_metrics
@@ -122,9 +127,13 @@ async def deliver_webhook(
     success = False
 
     try:
+        # ``logical_url`` keeps the real hostname across hops — pinning
+        # rewrites only the request target, never the URL that the next
+        # ``Location`` is resolved against (otherwise the second hop would
+        # be an IP literal: Host:<ip>, no SNI, no cert match).
+        logical_url = endpoint_url
         try:
-            pinned_url, pin_host, extensions = await _pin_delivery_target(endpoint_url)
-            headers["Host"] = pin_host
+            request_url, pin_host, extensions = await _pin_delivery_target(logical_url)
         except ValueError as exc:
             # Stored URL edited out-of-band or DNS-rebound since create
             # time — never retry a blocked target, log it as failed.
@@ -136,37 +145,45 @@ async def deliver_webhook(
                 exc,
             )
             return
-        client = get_shared_prom_client()
-        # Manual redirect walk (never httpx auto-follow): each hop is
-        # re-checked and re-pinned before fetching, bounded by MAX_REDIRECTS.
-        url = pinned_url
-        resp: httpx.Response | None = None
-        for _ in range(MAX_REDIRECTS + 1):
-            resp = await client.post(
-                url,
-                content=body,
-                headers=headers,
-                timeout=HTTP_TIMEOUT,
-                extensions=extensions or None,
-            )
-            if resp.status_code not in _REDIRECT_STATUSES:
-                break
-            location = resp.headers.get("location")
-            if not location:
-                break
-            url = urljoin(url, location)
-            try:
-                url, pin_host, extensions = await _pin_delivery_target(url)
+        # ⚠️ Per-delivery client: keepalive connections are keyed by the
+        # pinned IP, so the shared pooled client would hand host B a live
+        # connection opened for host A — A's TLS SNI, B's certificate never
+        # verified. No keepalive ⇒ fresh handshake (and cert check) per hop.
+        async with httpx.AsyncClient(
+            timeout=HTTP_TIMEOUT,
+            limits=httpx.Limits(max_keepalive_connections=0),
+        ) as client:
+            # Manual redirect walk (never httpx auto-follow): each hop is
+            # re-checked and re-pinned before fetching, bounded by MAX_REDIRECTS.
+            resp: httpx.Response | None = None
+            for _ in range(MAX_REDIRECTS + 1):
                 headers["Host"] = pin_host
-            except ValueError as exc:
-                error = f"Blocked unsafe webhook redirect: {exc}"
-                logger.warning(
-                    "Webhook redirect blocked (attempt %d): %s — %s",
-                    attempt,
-                    url,
-                    exc,
+                resp = await client.post(
+                    request_url,
+                    content=body,
+                    headers=headers,
+                    timeout=HTTP_TIMEOUT,
+                    extensions=extensions or None,
                 )
-                return
+                if resp.status_code not in _REDIRECT_STATUSES:
+                    break
+                location = resp.headers.get("location")
+                if not location:
+                    break
+                logical_url = urljoin(logical_url, location)
+                try:
+                    request_url, pin_host, extensions = await _pin_delivery_target(
+                        logical_url
+                    )
+                except ValueError as exc:
+                    error = f"Blocked unsafe webhook redirect: {exc}"
+                    logger.warning(
+                        "Webhook redirect blocked (attempt %d): %s — %s",
+                        attempt,
+                        logical_url,
+                        exc,
+                    )
+                    return
         assert resp is not None  # loop always posts at least once
         status_code = resp.status_code
         success = 200 <= status_code < 300
@@ -208,7 +225,7 @@ async def deliver_webhook(
         error = f"Timeout: {exc}"
         logger.warning("Webhook timeout (attempt %d): %s", attempt, endpoint_url)
         if attempt < MAX_ATTEMPTS:
-            raise Retry(defer=2 ** (attempt - 1))
+            raise Retry(defer=2 ** (attempt - 1)) from exc
         raise ExternalServiceError(
             f"Webhook delivery timed out: {exc}",
             detail={"endpoint_url": endpoint_url},
@@ -218,7 +235,7 @@ async def deliver_webhook(
         error = f"Network error: {exc}"
         logger.warning("Webhook network error (attempt %d): %s", attempt, exc)
         if attempt < MAX_ATTEMPTS:
-            raise Retry(defer=2 ** (attempt - 1))
+            raise Retry(defer=2 ** (attempt - 1)) from exc
         raise ExternalServiceError(
             f"Webhook delivery network error: {exc}",
             detail={"endpoint_url": endpoint_url},

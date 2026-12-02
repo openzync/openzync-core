@@ -345,10 +345,11 @@ class TestEmbedEpisode:
             ops = [c[0] for c in recorder.mock_calls]
             # The idempotency session: bind → read → release (rollback).
             # The write session: bind → update → commit → release (rollback).
+            # Repo-based writes emit no raw statement — only the RLS bind
+            # and the transaction control land on the session.
             assert ops == [
                 "execute",
                 "rollback",
-                "execute",
                 "execute",
                 "commit",
                 "rollback",

@@ -110,9 +110,9 @@ class TestGlobalSearchService:
             subtitle="Proj A", href="/projects/p1/sessions/s1",
         )
 
-        service._search_projects = AsyncMock(return_value=[mock_project_item])
-        service._search_users = AsyncMock(return_value=[mock_user_item])
-        service._search_sessions = AsyncMock(return_value=[mock_session_item])
+        service._search_projects = AsyncMock(return_value=[(mock_project_item, "2026-01-03T00:00:00")])
+        service._search_users = AsyncMock(return_value=[(mock_user_item, "2026-01-02T00:00:00")])
+        service._search_sessions = AsyncMock(return_value=[(mock_session_item, "2026-01-01T00:00:00")])
 
         results = await service.search("test")
 
@@ -157,9 +157,9 @@ class TestGlobalSearchService:
             for i in range(5)
         ]
 
-        service._search_projects = AsyncMock(return_value=projects)
-        service._search_users = AsyncMock(return_value=users)
-        service._search_sessions = AsyncMock(return_value=sessions)
+        service._search_projects = AsyncMock(return_value=[(p, "") for p in projects])
+        service._search_users = AsyncMock(return_value=[(u, "") for u in users])
+        service._search_sessions = AsyncMock(return_value=[(s, "") for s in sessions])
 
         results = await service.search("test", limit=5)
         assert len(results) <= 5
@@ -170,14 +170,14 @@ class TestGlobalSearchService:
         service, mock_db = self._make_service()
 
         service._search_projects = AsyncMock(return_value=[
-            GlobalSearchItem(type="project", id="p2", label="Beta",
-                             subtitle=None, href="/p2"),
-            GlobalSearchItem(type="project", id="p1", label="Alpha",
-                             subtitle=None, href="/p1"),
+            (GlobalSearchItem(type="project", id="p2", label="Beta",
+                              subtitle=None, href="/p2"), ""),
+            (GlobalSearchItem(type="project", id="p1", label="Alpha",
+                              subtitle=None, href="/p1"), ""),
         ])
         service._search_users = AsyncMock(return_value=[
-            GlobalSearchItem(type="user", id="u1", label="b@e.com",
-                             subtitle=None, href="/u1"),
+            (GlobalSearchItem(type="user", id="u1", label="b@e.com",
+                              subtitle=None, href="/u1"), ""),
         ])
         service._search_sessions = AsyncMock(return_value=[])
 
@@ -232,8 +232,9 @@ class TestGlobalSearchService:
             mock_cls.return_value.search_by_pattern = AsyncMock(return_value=[row])
             results = await service._search_users("%alice%", 10)
         assert len(results) == 1
-        assert results[0].label == "alice@example.com"
-        assert results[0].subtitle == "Alice"
+        item, _ = results[0]
+        assert item.label == "alice@example.com"
+        assert item.subtitle == "Alice"
 
     @pytest.mark.asyncio
     async def test_search_users_email_only(self) -> None:
@@ -247,8 +248,9 @@ class TestGlobalSearchService:
             mock_cls.return_value.search_by_pattern = AsyncMock(return_value=[row])
             results = await service._search_users("%anon%", 10)
         assert len(results) == 1
-        assert results[0].label == "anon@example.com"
-        assert results[0].subtitle is None
+        item, _ = results[0]
+        assert item.label == "anon@example.com"
+        assert item.subtitle is None
 
     @pytest.mark.asyncio
     async def test_search_users_nameless_emailless_falls_back_to_external_id(
@@ -269,8 +271,9 @@ class TestGlobalSearchService:
             mock_cls.return_value.search_by_pattern = AsyncMock(return_value=[row])
             results = await service._search_users("%ext-123%", 10)
         assert len(results) == 1
-        assert results[0].label == "ext-123"
-        assert results[0].subtitle is None
+        item, _ = results[0]
+        assert item.label == "ext-123"
+        assert item.subtitle is None
 
     @pytest.mark.asyncio
     async def test_search_users_all_null_falls_back_to_id(self) -> None:
@@ -289,5 +292,6 @@ class TestGlobalSearchService:
             mock_cls.return_value.search_by_pattern = AsyncMock(return_value=[row])
             results = await service._search_users("%u1%", 10)
         assert len(results) == 1
-        assert results[0].label == str(row["id"])
-        assert results[0].subtitle is None
+        item, _ = results[0]
+        assert item.label == str(row["id"])
+        assert item.subtitle is None

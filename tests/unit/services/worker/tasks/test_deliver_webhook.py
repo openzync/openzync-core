@@ -11,12 +11,15 @@ Tests cover:
 from __future__ import annotations
 
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from urllib.parse import urlparse
 
 import httpx
 import orjson
 import pytest
 from arq import Retry
 
+from core.exceptions import ExternalServiceError
+from services.worker.tasks import deliver_webhook as webhook_task
 from services.worker.tasks.audit_log import write_audit_log
 from services.worker.tasks.deliver_webhook import (
     HTTP_TIMEOUT,
@@ -41,14 +44,17 @@ def _make_response(status_code: int, text: str = "") -> MagicMock:
     return resp
 
 
-def _make_async_client_mock(response: MagicMock) -> AsyncMock:
-    """Build a mock shared Prometheus client for ``deliver_webhook``.
+def _make_async_client_mock(response: MagicMock | None = None) -> AsyncMock:
+    """Build an ``httpx.AsyncClient`` stand-in for ``deliver_webhook``.
 
-    The mocked ``get_shared_prom_client`` returns *client*; its ``.post()``
-    returns *response*.
+    The task opens a per-delivery client with ``async with``; the mocked
+    ``post()`` returns *response*.
     """
     client = AsyncMock()
     client.__aenter__.return_value = client
+    # AsyncMock's implicit __aexit__ returns a truthy mock, which would
+    # swallow the Retry/RequestError the delivery path must propagate.
+    client.__aexit__ = AsyncMock(return_value=False)
     client.post = AsyncMock(return_value=response)
     return client
 
@@ -141,10 +147,7 @@ class TestDeliverWebhook:
         client = _make_async_client_mock(resp)
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch(
                 "services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()
             ) as mock_log,
@@ -175,10 +178,7 @@ class TestDeliverWebhook:
         client = _make_async_client_mock(resp)
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
         ):
             await deliver_webhook(
@@ -190,18 +190,21 @@ class TestDeliverWebhook:
                 signature=SIGNATURE,
             )
 
-        client.post.assert_awaited_once_with(
-            ENDPOINT_URL,
-            content=BODY,
-            headers={
-                "Content-Type": "application/json",
-                "X-Webhook-Signature": SIGNATURE,
-                "X-Webhook-Attempt": "3",
-                "X-Webhook-Event": EVENT_TYPE,
-                "User-Agent": "OpenZync-Webhook/1.0",
-            },
-            timeout=HTTP_TIMEOUT,
-        )
+        args, kwargs = client.post.await_args
+        # The request target is the DNS-pinned IP, so only the path is
+        # stable; the logical host travels in the Host header.
+        assert urlparse(args[0]).path == "/webhook"
+        assert kwargs["content"] == BODY
+        assert kwargs["headers"] == {
+            "Content-Type": "application/json",
+            "X-Webhook-Signature": SIGNATURE,
+            "X-Webhook-Attempt": "3",
+            "X-Webhook-Event": EVENT_TYPE,
+            "User-Agent": "OpenZync-Webhook/1.0",
+            "Host": "example.com",
+        }
+        assert kwargs["timeout"] == HTTP_TIMEOUT
+        assert kwargs["extensions"] == {"sni_hostname": "example.com"}
 
     @pytest.mark.asyncio
     async def test_attempt_header_is_one_based(self) -> None:
@@ -214,10 +217,7 @@ class TestDeliverWebhook:
         client = _make_async_client_mock(resp)
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
         ):
             await deliver_webhook(
@@ -239,10 +239,7 @@ class TestDeliverWebhook:
         client = _make_async_client_mock(resp)
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch(
                 "services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()
             ) as mock_log,
@@ -269,10 +266,7 @@ class TestDeliverWebhook:
         overwriting ARQ's own counter.
         """
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=_make_async_client_mock(_make_response(200)),
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=_make_async_client_mock(_make_response(200))),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
             pytest.raises(TypeError),
         ):
@@ -297,10 +291,7 @@ class TestDeliverWebhook:
         client = _make_async_client_mock(_make_response(200))
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch(
                 "services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()
             ) as mock_log,
@@ -329,10 +320,7 @@ class TestDeliverWebhook:
         client = _make_async_client_mock(resp)
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
             patch("services.worker.tasks.deliver_webhook.logger.warning") as mock_warn,
             pytest.raises(Retry),
@@ -353,19 +341,17 @@ class TestDeliverWebhook:
 
     @pytest.mark.asyncio
     async def test_4xx_does_not_raise_retry(self) -> None:
-        """4xx client error is logged as warning, not retried."""
+        """4xx client error fails loud without Retry (retrying won't help)."""
         resp = _make_response(422, "Invalid payload")
         client = _make_async_client_mock(resp)
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch(
                 "services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()
             ) as mock_log,
             patch("services.worker.tasks.deliver_webhook.logger.warning") as mock_warn,
+            pytest.raises(ExternalServiceError) as exc_info,
         ):
             await deliver_webhook(
                 _ctx(1),
@@ -383,6 +369,8 @@ class TestDeliverWebhook:
         assert "HTTP 422" in kwargs["error"]
         assert kwargs["attempt"] == 1
         mock_warn.assert_called_once()
+        # Loud failure, but never a Retry — 4xx is terminal.
+        assert not isinstance(exc_info.value, Retry)
 
     # ── 5xx — retried up to MAX_ATTEMPTS ──────────────────────────────────────
 
@@ -393,10 +381,7 @@ class TestDeliverWebhook:
         client = _make_async_client_mock(resp)
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
             pytest.raises(Retry) as exc_info,
         ):
@@ -414,7 +399,7 @@ class TestDeliverWebhook:
 
     @pytest.mark.asyncio
     async def test_5xx_final_attempt_does_not_retry(self) -> None:
-        """5xx on the last attempt does not raise Retry.
+        """5xx on the last attempt fails loud instead of asking for a retry.
 
         ``MAX_ATTEMPTS`` is the live cut-off: with a 1-based attempt the
         final delivery is attempt ``MAX_ATTEMPTS`` (5) and it must not
@@ -424,13 +409,11 @@ class TestDeliverWebhook:
         client = _make_async_client_mock(resp)
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch(
                 "services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()
             ) as mock_log,
+            pytest.raises(ExternalServiceError) as exc_info,
         ):
             await deliver_webhook(
                 _ctx(MAX_ATTEMPTS),
@@ -447,6 +430,7 @@ class TestDeliverWebhook:
         assert kwargs["success"] is False
         assert "final" in kwargs["error"]
         assert kwargs["attempt"] == MAX_ATTEMPTS
+        assert not isinstance(exc_info.value, Retry)
 
     @pytest.mark.asyncio
     async def test_5xx_one_attempt_before_the_cut_off_still_retries(self) -> None:
@@ -455,10 +439,7 @@ class TestDeliverWebhook:
         client = _make_async_client_mock(resp)
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
             pytest.raises(Retry),
         ):
@@ -479,10 +460,7 @@ class TestDeliverWebhook:
 
         for job_try in range(1, MAX_ATTEMPTS):
             with (
-                patch(
-                    "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                    return_value=client,
-                ),
+                patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
                 patch(
                     "services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()
                 ),
@@ -504,15 +482,11 @@ class TestDeliverWebhook:
     @pytest.mark.asyncio
     async def test_timeout_raises_retry_when_attempts_remain(self) -> None:
         """TimeoutException raises Retry with exponential backoff."""
-        client = AsyncMock()
-        client.__aenter__.return_value = client
+        client = _make_async_client_mock()
         client.post = AsyncMock(side_effect=httpx.TimeoutException("Timed out"))
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
             pytest.raises(Retry) as exc_info,
         ):
@@ -529,19 +503,16 @@ class TestDeliverWebhook:
 
     @pytest.mark.asyncio
     async def test_timeout_final_attempt_does_not_retry(self) -> None:
-        """TimeoutException on the last attempt does not raise Retry."""
-        client = AsyncMock()
-        client.__aenter__.return_value = client
+        """TimeoutException on the last attempt fails loud, never Retry."""
+        client = _make_async_client_mock()
         client.post = AsyncMock(side_effect=httpx.TimeoutException("Timed out"))
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch(
                 "services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()
             ) as mock_log,
+            pytest.raises(ExternalServiceError) as exc_info,
         ):
             await deliver_webhook(
                 _ctx(MAX_ATTEMPTS),
@@ -558,21 +529,18 @@ class TestDeliverWebhook:
         assert kwargs["success"] is False
         assert "Timeout" in kwargs["error"]
         assert kwargs["attempt"] == MAX_ATTEMPTS
+        assert not isinstance(exc_info.value, Retry)
 
     # ── httpx.RequestError (network errors) ───────────────────────────────────
 
     @pytest.mark.asyncio
     async def test_request_error_raises_retry_when_attempts_remain(self) -> None:
         """RequestError raises Retry with exponential backoff."""
-        client = AsyncMock()
-        client.__aenter__.return_value = client
+        client = _make_async_client_mock()
         client.post = AsyncMock(side_effect=httpx.RequestError("Connection refused"))
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
             pytest.raises(Retry) as exc_info,
         ):
@@ -589,19 +557,16 @@ class TestDeliverWebhook:
 
     @pytest.mark.asyncio
     async def test_request_error_final_attempt_does_not_retry(self) -> None:
-        """RequestError on the last attempt does not raise Retry."""
-        client = AsyncMock()
-        client.__aenter__.return_value = client
+        """RequestError on the last attempt fails loud, never Retry."""
+        client = _make_async_client_mock()
         client.post = AsyncMock(side_effect=httpx.RequestError("DNS failure"))
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch(
                 "services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()
             ) as mock_log,
+            pytest.raises(ExternalServiceError) as exc_info,
         ):
             await deliver_webhook(
                 _ctx(MAX_ATTEMPTS),
@@ -618,6 +583,7 @@ class TestDeliverWebhook:
         assert kwargs["success"] is False
         assert "Network error" in kwargs["error"]
         assert kwargs["attempt"] == MAX_ATTEMPTS
+        assert not isinstance(exc_info.value, Retry)
 
     # ── _log_delivery is always called — even when Retry is raised ────────────
 
@@ -629,10 +595,7 @@ class TestDeliverWebhook:
         mock_log = AsyncMock()
 
         with (
-            patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
-                return_value=client,
-            ),
+            patch.object(webhook_task.httpx, "AsyncClient", return_value=client),
             patch("services.worker.tasks.deliver_webhook._log_delivery", mock_log),
             pytest.raises(Retry),
         ):

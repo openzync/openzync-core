@@ -8,6 +8,7 @@ and DB record creation.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import hashlib
 import time
 import uuid
@@ -62,6 +63,23 @@ _DENIED_UPLOAD_MIME_TYPES: frozenset[str] = frozenset(
 
 _UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 
+_SNIFF_HEAD_BYTES = 4096
+"""Bytes read for magic-byte sniffing — a docx names its ``word/`` entries
+in the first local file headers, so 8 bytes is not enough to tell docx from
+an arbitrary zip (or from xlsx, which is not allow-listed).
+shortcut: a zip whose names sit past 4 KiB is rejected as unrecognized —
+upgrade to whole-archive inspection if larger ZIP-prefixed types ship."""
+
+_TEXT_SNIFF_BYTES = 512
+"""Bytes the text branch examines — 8 bytes is too few for the printable
+threshold once a BOM and multibyte opening characters are consumed."""
+
+_TEXT_BOMS: tuple[tuple[bytes, str], ...] = (
+    (codecs.BOM_UTF8, "utf-8"),
+    (codecs.BOM_UTF16_LE, "utf-16-le"),
+    (codecs.BOM_UTF16_BE, "utf-16-be"),
+)
+
 _PRESIGNED_URL_TTL_SEC = 300
 """Cache TTL for presigned download URLs — matches the default expires_in."""
 
@@ -109,11 +127,53 @@ def is_allowed_upload_mime(mime_type: str) -> bool:
     return mime_type in _ALLOWED_UPLOAD_MIME_TYPES
 
 
-def sniff_upload_mime(head: bytes) -> str | None:
-    """Detect PDF/PNG/JPEG/OLE/ZIP-text from magic bytes + printable text.
+def _classify_zip(head: bytes) -> str | None:
+    """Return the docx type only for an archive carrying a ``word/`` entry.
+
+    OOXML is a zip; the allowlist accepts docx only. ``xl/`` (xlsx), bare
+    zips and unknown archives return ``None`` so the caller rejects them
+    instead of storing an arbitrary zip under a document MIME type.
 
     Args:
-        head: Leading bytes of the upload (at least 8 for PNG/OLE).
+        head: Leading archive bytes (local headers first).
+
+    Returns:
+        The docx MIME type, or ``None`` when the archive is not docx.
+    """
+    if b"word/" in head:
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    return None
+
+
+def _looks_like_text(head: bytes) -> bool:
+    """Return whether the head decodes as text rather than binary.
+
+    BOM-guided decoding matters: a UTF-8 BOM, an all-multibyte opening, or
+    UTF-16 all are legitimate text yet fail a strict 8-byte UTF-8 decode.
+    The explicit UTF-16 endianness avoids native-order mojibake; the
+    printable ratio keeps genuinely binary heads out (they decode to a few
+    stray ASCII bytes under ``errors="ignore"``).
+    """
+    sample = head[:_TEXT_SNIFF_BYTES]
+    encoding = "utf-8"
+    for bom, bom_encoding in _TEXT_BOMS:
+        if sample.startswith(bom):
+            sample = sample[len(bom):]
+            encoding = bom_encoding
+            break
+    text = sample.decode(encoding, errors="ignore")
+    if not text:
+        return False
+    printable = sum(1 for c in text if c.isprintable() or c in "\n\r\t")
+    return printable >= 4 and printable / len(text) >= 0.9
+
+
+def sniff_upload_mime(head: bytes) -> str | None:
+    """Detect PDF/PNG/JPEG/OLE/ZIP-docx/text from magic bytes.
+
+    Args:
+        head: Leading bytes of the upload (at least 8 for PNG/OLE, more to
+            classify a zip archive or a BOM-led text file).
 
     Returns:
         The detected MIME type, or ``None`` when unrecognized.
@@ -127,14 +187,9 @@ def sniff_upload_mime(head: bytes) -> str | None:
     if head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
         return "application/msword"
     if head[:4] == b"PK\x03\x04":
-        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    if head:
-        try:
-            text = head.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
-        if text and all(c.isprintable() or c in "\n\r\t" for c in text):
-            return "text/plain"
+        return _classify_zip(head)
+    if head and _looks_like_text(head):
+        return "text/plain"
     return None
 
 
@@ -333,21 +388,24 @@ class BlobStorageService:
             declared = meta.mime_type or fallback_mime
             normalized = normalize_upload_mime(declared)
             if isinstance(upload_file, bytes):
-                head = upload_file[:8]
+                head = upload_file[:_SNIFF_HEAD_BYTES]
             else:
-                head = await upload_file.read(8)
+                head = await upload_file.read(_SNIFF_HEAD_BYTES)
                 await upload_file.seek(0)
             sniffed = sniff_upload_mime(head)
+            if sniffed is None:
+                # Hard fail: undeclared content is unverifiable, so any
+                # binary (zip, xlsx, executable) declared as pdf/png/etc.
+                # would otherwise pass the allowlist unchecked.
+                raise ValidationError(
+                    f"MIME mismatch for blob {file_name}: "
+                    f"declared {normalized!r} but magic bytes are unrecognized"
+                )
             if normalized == "application/octet-stream":
-                if sniffed is None:
-                    raise ValidationError(
-                        f"Unsupported MIME type 'application/octet-stream' "
-                        f"for blob {file_name} (magic bytes unrecognized)"
-                    )
                 mime_type = sniffed
             else:
                 mime_type = normalized
-                if sniffed is not None and sniffed != mime_type:
+                if sniffed != mime_type:
                     raise ValidationError(
                         f"MIME mismatch for blob {file_name}: "
                         f"declared {mime_type!r} but content is {sniffed!r}"

@@ -1412,7 +1412,8 @@ class TestAuthService:
 
         mock_repo.revoke_refresh_token_if_current.return_value = False
         mock_repo.get_refresh_token_by_hash.return_value = presented
-        mock_repo.get_refresh_token_by_id.side_effect = [successor, leaf]
+        # One batch hop per frontier: [successor] then [leaf].
+        mock_repo.get_refresh_tokens_by_ids.side_effect = [[successor], [leaf]]
 
         with pytest.raises(AuthenticationError, match="invalid or has expired"):
             await service.refresh("replayed-token")

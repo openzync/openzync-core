@@ -1,21 +1,50 @@
 """Unit tests for BlobStorageService — blob upload, delete, and validation.
 
 All external dependencies (S3 BlobStorage, DB repository) are mocked.
-FastAPI's ``UploadFile`` is replaced with a lightweight MagicMock.
+FastAPI's ``UploadFile`` is replaced with a seekable, async-read fake.
 """
 from __future__ import annotations
 
+import io
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import UploadFile
 
 from core.blob_storage import S3StorageError
 from core.exceptions import PayloadTooLargeError, ValidationError
 from schemas.memory import BlobMetadata
 from services.blob_storage_service import BlobStorageService
+
+_PDF_BYTES = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+"""Default fixture content — carries real ``%PDF`` magic bytes."""
+
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+"""Minimal PNG header — enough for magic-byte sniffing."""
+
+
+class _FakeUploadFile:
+    """Seekable ``UploadFile`` stand-in backed by ``io.BytesIO``.
+
+    ``upload_blobs`` sniffs magic bytes with ``read(4096)``, rewinds with
+    ``seek(0)`` and only then reads the payload in chunks, so ``read`` must
+    behave like a real seekable stream — a fixed side_effect list cannot.
+
+    ``read``/``seek`` stay ``AsyncMock``s so tests can still assert
+    ``await_count`` / ``assert_not_awaited``.
+    """
+
+    def __init__(self, filename: str, content: bytes, content_type: str | None) -> None:
+        self.filename = filename
+        self.content_type = content_type
+        self._buffer = io.BytesIO(content)
+        self.read = AsyncMock(side_effect=self._buffer.read)
+        self.seek = AsyncMock(side_effect=self._buffer.seek)
+
+    def tell(self) -> int:
+        """Return the current stream position."""
+        return self._buffer.tell()
 
 
 @pytest.mark.unit
@@ -38,21 +67,16 @@ class TestBlobStorageService:
         return service, mock_db, mock_blob_repo
 
     def _make_upload_file(
-        self, filename: str = "test.pdf", content: bytes = b"hello world",
+        self, filename: str = "test.pdf", content: bytes = _PDF_BYTES,
         content_type: str | None = "application/pdf",
-    ) -> MagicMock:
-        """Build a MagicMock mimicking FastAPI's UploadFile.
+    ) -> _FakeUploadFile:
+        """Build a seekable ``UploadFile`` stand-in.
 
-        ``read`` is a two-step side_effect: the chunked reader calls
-        ``read()`` once for the payload, then again for EOF (``b""``).
-        A bare ``return_value=content`` would loop forever on a truthy
-        payload and never terminate.
+        ``upload_blobs`` sniffs magic bytes with ``read(4096)``, rewinds
+        with ``seek(0)`` and only then reads the payload in chunks — so a
+        two-step ``read`` side_effect (payload, then ``b""``) cannot work.
         """
-        upload_file = MagicMock(spec=UploadFile)
-        upload_file.filename = filename
-        upload_file.content_type = content_type
-        upload_file.read = AsyncMock(side_effect=[content, b""])
-        return upload_file
+        return _FakeUploadFile(filename, content, content_type)
 
     def _make_storage(self, max_blob_bytes: int = 50 * 1024 * 1024) -> AsyncMock:
         """Build a mock S3 client (global backend — per-org config removed)."""
@@ -153,7 +177,7 @@ class TestBlobStorageService:
         service, _mock_db, _mock_blob_repo = self._make_service()
 
         # Create a 60MB blob (exceeds 50MB limit)
-        big_content = b"x" * (51 * 1024 * 1024)
+        big_content = _PDF_BYTES + b"x" * (51 * 1024 * 1024)
         upload_file = self._make_upload_file(content=big_content)
 
         async def _drain(*args: Any, **kwargs: Any) -> str:
@@ -188,11 +212,12 @@ class TestBlobStorageService:
         """Chunked read aborts as soon as the cap is exceeded — rest unread."""
         service, _mock_db, _mock_blob_repo = self._make_service()
 
-        upload_file = self._make_upload_file(content=b"")
-        # 1 MiB cap: first chunk fills it exactly (ok), second exceeds → raise.
-        # Third chunk must never be consumed.
+        # 3 MiB of pdf-prefixed content against a 1 MiB cap: the 4 KiB
+        # sniff read plus two 1 MiB chunks bust the cap, so the final
+        # third of the stream must never be pulled.
         chunk = b"x" * (1024 * 1024)
-        upload_file.read = AsyncMock(side_effect=[chunk, chunk, b"never-read"])
+        content = _PDF_BYTES + chunk * 3
+        upload_file = self._make_upload_file(content=content)
 
         async def _drain(*args: Any, **kwargs: Any) -> str:
             async for _ in kwargs["chunks"]:
@@ -221,19 +246,19 @@ class TestBlobStorageService:
                     storage=mock_storage,
                 )
 
-        # Mid-stream abort: only 2 of 3 chunks consumed.
-        assert upload_file.read.await_count == 2
+        # Mid-stream abort: the tail never leaves the upload stream.
+        assert upload_file.tell() < len(content)
 
     @pytest.mark.asyncio
     async def test_upload_unsupported_mime_rejected_before_readtest_upload_unsupported_mime_rejected_before_read(self) -> None:
-        """Disallowed MIME → ValidationError naming the type; bytes never read."""
-        service, _mock_db, _mock_blob_repo = self._make_service()
+        """Disallowed declared MIME → ValidationError; payload never read."""
+        service, _mock_db, mock_blob_repo = self._make_service()
 
         upload_file = self._make_upload_file(content_type="application/x-msdownload")
 
         with pytest.raises(
             ValidationError,
-            match="Unsupported MIME type 'application/x-msdownload'",
+            match="declared 'application/x-msdownload'",
         ):
             await service.upload_blobs(
                 user_id=self.ORG_ID,
@@ -252,7 +277,9 @@ class TestBlobStorageService:
                 storage=self._make_storage(),
             )
 
-        upload_file.read.assert_not_awaited()
+        # Only the 4 KiB sniff read — the payload is never streamed to S3.
+        assert upload_file.read.await_count == 1
+        mock_blob_repo.batch_create.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_upload_normalizes_param_mime_typetest_upload_normalizes_param_mime_type(self) -> None:
@@ -315,10 +342,12 @@ class TestBlobStorageService:
 
     @pytest.mark.asyncio
     async def test_upload_fallback_mime_typetest_upload_fallback_mime_type(self) -> None:
-        """``upload_blobs`` falls back to octet-stream when MIME type is missing."""
+        """Typeless uploads are stored under the sniffed type, not octet-stream."""
         service, _mock_db, mock_blob_repo = self._make_service()
 
-        upload_file = self._make_upload_file(content_type=None)
+        upload_file = self._make_upload_file(
+            filename="file.png", content=_PNG_BYTES, content_type=None
+        )
         mock_blob_repo.batch_create.return_value = [MagicMock(id=uuid4())]
 
         with patch(
@@ -326,7 +355,7 @@ class TestBlobStorageService:
         ) as mock_storage_cls:
             mock_storage = AsyncMock()
             mock_storage.max_blob_bytes = 50 * 1024 * 1024
-            mock_storage.upload_stream.return_value = "org/proj/ep/blobs/0/file.bin"
+            mock_storage.upload_stream.return_value = "org/proj/ep/blobs/0/file.png"
             mock_storage_cls.return_value = mock_storage
 
             result = await service.upload_blobs(
@@ -337,13 +366,16 @@ class TestBlobStorageService:
                 created_by=self.USER_ID,
                 uploaded_files=[upload_file],
                 blob_metadatas=[
-                    BlobMetadata(blob_id=0, mime_type="application/octet-stream", file_name="file.bin"),
+                    BlobMetadata(blob_id=0, mime_type="application/octet-stream", file_name="file.png"),
                 ],
                 storage=mock_storage,
             )
 
         assert len(result) == 1
-        mock_storage.upload_stream.assert_awaited_once()
+        _, kwargs = mock_storage.upload_stream.await_args
+        assert kwargs["mime_type"] == "image/png"
+        stored = mock_blob_repo.batch_create.await_args.kwargs["blobs"][0]
+        assert stored["mime_type"] == "image/png"
 
     # ── delete_blobs ────────────────────────────────────────────────────────
 

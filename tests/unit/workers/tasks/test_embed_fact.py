@@ -70,7 +70,7 @@ class TestEmbedFact:
         """Missing fact logs and returns (does not raise)."""
 
         db = self._make_db()
-        db.execute.return_value.one_or_none.return_value = None
+        db.execute.return_value.scalar_one_or_none.return_value = None
 
         from workers.tasks.embed_fact import embed_fact
 
@@ -293,8 +293,8 @@ class TestEmbedFact:
         """
         db = self._make_db()
         row = MagicMock()
-        row.__getitem__.return_value = "fact content from database"
-        db.execute.return_value.one_or_none.return_value = row
+        row.content = "fact content from database"
+        db.execute.return_value.scalar_one_or_none.return_value = row
 
         from workers.tasks.embed_fact import embed_fact
 
@@ -311,7 +311,11 @@ class TestEmbedFact:
             "user_id": _ORG_ID,
             "bypass_rls": "false",
         }
-        assert "SELECT content FROM facts" in str(calls[1].args[0])
+        # FactRepository.get_by_id compiles select(Fact) — content is a
+        # column of the full-row SELECT, never a hand-written projection.
+        fact_stmt = str(calls[1].args[0])
+        assert "FROM facts" in fact_stmt
+        assert "facts.content" in fact_stmt
 
     @pytest.mark.asyncio
     async def test_tenant_context_is_released_before_the_session_closes(
