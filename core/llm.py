@@ -10,7 +10,7 @@ Usage::
 
     backend: LLMBackend = await resolve_backend(provider="openai")
     response = await backend.chat([{"role": "user", "content": "Hello"}])
-    print(response.content)
+    logger.info("llm.response", content=response.content)
 """
 
 from __future__ import annotations

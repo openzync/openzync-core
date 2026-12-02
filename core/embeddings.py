@@ -537,7 +537,12 @@ if __name__ == "__main__":  # pragma: no cover — operator self-check
                 )
                 norm = _math.sqrt(sum(v * v for v in vec))
                 assert abs(norm - 1.0) < 1e-3, f"{fn.__name__}: not normalized ({norm})"
-            print(f"{fn.__name__}: OK — {len(vecs)}x{CANONICAL_EMBED_DIM}, |v|=1")
+            logger.info(
+                "embeddings.self_check_ok",
+                fn=fn.__name__,
+                count=len(vecs),
+                dim=CANONICAL_EMBED_DIM,
+            )
 
         # The prefixes must actually reach the model: the same text embedded on
         # both sides must NOT land on the same vector (both are unit vectors, so
@@ -551,9 +556,9 @@ if __name__ == "__main__":  # pragma: no cover — operator self-check
         assert same_text_cosine < 0.999, (
             f"prefixes not applied — identical text scored {same_text_cosine:.4f}"
         )
-        print(
-            "prefix asymmetry: OK — identical text cosine "
-            f"{same_text_cosine:.4f} < 0.999"
+        logger.info(
+            "embeddings.self_check_prefix_asymmetry_ok",
+            cosine=round(same_text_cosine, 4),
         )
 
         # Dim validation must reject a wrong-width vector, not pad or truncate.
@@ -561,7 +566,7 @@ if __name__ == "__main__":  # pragma: no cover — operator self-check
             validate_embedding_dim([0.1] * 512, source="self_check")
         except Exception as exc:
             assert type(exc).__name__ == "ExternalServiceError", type(exc).__name__
-            print("validate_embedding_dim: OK — rejects 512")
+            logger.info("embeddings.self_check_dim_validation_ok")
         else:
             raise AssertionError("validate_embedding_dim accepted a 512-dim vector")
 

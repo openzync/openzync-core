@@ -11,6 +11,7 @@ Only stdlib — no cycle risk for either importer.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 from urllib.parse import urlparse
@@ -42,15 +43,49 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
-def assert_webhook_host_resolves_safe(host: str) -> None:
-    """Reject DNS names resolving to a blocked IP (rebinding-safe delivery check).
+async def resolve_webhook_host_pinned_ip_async(host: str) -> str:
+    """Async variant of :func:`resolve_webhook_host_pinned_ip`.
 
-    Catches ``nip.io``/``sslip.io``-style wildcards and records rebound
-    after a safe create-time check — every ``getaddrinfo`` result must be
-    a public IP or delivery is refused.
+    Offloads blocking ``getaddrinfo`` via ``asyncio.to_thread`` so the
+    event loop is never stalled; every resolved IP must be public.
 
     Args:
         host: The DNS hostname to resolve (never an IP literal).
+
+    Returns:
+        The first resolved public IP as a string (the pinned address).
+
+    Raises:
+        ValueError: If the host does not resolve or any resolved IP is
+            blocked (see :func:`_is_blocked_ip`).
+    """
+    try:
+        infos = await asyncio.to_thread(
+            socket.getaddrinfo, host, 443, type=socket.SOCK_STREAM
+        )
+    except socket.gaierror as exc:
+        raise ValueError(f"webhook URL host {host!r} does not resolve: {exc}") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(str(info[4][0]))
+        if _is_blocked_ip(ip):
+            raise ValueError(f"webhook URL host {host!r} resolves to blocked IP {ip}")
+    return str(infos[0][4][0])
+
+
+def resolve_webhook_host_pinned_ip(host: str) -> str:
+    """Resolve a DNS name and return one pinned public IP for delivery.
+
+    Catches ``nip.io``/``sslip.io``-style wildcards and records rebound
+    after a safe create-time check — every ``getaddrinfo`` result must be
+    a public IP or delivery is refused.  The caller connects to the
+    returned IP (with a ``Host`` header) so a rebinding between this
+    check and the POST cannot redirect delivery to a private target.
+
+    Args:
+        host: The DNS hostname to resolve (never an IP literal).
+
+    Returns:
+        The first resolved public IP as a string (the pinned address).
 
     Raises:
         ValueError: If the host does not resolve or any resolved IP is
@@ -65,6 +100,24 @@ def assert_webhook_host_resolves_safe(host: str) -> None:
         ip = ipaddress.ip_address(str(info[4][0]))
         if _is_blocked_ip(ip):
             raise ValueError(f"webhook URL host {host!r} resolves to blocked IP {ip}")
+    return str(infos[0][4][0])
+
+
+def assert_webhook_host_resolves_safe(host: str) -> None:
+    """Reject DNS names resolving to a blocked IP (rebinding-safe delivery check).
+
+    Thin wrapper over :func:`resolve_webhook_host_pinned_ip` for callers
+    that only need the verdict, not the pinned address.
+
+    Args:
+        host: The DNS hostname to resolve (never an IP literal).
+
+    Raises:
+        ValueError: If the host does not resolve or any resolved IP is
+            private, loopback, link-local, multicast, reserved, or
+            unspecified.
+    """
+    resolve_webhook_host_pinned_ip(host)
 
 
 def assert_webhook_url_safe(raw_url: str) -> str:

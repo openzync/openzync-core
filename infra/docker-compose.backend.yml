@@ -48,9 +48,11 @@
 #
 # Required env vars (no defaults - compose will refuse to start if absent):
 #   OZ_SECRET_KEY            app SECRET_KEY (JWT signing; 48+ char url-safe)
-#   OZ_WEBHOOK_SIGNING_SECRET app webhook signing secret (32+ char url-safe)
 #   OZ_DATABASE_URL          asyncpg URL for api/worker/migrate
 #                            (e.g. postgresql+asyncpg://user:pass@postgres:5432/openzync)
+#   (no OZ_WEBHOOK_SIGNING_SECRET — removed: webhook signing secrets are
+#   per-endpoint, created/rotated via the API and encrypted at rest with
+#   core.crypto; any such value in the environment is ignored.)
 #
 # Required with --profile local-db (only):
 #   POSTGRES_PASSWORD        superuser password for first-boot cluster init
@@ -574,7 +576,10 @@ services:
 networks:
   default:
     name: openzync_network
-    external: true # attach-only: compose never creates/removes this network; subnet 172.28.0.0/24 is pinned at creation time by the CD preflight `docker network create --subnet 172.28.0.0/24`.
+    external: true # attach-only: compose never creates/removes this network.
+    # Create it once before first boot (the subnet must match
+    # OZ_TRUSTED_PROXY_IPS above):
+    #   docker network create --subnet 172.28.0.0/24 openzync_network
 
 volumes:
   minio-blob-data: {}

@@ -600,6 +600,44 @@ class FactRepository:
         )
         await self._db.flush()
 
+    async def update_embedding(
+        self, fact_id: UUID, embedding: list[float]
+    ) -> None:
+        """Store the embedding vector for a fact and stamp ``embedded_at``.
+
+        Args:
+            fact_id: The fact to embed.
+            embedding: Canonical-dim embedding vector (native ``list[float]``
+                — the pgvector asyncpg codec encodes it; the static cast
+                only asserts the dimension).
+        """
+        from core.embeddings import CANONICAL_EMBED_DIM
+
+        await self._db.execute(
+            text(
+                "UPDATE facts SET embedding = "  # noqa: S608
+                f"CAST(:embedding AS vector({CANONICAL_EMBED_DIM})), "
+                "embedded_at = now() WHERE id = :id"
+                # S608 justification: interpolates the int constant
+                # CANONICAL_EMBED_DIM into a static CAST, never user input.
+            ),
+            {"embedding": embedding, "id": fact_id},
+        )
+
+    async def retire_unembeddable(self, fact_id: UUID) -> None:
+        """Mark a fact as permanently unembeddable without storing a vector.
+
+        Sets ``embedded_at`` with ``embedding`` left NULL so
+        ``reconcile_enrichment`` stops re-enqueueing the fact.
+
+        Args:
+            fact_id: The fact to retire.
+        """
+        await self._db.execute(
+            text("UPDATE facts SET embedded_at = now() WHERE id = :id"),
+            {"id": fact_id},
+        )
+
     async def set_invalid_at(self, fact_id: UUID, now: datetime) -> None:
         """Hard-retract a fact by setting ``invalid_at``.
 

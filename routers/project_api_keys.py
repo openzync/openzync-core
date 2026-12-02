@@ -12,20 +12,16 @@ from __future__ import annotations
 
 from uuid import UUID
 
-import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.audit import audit_action
-from core.redis import get_redis
 from dependencies.auth import (
     get_actor_permissions,
     get_user_id,
     require_permission,
 )
-from dependencies.db import get_db
 from dependencies.project_auth import require_project_membership
-from repositories.api_key_repository import ApiKeyRepository
+from dependencies.services import get_api_key_service
 from schemas.api_keys import (
     ApiKeyCreatedResponse,
     ApiKeyListResponse,
@@ -41,14 +37,6 @@ router = APIRouter(
 )
 
 
-def _get_service(
-    db: AsyncSession = Depends(get_db),
-    redis: aioredis.Redis = Depends(get_redis),
-) -> ApiKeyService:
-    """Dependency factory for ``ApiKeyService``."""
-    return ApiKeyService(repo=ApiKeyRepository(db=db), redis=redis)
-
-
 @router.get(
     "",
     response_model=ApiKeyListResponse,
@@ -60,7 +48,7 @@ def _get_service(
 )
 async def list_api_keys(
     project_id: UUID,
-    service: ApiKeyService = Depends(_get_service),
+    service: ApiKeyService = Depends(get_api_key_service),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:manage")),
     user_id: str = Depends(get_user_id),
@@ -110,7 +98,7 @@ async def list_api_keys(
 async def create_api_key(
     project_id: UUID,
     payload: CreateApiKeyRequest,
-    service: ApiKeyService = Depends(_get_service),
+    service: ApiKeyService = Depends(get_api_key_service),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:manage")),
     user_id: str = Depends(get_user_id),
@@ -168,7 +156,7 @@ async def create_api_key(
 async def revoke_api_key(
     project_id: UUID,
     key_id: UUID,
-    service: ApiKeyService = Depends(_get_service),
+    service: ApiKeyService = Depends(get_api_key_service),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:manage")),
     user_id: str = Depends(get_user_id),

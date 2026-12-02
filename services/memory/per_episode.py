@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from core.redis import dedupe_key
+
 logger = logging.getLogger(__name__)
 
 
@@ -34,12 +36,15 @@ class PerEpisodeEnqueueMixin:
         retry of the ingest (after a mid-fan-out crash) never
         double-enqueues work — workers themselves skip completed bits,
         but duplicate jobs would still waste LLM calls on re-entry.
-        The key is claimed atomically (``SET key token NX EX``) BEFORE the
-        enqueue, so two concurrent same-episode ingests cannot double-enqueue
-        — only the replica that owns the claim proceeds. On enqueue failure
-        the key is released only if it still holds our token (Lua
-        compare-and-delete), so a failed enqueue never blocks its retry
-        while a concurrent winner's claim is never stolen.
+        All three keys are claimed in one pipeline (``SET key token NX EX``)
+        BEFORE any enqueue, so two concurrent same-episode ingests cannot
+        double-enqueue — only the replica that owns the claim proceeds. On
+        enqueue failure the key is released only if it still holds our
+        token (Lua compare-and-delete), so a failed enqueue never blocks
+        its retry while a concurrent winner's claim is never stolen. Each
+        enqueue reuses the same idempotent job-key scheme as webhook
+        delivery (``_job_id``), so a retried fan-out replays the same job
+        instead of double-delivering.
 
         Workers load content/metadata from the episode row — only IDs
         (plus the small ``role``/``session_id`` routing hints) cross the
@@ -76,11 +81,13 @@ class PerEpisodeEnqueueMixin:
             ("embed_episode", qname_high, {}),
             ("link_entities_to_episode", qname_low, {"role": role}),
         )
-        for task_name, qname, extra in tasks:
-            dedup_key = f"memory:enqueued:{task_name}:{episode_id}"
-            claimed: bool = await self._redis.set(
-                dedup_key, job_id, ex=self._ENQUEUE_DEDUP_TTL_SEC, nx=True
-            )
+        keys = [dedupe_key("memory", "enqueued", task_name, episode_id) for task_name, _, _ in tasks]
+        # One pipeline round-trip for all three claims (not 3 sequential).
+        pipe = self._redis.pipeline()
+        for key in keys:
+            pipe.set(key, job_id, ex=self._ENQUEUE_DEDUP_TTL_SEC, nx=True)
+        claimed_flags: list = await pipe.execute()
+        for (task_name, qname, extra), key, claimed in zip(tasks, keys, claimed_flags):
             if not claimed:
                 logger.info(
                     "memory.arq_task_already_enqueued",
@@ -100,6 +107,7 @@ class PerEpisodeEnqueueMixin:
                     project_id=project_id,
                     trace_id=trace_id,
                     enrichments=enrichments,
+                    _job_id=dedupe_key("memory", task_name, episode_id, job_id),
                     **extra,
                 )
             except Exception:
@@ -111,7 +119,7 @@ class PerEpisodeEnqueueMixin:
                         "if redis.call('GET', KEYS[1]) == ARGV[1] then "
                         "return redis.call('DEL', KEYS[1]) else return 0 end",
                         1,
-                        dedup_key,
+                        key,
                         job_id,
                     )
                 except Exception:

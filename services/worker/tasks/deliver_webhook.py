@@ -20,9 +20,10 @@ from arq import Retry
 from core.config import get_settings
 from core.db import get_async_session, init_db_engine
 from core.prom_client import get_shared_prom_client
+from core.exceptions import ExternalServiceError
 from core.webhook_security import (
-    assert_webhook_host_resolves_safe,
     assert_webhook_url_safe,
+    resolve_webhook_host_pinned_ip_async,
 )
 from models.webhook import WebhookDeliveryLog
 from services.worker.tasks.base import with_task_metrics
@@ -43,23 +44,39 @@ _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 """Statuses treated as redirects during manual redirect following."""
 
 
-def _assert_delivery_target_safe(url: str) -> None:
+async def _pin_delivery_target(url: str) -> tuple[str, str, dict]:
     """Enforce https + literal-IP block + DNS-resolution block on a URL.
 
     Args:
         url: The candidate delivery URL (initial endpoint or redirect hop).
 
+    Returns:
+        Tuple of ``(pinned_url, host, extensions)`` — ``pinned_url``
+        rewrites a DNS hostname to its pinned IP (literal-IP URLs pass
+        through unchanged); ``host`` is the original hostname for the
+        ``Host`` header; ``extensions`` carries the ``sni_hostname``
+        override for httpx (empty for literal-IP URLs).
+
     Raises:
         ValueError: If the URL or any IP it resolves to is blocked.
     """
     assert_webhook_url_safe(url)
-    host = urlparse(url).hostname or ""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
     try:
         ipaddress.ip_address(host)
     except ValueError:
         # DNS name — every resolved IP must be public (nip.io + rebinding).
         # IP literals are already blocked inside assert_webhook_url_safe.
-        assert_webhook_host_resolves_safe(host)
+        pinned_ip = await resolve_webhook_host_pinned_ip_async(host)
+        # note: bracket IPv6 literals when rebuilding the netloc.
+        bare = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        netloc = bare + (f":{parsed.port}" if parsed.port else "")
+        pinned = parsed._replace(netloc=netloc).geturl()
+        # SNI must follow the Host header, not the pinned IP — otherwise
+        # TLS verification fails against every hostname-pinned delivery.
+        return pinned, host, {"sni_hostname": host}
+    return url, host, {}
 
 
 @with_task_metrics
@@ -106,7 +123,8 @@ async def deliver_webhook(
 
     try:
         try:
-            _assert_delivery_target_safe(endpoint_url)
+            pinned_url, pin_host, extensions = await _pin_delivery_target(endpoint_url)
+            headers["Host"] = pin_host
         except ValueError as exc:
             # Stored URL edited out-of-band or DNS-rebound since create
             # time — never retry a blocked target, log it as failed.
@@ -120,8 +138,8 @@ async def deliver_webhook(
             return
         client = get_shared_prom_client()
         # Manual redirect walk (never httpx auto-follow): each hop is
-        # re-checked before fetching, bounded by MAX_REDIRECTS.
-        url = endpoint_url
+        # re-checked and re-pinned before fetching, bounded by MAX_REDIRECTS.
+        url = pinned_url
         resp: httpx.Response | None = None
         for _ in range(MAX_REDIRECTS + 1):
             resp = await client.post(
@@ -129,6 +147,7 @@ async def deliver_webhook(
                 content=body,
                 headers=headers,
                 timeout=HTTP_TIMEOUT,
+                extensions=extensions or None,
             )
             if resp.status_code not in _REDIRECT_STATUSES:
                 break
@@ -137,7 +156,8 @@ async def deliver_webhook(
                 break
             url = urljoin(url, location)
             try:
-                _assert_delivery_target_safe(url)
+                url, pin_host, extensions = await _pin_delivery_target(url)
+                headers["Host"] = pin_host
             except ValueError as exc:
                 error = f"Blocked unsafe webhook redirect: {exc}"
                 logger.warning(
@@ -153,7 +173,8 @@ async def deliver_webhook(
 
         if not success:
             if 400 <= status_code < 500:
-                # Client error — retrying won't help
+                # Client error — retrying won't help; raise so the failure
+                # surfaces on task metrics instead of a silent success=False.
                 error = f"HTTP {status_code}: {resp.text[:200]}"
                 logger.warning(
                     "Webhook rejected by consumer (attempt %d): "
@@ -163,7 +184,11 @@ async def deliver_webhook(
                     status_code,
                     resp.text[:100],
                 )
-            elif status_code >= 500 and attempt < MAX_ATTEMPTS:
+                raise ExternalServiceError(
+                    f"Webhook consumer rejected delivery: HTTP {status_code}",
+                    detail={"endpoint_url": endpoint_url, "status_code": status_code},
+                )
+            if attempt < MAX_ATTEMPTS:
                 # Server error — retry with backoff
                 error = f"HTTP {status_code}"
                 logger.warning(
@@ -173,20 +198,31 @@ async def deliver_webhook(
                     status_code,
                 )
                 raise Retry(defer=2 ** (attempt - 1))
-            else:
-                error = f"HTTP {status_code} (final)"
+            error = f"HTTP {status_code} (final)"
+            raise ExternalServiceError(
+                f"Webhook delivery failed: HTTP {status_code}",
+                detail={"endpoint_url": endpoint_url, "status_code": status_code},
+            )
 
     except httpx.TimeoutException as exc:
         error = f"Timeout: {exc}"
         logger.warning("Webhook timeout (attempt %d): %s", attempt, endpoint_url)
         if attempt < MAX_ATTEMPTS:
             raise Retry(defer=2 ** (attempt - 1))
+        raise ExternalServiceError(
+            f"Webhook delivery timed out: {exc}",
+            detail={"endpoint_url": endpoint_url},
+        ) from exc
 
     except httpx.RequestError as exc:
         error = f"Network error: {exc}"
         logger.warning("Webhook network error (attempt %d): %s", attempt, exc)
         if attempt < MAX_ATTEMPTS:
             raise Retry(defer=2 ** (attempt - 1))
+        raise ExternalServiceError(
+            f"Webhook delivery network error: {exc}",
+            detail={"endpoint_url": endpoint_url},
+        ) from exc
 
     finally:
         await _log_delivery(

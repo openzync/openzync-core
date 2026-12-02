@@ -2318,6 +2318,52 @@ class FalkorGraphBackend(GraphBackend):
                 detail={"user_id": str(user_id)},
             ) from exc
 
+    async def count_entities_by_day(
+        self,
+        user_id: UUID,
+        project_id: UUID,
+    ) -> dict[str, int]:
+        """Return ``{YYYY-MM-DD: count}`` via ``COUNT(*) GROUP BY`` day.
+
+        ``created_at`` is stored as an ISO string, so the day is the
+        ``YYYY-MM-DD`` prefix — no row bodies cross the wire.
+        """
+        graph = self._get_graph(user_id, project_id)
+        if graph is None:
+            return {}
+
+        try:
+            result = await graph.query(
+                """
+                MATCH (n:Entity {user_id: $user_id, project_id: $project_id})
+                WHERE n.is_merged IS NULL
+                   OR n.is_merged = false
+                RETURN substring(n.created_at, 0, 10) AS day, count(*) AS cnt
+                """,
+                {
+                    "user_id": str(user_id),
+                    "project_id": str(project_id),
+                },
+            )
+            return {
+                str(row[0]): int(row[1])
+                for row in result.result_set
+                if row[0] is not None
+            }
+        except Exception as exc:
+            logger.error(
+                "falkordb_graph.count_entities_by_day_failed",
+                extra={
+                    "user_id": str(user_id),
+                    "project_id": str(project_id),
+                    "error": str(exc),
+                },
+            )
+            raise ExternalServiceError(
+                message="Failed to count entities by day",
+                detail={"user_id": str(user_id)},
+            ) from exc
+
     async def get_all_relationships(
         self,
         user_id: UUID,

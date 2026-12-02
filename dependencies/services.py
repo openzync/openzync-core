@@ -44,6 +44,7 @@ from core.exceptions import GraphBackendUnavailableError
 from core.redis import get_redis_or_none
 from middleware.auth_throttle import AuthThrottle
 from packages.graph_backend.interface import GraphBackend
+from repositories.api_key_repository import ApiKeyRepository
 from repositories.auth_repository import AuthRepository
 from repositories.dialog_classification_repository import (
     DialogClassificationRepository,
@@ -64,6 +65,7 @@ from repositories.structured_extraction_repository import (
 )
 from repositories.user_repository import UserRepository
 from repositories.webhook_repository import WebhookRepository
+from services.api_key_service import ApiKeyService
 from services.auth_service import AuthService
 from services.classification_service import ClassificationService
 from services.email_service import EmailService
@@ -200,6 +202,26 @@ async def get_session_service(
         webhook_service=webhook,
         graph_backend_resolver=_make_graph_backend_resolver(request, db),
     )
+
+
+# ── API keys ───────────────────────────────────────────────────────────────────
+
+
+def get_api_key_service(
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ApiKeyService:
+    """Dependency that yields an initialised ApiKeyService.
+
+    Args:
+        db: Async DB session from dependency injection.
+        request: Incoming HTTP request (for ``app.state.redis``).
+
+    Returns:
+        An initialised ``ApiKeyService``.
+    """
+    redis = get_redis_or_none(request)
+    return ApiKeyService(repo=ApiKeyRepository(db), redis=redis)
 
 
 # ── Auth ───────────────────────────────────────────────────────────────────────

@@ -35,12 +35,14 @@ logger = structlog.get_logger(__name__)
 # blobs are served back to browsers and active content (scripts, external
 # entities) executes in the app origin. Only blob types the extractor
 # supports AND that are inert when rendered are accepted.
+# ⚠️ BREAKING: application/octet-stream is no longer accepted as-declared —
+# the client-supplied MIME is untrusted, so typeless uploads are sniffed
+# from magic bytes (PDF/PNG/JPEG only) and anything else is rejected.
 _ALLOWED_UPLOAD_MIME_TYPES: frozenset[str] = frozenset(
     {
         "application/pdf",
         "application/msword",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/octet-stream",
         "image/png",
         "image/jpeg",
         "text/plain",
@@ -105,6 +107,35 @@ def is_allowed_upload_mime(mime_type: str) -> bool:
     if mime_type in _DENIED_UPLOAD_MIME_TYPES or mime_type.endswith("+xml"):
         return False
     return mime_type in _ALLOWED_UPLOAD_MIME_TYPES
+
+
+def sniff_upload_mime(head: bytes) -> str | None:
+    """Detect PDF/PNG/JPEG/OLE/ZIP-text from magic bytes + printable text.
+
+    Args:
+        head: Leading bytes of the upload (at least 8 for PNG/OLE).
+
+    Returns:
+        The detected MIME type, or ``None`` when unrecognized.
+    """
+    if head[:4] == b"%PDF":
+        return "application/pdf"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        return "application/msword"
+    if head[:4] == b"PK\x03\x04":
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if head:
+        try:
+            text = head.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        if text and all(c.isprintable() or c in "\n\r\t" for c in text):
+            return "text/plain"
+    return None
 
 
 async def read_upload_bounded(
@@ -296,7 +327,31 @@ class BlobStorageService:
                 fallback_mime = upload_file.content_type or "application/octet-stream"
             # Single normalized value — drives the allowlist check, the S3
             # ContentType, and the DB record so they can never disagree.
-            mime_type = normalize_upload_mime(meta.mime_type or fallback_mime)
+            # The declared MIME is untrusted: every upload is sniffed from
+            # magic bytes and a mismatch is rejected; typeless
+            # (octet-stream) uploads reuse the same sniff as ground truth.
+            declared = meta.mime_type or fallback_mime
+            normalized = normalize_upload_mime(declared)
+            if isinstance(upload_file, bytes):
+                head = upload_file[:8]
+            else:
+                head = await upload_file.read(8)
+                await upload_file.seek(0)
+            sniffed = sniff_upload_mime(head)
+            if normalized == "application/octet-stream":
+                if sniffed is None:
+                    raise ValidationError(
+                        f"Unsupported MIME type 'application/octet-stream' "
+                        f"for blob {file_name} (magic bytes unrecognized)"
+                    )
+                mime_type = sniffed
+            else:
+                mime_type = normalized
+                if sniffed is not None and sniffed != mime_type:
+                    raise ValidationError(
+                        f"MIME mismatch for blob {file_name}: "
+                        f"declared {mime_type!r} but content is {sniffed!r}"
+                    )
             # Reject before reading any bytes — unsupported types never
             # reach S3 or the extraction queue.
             if not is_allowed_upload_mime(mime_type):

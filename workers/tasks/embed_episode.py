@@ -76,12 +76,10 @@ async def embed_episode(
     # ── Lazy imports (ARQ workers run in a separate process) ──────────────
     import uuid
 
-    from sqlalchemy import text
-
     from core import rls
     from core.config import settings
     from core.db import get_async_session
-    from core.embeddings import CANONICAL_EMBED_DIM, embed_passage
+    from core.embeddings import embed_passage
     from repositories.episode_repository import EpisodeRepository
     from repositories.project_repository import ProjectRepository
 
@@ -231,23 +229,10 @@ async def embed_episode(
                     )
                     return
 
-                # Store in pgvector and update enrichment_status.
-                # The pgvector asyncpg codec IS registered via
-                # ``init_db_engine``, so the vector goes in as native
-                # ``list[float]`` — the codec encodes it and the static
-                # ``::vector(768)`` cast only asserts the dimension.
-                # Passing a ``str`` literal here breaks decoding (asyncpg DataError).
-                # ``embed_passage`` already validated the width — the cast cannot
-                # silently reshape.
-                await db.execute(
-                    text(
-                        "UPDATE episodes SET embedding = "  # noqa: S608
-                        f"CAST(:embedding AS vector({CANONICAL_EMBED_DIM})) "
-                        "WHERE id = :id"
-                        # S608 justification: interpolates the int constant
-                        # CANONICAL_EMBED_DIM into a static CAST, never user input.
-                    ),
-                    {"embedding": embedding, "id": episode_id},
+                # Store in pgvector and update enrichment_status (both via
+                # the repository — no raw SQL in the worker).
+                await episode_repo.update_embedding(
+                    uuid.UUID(episode_id), embedding
                 )
                 # Set bit 1 on enrichment_status to mark completion.
                 await episode_repo.apply_enrichment_bits(

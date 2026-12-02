@@ -523,6 +523,27 @@ class GraphBackend(ABC):
         ...
 
     @abstractmethod
+    async def count_entities_by_day(
+        self,
+        user_id: UUID,
+        project_id: UUID,
+    ) -> dict[str, int]:
+        """Return ``{YYYY-MM-DD: count}`` of entities per UTC day.
+
+        Server-side ``COUNT(*) GROUP BY date`` — the admin aggregates must
+        never pull full entity rows to count them (see
+        :meth:`get_all_entities` batch-only warning).
+
+        Args:
+            user_id: User scope.
+            project_id: Project scope.
+
+        Returns:
+            Mapping of UTC day (``YYYY-MM-DD``) to entity count.
+        """
+        ...
+
+    @abstractmethod
     async def get_all_relationships(
         self,
         user_id: UUID,

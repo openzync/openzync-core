@@ -1,10 +1,9 @@
 """Backend-backed graph aggregates for admin observability endpoints.
 
 Replaces direct reads of the PostgreSQL ``graph_entities`` stub table
-(never written by the FalkorDB/SurrealDB paths) with counts derived from
-the platform-configured graph backend's ``get_all_entities`` plus Python-side
-aggregation.  Only aggregate numbers leave this service — entity rows are
-never exposed via the admin API.
+(never written by the FalkorDB/SurrealDB paths) with server-side
+``COUNT(*) GROUP BY`` day per project.  Only aggregate numbers leave this
+service — entity rows are never exposed via the admin API.
 
 A ``None`` backend (graph disabled, or backend unresolvable) yields zeros,
 not errors: admin summary endpoints must stay available in degraded mode,
@@ -16,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import structlog
 
@@ -32,23 +31,6 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 _PROJECT_PAGE_SIZE: int = 200
-
-
-def _parse_ts(raw: Any) -> datetime | None:
-    """Parse a backend ``created_at`` value into an aware datetime.
-
-    Returns ``None`` for missing or unparseable values — the caller counts
-    the entity in totals but skips time-bucketing it.
-    """
-    if raw is None:
-        return None
-    if isinstance(raw, datetime):
-        return raw if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
-    try:
-        parsed = datetime.fromisoformat(str(raw))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 class GraphStatsService:
@@ -111,11 +93,10 @@ class GraphStatsService:
     ) -> tuple[int, int]:
         """Return ``(entities_total, entities_24h)`` across projects.
 
-        Counts come from ``get_all_entities`` + Python-side ``len()``;
-        the 24h window filters on parsed ``created_at`` (unparseable
-        timestamps count toward the total only). Per-project backend
-        calls fan out via ``asyncio.gather`` — the backend client is
-        pool-backed and concurrency-safe (no shared ``AsyncSession``).
+        Server-side ``COUNT(*) GROUP BY`` day per project (fanned out via
+        ``asyncio.gather`` — the backend client is pool-backed and
+        concurrency-safe); the 24h window sums day buckets at/after the
+        cutoff date. Per-day maps are one row per day, never entity rows.
         """
         if self._backend is None:
             logger.warning(
@@ -123,19 +104,17 @@ class GraphStatsService:
                 user_id=str(user_id),
             )
             return 0, 0
-        cutoff = datetime.now(UTC) - timedelta(hours=24)
-        total = 0
-        recent = 0
-        all_entities = await asyncio.gather(
-            *(self._backend.get_all_entities(user_id, pid) for pid in project_ids)
+        cutoff_day = (datetime.now(UTC) - timedelta(hours=24)).date().isoformat()
+        per_project = await asyncio.gather(
+            *(self._backend.count_entities_by_day(user_id, pid) for pid in project_ids)
         )
-        for entities in all_entities:
-            total += len(entities)
-            recent += sum(
-                1
-                for e in entities
-                if (ts := _parse_ts(e.get("created_at"))) is not None and ts >= cutoff
-            )
+        total = sum(sum(day_counts.values()) for day_counts in per_project)
+        recent = sum(
+            cnt
+            for day_counts in per_project
+            for day, cnt in day_counts.items()
+            if day >= cutoff_day
+        )
         return total, recent
 
     async def entity_counts_per_day(
@@ -148,10 +127,9 @@ class GraphStatsService:
         """Bucket entity creations per UTC day within ``[start, end)``.
 
         Returns ``{date_iso: count}`` with date-only keys (``YYYY-MM-DD``).
-        Entities with missing/unparseable ``created_at`` are skipped loudly
-        at debug level — they still count toward totals. Per-project
-        backend calls fan out via ``asyncio.gather`` (pool-backed,
-        concurrency-safe client — no shared ``AsyncSession``).
+        Server-side ``COUNT(*) GROUP BY`` day per project (fanned out via
+        ``asyncio.gather``); the window filter applies to day keys here.
+        Per-day maps are one row per day, never entity rows.
         """
         if self._backend is None:
             logger.warning(
@@ -159,27 +137,17 @@ class GraphStatsService:
                 user_id=str(user_id),
             )
             return {}
+        start_day = start.date().isoformat()
+        end_day = end_exclusive.date().isoformat() if end_exclusive is not None else None
         per_day: dict[str, int] = {}
-        skipped = 0
-        all_entities = await asyncio.gather(
-            *(self._backend.get_all_entities(user_id, pid) for pid in project_ids)
+        per_project = await asyncio.gather(
+            *(self._backend.count_entities_by_day(user_id, pid) for pid in project_ids)
         )
-        for entities in all_entities:
-            for entity in entities:
-                ts = _parse_ts(entity.get("created_at"))
-                if ts is None:
-                    skipped += 1
+        for day_counts in per_project:
+            for day, cnt in day_counts.items():
+                if day < start_day:
                     continue
-                if ts < start:
+                if end_day is not None and day >= end_day:
                     continue
-                if end_exclusive is not None and ts >= end_exclusive:
-                    continue
-                day = ts.date().isoformat()
-                per_day[day] = per_day.get(day, 0) + 1
-        if skipped:
-            logger.debug(
-                "graph_stats.per_day_skipped_unparseable",
-                user_id=str(user_id),
-                skipped=skipped,
-            )
+                per_day[day] = per_day.get(day, 0) + cnt
         return per_day

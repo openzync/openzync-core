@@ -20,18 +20,18 @@ from uuid import UUID, uuid4
 
 import orjson
 from sqlalchemy import and_, func, or_, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.cursor import decode_versioned_cursor, encode_versioned_cursor
 from core.exceptions import CursorExpiredError
 from models.episode import Episode
+from repositories.base import RepositoryBase
 
 # ╠ This file contains NO business logic — only query construction.
 # ╠ If you find yourself writing an ``if`` statement that makes a
 # ╠ decision based on domain rules, it belongs in the service layer.
 
 
-class EpisodeRepository:
+class EpisodeRepository(RepositoryBase):
     """All database access for episodes (messages).
 
     Every method accepts ``user_id`` to enforce tenant isolation.
@@ -40,9 +40,6 @@ class EpisodeRepository:
     Args:
         db: An async SQLAlchemy session.
     """
-
-    def __init__(self, db: AsyncSession) -> None:
-        self._db = db
 
     # ── Batch Create ─────────────────────────────────────────────────────────
 
@@ -331,6 +328,30 @@ class EpisodeRepository:
                 "WHERE id = :id AND is_deleted = false"
             ),
             {"bitmask": bitmask, "id": episode_id},
+        )
+
+    async def update_embedding(
+        self, episode_id: UUID, embedding: list[float]
+    ) -> None:
+        """Store the embedding vector for an episode.
+
+        Args:
+            episode_id: The episode's UUID.
+            embedding: Canonical-dim embedding vector (native ``list[float]``
+                — the pgvector asyncpg codec encodes it; the static cast
+                only asserts the dimension).
+        """
+        from core.embeddings import CANONICAL_EMBED_DIM
+
+        await self._db.execute(
+            text(
+                "UPDATE episodes SET embedding = "  # noqa: S608
+                f"CAST(:embedding AS vector({CANONICAL_EMBED_DIM})) "
+                "WHERE id = :id"
+                # S608 justification: interpolates the int constant
+                # CANONICAL_EMBED_DIM into a static CAST, never user input.
+            ),
+            {"embedding": embedding, "id": episode_id},
         )
 
     # ── Soft Delete by User ──────────────────────────────────────────────────

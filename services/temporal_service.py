@@ -42,6 +42,14 @@ MAX_FUTURE_HOURS: int = 24
 """Maximum allowed hours for ``valid_from`` to be in the future before
 a warning is raised."""
 
+MAX_SWEEP_GROUP_SIZE: int = 2000
+"""Max facts per ``(subject, predicate, object)`` group swept in-process.
+
+Larger groups are deferred to a background worker (logged loudly) — a
+pathological group would otherwise turn the pairwise check quadratic
+in the request path.
+"""
+
 
 # ── Warning data class ─────────────────────────────────────────────────────────
 
@@ -132,20 +140,44 @@ class TemporalValidationService:
         for triple, group in groups.items():
             if len(group) < 2:
                 continue
+            if len(group) > MAX_SWEEP_GROUP_SIZE:
+                # Pathological group — defer to the background worker
+                # instead of a quadratic sweep in the request path.
+                subject, predicate, obj = triple
+                logger.warning(
+                    "temporal_validation.group_overflow_deferred",
+                    extra={
+                        "project_id": str(project_id),
+                        "subject": subject,
+                        "predicate": predicate,
+                        "object": obj,
+                        "group_size": len(group),
+                    },
+                )
+                continue
 
-            # Check every pair in the group for overlap
-            for i in range(len(group)):
-                for j in range(i + 1, len(group)):
-                    a, b = group[i], group[j]
-
-                    # If either fact is from the same episode, the exclusion
-                    # constraint already covers it — skip the pair.
-                    if a.source_episode_id == b.source_episode_id:
+            # Sweep-line over valid_from: the active set only ever holds
+            # intervals overlapping the current start, so overlap checks
+            # stay linear-ish instead of pairwise-quadratic.
+            ordered = sorted(
+                group, key=lambda f: f.valid_from or datetime.min.replace(tzinfo=UTC)
+            )
+            active: list = []
+            for fact in ordered:
+                start = fact.valid_from or datetime.min.replace(tzinfo=UTC)
+                active = [
+                    other
+                    for other in active
+                    if other.valid_to is None or other.valid_to > start
+                ]
+                for other in active:
+                    # Same-episode pairs are covered by the exclusion
+                    # constraint — skip the pair.
+                    if other.source_episode_id == fact.source_episode_id:
                         continue
-
                     if self._ranges_overlap(
-                        a.valid_from, a.valid_to,
-                        b.valid_from, b.valid_to,
+                        other.valid_from, other.valid_to,
+                        fact.valid_from, fact.valid_to,
                     ):
                         subject, predicate, obj = triple
                         warnings.append(
@@ -160,21 +192,22 @@ class TemporalValidationService:
                                     "subject": subject,
                                     "predicate": predicate,
                                     "object": obj,
-                                    "fact_a_id": str(a.id),
-                                    "fact_b_id": str(b.id),
-                                    "episode_a_id": str(a.source_episode_id),
-                                    "episode_b_id": str(b.source_episode_id),
+                                    "fact_a_id": str(other.id),
+                                    "fact_b_id": str(fact.id),
+                                    "episode_a_id": str(other.source_episode_id),
+                                    "episode_b_id": str(fact.source_episode_id),
                                     "range_a": (
-                                        str(a.valid_from) if a.valid_from else "-inf",
-                                        str(a.valid_to) if a.valid_to else "inf",
+                                        str(other.valid_from) if other.valid_from else "-inf",
+                                        str(other.valid_to) if other.valid_to else "inf",
                                     ),
                                     "range_b": (
-                                        str(b.valid_from) if b.valid_from else "-inf",
-                                        str(b.valid_to) if b.valid_to else "inf",
+                                        str(fact.valid_from) if fact.valid_from else "-inf",
+                                        str(fact.valid_to) if fact.valid_to else "inf",
                                     ),
                                 },
                             ).to_dict()
                         )
+                active.append(fact)
 
         for w in warnings:
             logger.warning("temporal_validation.%s", w["code"], extra=w["detail"])

@@ -118,6 +118,7 @@ class ContextService:
             else DEFAULT_CONTEXT_CACHE_TTL
         )
         self._cache = CacheService(redis, default_ttl=cache_ttl) if redis else None
+        self._cache_ttl = cache_ttl
         self._user_id = user_id
         self._platform_config = platform_config
 
@@ -321,12 +322,11 @@ class ContextService:
         # Step 4 — Cache result
         # ═══════════════════════════════════════════════════════════════════
         if self._cache is not None and cache_key is not None:
-            # Omit ttl — CacheService falls back to default_ttl, which was
-            # seeded from the user's configured context_cache_ttl at __init__.
+            # Explicit TTL — cache writes without expiry are refused.
             # Best-effort: a Redis blip must never turn a computed result
             # into a 500 — the next request simply recomputes.
             try:
-                await self._cache.set(cache_key, context_str)
+                await self._cache.set(cache_key, context_str, ttl=self._cache_ttl)
             except CacheUnavailableError:
                 logger.warning(
                     "context.cache_write_unavailable",

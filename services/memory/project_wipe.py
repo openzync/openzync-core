@@ -45,9 +45,10 @@ class ProjectWipeMixin:
 
         Returns:
             Tuple of ``(episodes_deleted, facts_deleted, blobs_deleted,
-            failed)`` — ``failed`` is ``True`` when the post-commit S3
-            sweep stopped early (partial wipe; leftovers stay GC-visible
-            via their soft-deleted blob rows).
+            failed)`` — ``failed`` is ``True`` when the best-effort
+            post-commit S3 sweep stopped early (partial S3 wipe;
+            leftovers stay GC-visible via their soft-deleted blob rows
+            for the orphan-blob GC worker).
 
         Raises:
             ValidationError: If ``confirm`` does not match ``project_id``
@@ -78,24 +79,29 @@ class ProjectWipeMixin:
                 detail={"project_id": str(project_id)},
             )
 
+        # ── Soft-delete + commit FIRST ────────────────────────────────
+        # The DB wipe is the source of truth and commits before any S3
+        # I/O — a crash after commit leaves soft-deleted rows pointing
+        # at live objects, which cleanup_orphan_blobs retries (S3 + row
+        # delete). The S3 sweep below is best-effort: warn, no rollback.
         episodes_deleted = await self._episode_repo.soft_delete_by_project(
             project_id, user_id
         )
         facts_deleted = await self._fact_repo.soft_delete_by_project(
             project_id, user_id
         )
-
-        # ── Commit before touching S3 ───────────────────────────────────
-        # Rows are durable now. Every S3 delete below runs post-commit: a
-        # crash leaves blob rows pointing at live objects with soft-deleted
-        # episodes, which cleanup_orphan_blobs retries (S3 + row delete).
+        if episodes_deleted == 0 and facts_deleted == 0:
+            # Idempotent re-wipe — the project was already wiped; not an
+            # error, but loud so unexpected repeats are visible.
+            logger.warning(
+                "memory.project_memory_rewipe_noop",
+                extra={
+                    "user_id": str(user_id),
+                    "project_id": str(project_id),
+                },
+            )
         await self._db.commit()
 
-        # Post-commit S3 sweep — the global backend (fail-fast Settings)
-        # is always available; per-page deletes stay best-effort. Blob rows
-        # are deliberately left for the orphan-blob GC worker, so a failure
-        # here only logs loudly and stops the sweep — leftovers stay
-        # GC-visible instead of becoming invisible S3 leaks.
         from core.blob_storage import BlobStorage, BlobStorageConfig
         from core.config import get_settings
         from services.blob_storage_service import BlobStorageService
@@ -116,7 +122,7 @@ class ProjectWipeMixin:
             try:
                 await blob_svc.delete_blobs(page, storage=storage)
             except Exception:
-                logger.exception(
+                logger.warning(
                     "memory.wipe_blob_delete_failed",
                     extra={
                         "user_id": str(user_id),
@@ -124,6 +130,7 @@ class ProjectWipeMixin:
                         "page_size": len(page),
                         "blobs_deleted": blobs_deleted,
                     },
+                    exc_info=True,
                 )
                 failed = True
                 break

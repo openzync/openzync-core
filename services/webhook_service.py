@@ -32,6 +32,7 @@ from core.arq import get_arq
 from core.config import get_settings
 from core.exceptions import ExternalServiceError, ValidationError
 from core.queue_names import get_queue_name
+from core.redis import dedupe_key
 from core.sorting import SortSpec
 from middleware.metrics import webhook_decrypt_skips_total, webhook_emit_failures_total
 from models.webhook import WebhookEndpoint
@@ -325,6 +326,17 @@ class WebhookService:
                 if plaintext is None:
                     return  # undecryptable — logged above; skip, never sign wrong
                 signature = sign_payload(plaintext, body_bytes)
+                # Idempotent job key — a retried emit after a mid-fan-out
+                # crash replays the same job instead of double-delivering.
+                # The payload hash keeps distinct events to one endpoint
+                # distinct; deliver raises on terminal failure so the
+                # failure surfaces on task metrics.
+                job_id = dedupe_key(
+                    "webhook",
+                    str(ep.id),
+                    event_type,
+                    hashlib.sha256(body_bytes).hexdigest()[:12],
+                )
                 await arq_pool.enqueue(
                     "deliver_webhook",
                     queue_name=queue_name,
@@ -333,6 +345,7 @@ class WebhookService:
                     body=body,
                     event_type=event_type,
                     signature=signature,
+                    _job_id=job_id,
                 )
 
             await asyncio.gather(*[_enqueue_one(ep) for ep in endpoints])

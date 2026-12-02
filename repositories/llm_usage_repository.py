@@ -7,6 +7,7 @@ there is no UPDATE or DELETE at the application layer.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -22,6 +23,8 @@ from domain.events.usage_record import UsageRecord
 from domain.value_objects.daily_usage_bucket import DailyUsageBucket
 from domain.value_objects.usage_summary import UsageSummary
 from models.llm_usage import LLMUsage
+
+logger = logging.getLogger(__name__)
 
 LLM_USAGE_SORTABLE_COLUMNS = {
     "created_at": LLMUsage.created_at,
@@ -71,7 +74,14 @@ class LLMUsageRepository:
             )
             .on_conflict_do_nothing(index_elements=["idempotency_key"])
         )
-        await self._db.execute(stmt)
+        result = await self._db.execute(stmt)
+        if (result.rowcount or 0) == 0:
+            # Idempotency-key replay — a duplicate insert is expected on
+            # retry, but loud so unexpected duplicate volume is visible.
+            logger.warning(
+                "llm_usage.duplicate_idempotency_key",
+                extra={"idempotency_key": record.idempotency_key},
+            )
 
     @classmethod
     async def create_scoped(

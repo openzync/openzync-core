@@ -36,6 +36,7 @@ class IngestMixin:
     _session_repo: Any
     _user_repo: Any
     _project_repo: Any
+    _episode_repo: Any
 
     async def ingest(
         self,
@@ -200,9 +201,11 @@ class IngestMixin:
             # The error-handling block ends HERE. Everything below runs
             # post-commit: failures must never roll back, compensate blob
             # files, or release the content-hash claim for committed rows.
-            await self._db.commit()
+            # Transaction boundary lives on the repository base, not the
+            # raw session.
+            await self._episode_repo.commit()
         except asyncio.CancelledError:
-            await self._db.rollback()
+            await self._episode_repo.rollback()
             await self._compensate_blob_uploads(
                 user_id, uploaded_keys
             )
@@ -211,7 +214,7 @@ class IngestMixin:
             )
             raise
         except Exception:
-            await self._db.rollback()
+            await self._episode_repo.rollback()
             await self._compensate_blob_uploads(
                 user_id, uploaded_keys
             )

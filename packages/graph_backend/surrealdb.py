@@ -1896,6 +1896,56 @@ class SurrealGraphBackend(GraphBackend):
                 detail={"user_id": str(user_id)},
             ) from exc
 
+    async def count_entities_by_day(
+        self,
+        user_id: UUID,
+        project_id: UUID,
+    ) -> dict[str, int]:
+        """Return ``{YYYY-MM-DD: count}`` via ``COUNT() GROUP BY`` day.
+
+        ``created_at`` is a native datetime, truncated server-side with
+        ``time::format`` — no row bodies cross the wire.
+        """
+        await self._ensure_schema()
+        self._require_connection()
+
+        params: dict[str, Any] = {
+            "user_id": str(user_id),
+            "project_id": str(project_id),
+        }
+
+        try:
+            result = await self._surreal.query(
+                """
+                SELECT time::format(created_at, '%Y-%m-%d') AS day, count() AS cnt
+                FROM entity
+                WHERE user_id = $user_id
+                  AND project_id = $project_id
+                  AND (is_merged IS NONE OR is_merged = false)
+                GROUP BY day;
+                """,
+                params,
+            )
+            rows = result if result is not None else []
+            return {
+                str(r["day"]): int(r["cnt"])
+                for r in rows
+                if r.get("day") is not None
+            }
+        except Exception as exc:
+            logger.error(
+                "surreal_graph.count_entities_by_day_failed",
+                extra={
+                    "user_id": str(user_id),
+                    "project_id": str(project_id),
+                    "error": str(exc),
+                },
+            )
+            raise ExternalServiceError(
+                message=f"Failed to count entities by day: {exc}",
+                detail={"user_id": str(user_id)},
+            ) from exc
+
     async def get_all_relationships(
         self,
         user_id: UUID,

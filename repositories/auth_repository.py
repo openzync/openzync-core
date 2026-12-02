@@ -223,6 +223,25 @@ class AuthRepository:
             )
             return result.scalar_one_or_none()
 
+    async def get_refresh_tokens_by_ids(
+        self, token_ids: list[uuid.UUID]
+    ) -> list[RefreshToken]:
+        """Fetch refresh tokens for a set of IDs in one statement.
+
+        Args:
+            token_ids: UUIDs of the refresh token records.
+
+        Returns:
+            The matching tokens (any revocation state), in no defined order.
+        """
+        if not token_ids:
+            return []
+        async with rls.rls_bypass(self._db):
+            result = await self._db.execute(
+                select(RefreshToken).where(RefreshToken.id.in_(token_ids))
+            )
+            return list(result.scalars().all())
+
     async def revoke_refresh_token_if_current(self, token_hash: str) -> bool:
         """Atomically claim a refresh token by revoking it in place.
 

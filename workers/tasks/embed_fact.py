@@ -57,19 +57,16 @@ async def _retire_fact(
         fact_id: UUID of the fact to retire.
         user_id: UUID of the owning user (RLS tenant scope).
     """
-    # Any keeps sqlalchemy out of module top-level (ARQ lazy-import convention).
-    from sqlalchemy import text
+    import uuid
 
     from core import rls
+    from repositories.fact_repository import FactRepository
 
     try:
         async with session_factory() as db:
             try:
                 await rls.set_user_context(db, user_id)
-                await db.execute(
-                    text("UPDATE facts SET embedded_at = now() WHERE id = :id"),
-                    {"id": fact_id},
-                )
+                await FactRepository(db).retire_unembeddable(uuid.UUID(fact_id))
                 await db.commit()
             finally:
                 await release_tenant_context(db)
@@ -124,12 +121,13 @@ async def embed_fact(
         )
 
     # ── Lazy imports (ARQ workers run in a separate process) ──────────────
-    from sqlalchemy import text
+    import uuid
 
     from core import rls
     from core.config import settings
     from core.db import get_async_session
-    from core.embeddings import CANONICAL_EMBED_DIM, embed_passage
+    from core.embeddings import embed_passage
+    from repositories.fact_repository import FactRepository
 
     logger.info("embed_fact.started", fact_id=fact_id, trace_id=trace_id)
 
@@ -155,15 +153,11 @@ async def embed_fact(
         async with session_factory() as db:
             try:
                 await rls.set_user_context(db, user_id)
-                result = await db.execute(
-                    text("SELECT content FROM facts WHERE id = :id"),
-                    {"id": fact_id},
-                )
-                row = result.one_or_none()
-                if row is None:
+                fact = await FactRepository(db).get_by_id(uuid.UUID(fact_id))
+                if fact is None:
                     logger.error("embed_fact.fact_not_found", fact_id=fact_id)
                     return
-                content = row[0]
+                content = fact.content
             finally:
                 await release_tenant_context(db)
 
@@ -199,23 +193,12 @@ async def embed_fact(
     # ── 2. Store in pgvector ──────────────────────────────────────────────
     # ``embed_passage`` already validated the canonical width and refused
     # anything else, so reaching here means the vector is storable.
-    # The pgvector asyncpg codec IS registered via ``init_db_engine``, so
-    # the vector goes in as native ``list[float]`` — the codec encodes it
-    # and the static ``::vector(768)`` cast only asserts the dimension.
-    # Passing a ``str`` literal here breaks decoding (asyncpg DataError).
     try:
         async with session_factory() as db:
             try:
                 await rls.set_user_context(db, user_id)
-                await db.execute(
-                    text(
-                        "UPDATE facts SET embedding = "  # noqa: S608
-                        f"CAST(:embedding AS vector({CANONICAL_EMBED_DIM})), "
-                        "embedded_at = now() WHERE id = :id"
-                        # S608 justification: interpolates the int constant
-                        # CANONICAL_EMBED_DIM into a static CAST, never user input.
-                    ),
-                    {"embedding": embedding, "id": fact_id},
+                await FactRepository(db).update_embedding(
+                    uuid.UUID(fact_id), embedding
                 )
                 await db.commit()
             finally:

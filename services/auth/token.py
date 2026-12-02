@@ -155,18 +155,22 @@ class TokenMixin:
 
         family_ids: list[uuid.UUID] = [presented.id]
         seen: set[uuid.UUID] = {presented.id}
-        node = presented
+        pending: list[uuid.UUID] = (
+            [presented.rotated_by] if presented.rotated_by is not None else []
+        )
         for _ in range(_REFRESH_FAMILY_WALK_LIMIT):
-            if node.rotated_by is None or node.rotated_by in seen:
+            if not pending:
                 break
-            seen.add(node.rotated_by)
-            family_ids.append(node.rotated_by)
-            successor = await self._repo.get_refresh_token_by_id(
-                node.rotated_by
-            )
-            if successor is None:
-                break
-            node = successor
+            # One SELECT per hop for the whole frontier, not one per token.
+            successors = await self._repo.get_refresh_tokens_by_ids(pending)
+            pending = []
+            for successor in successors:
+                if successor.id in seen:
+                    continue
+                seen.add(successor.id)
+                family_ids.append(successor.id)
+                if successor.rotated_by is not None and successor.rotated_by not in seen:
+                    pending.append(successor.rotated_by)
 
         await self._repo.revoke_refresh_token_ids(family_ids)
         # Persist the revocation NOW — the caller raises immediately after,

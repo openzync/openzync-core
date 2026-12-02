@@ -11,7 +11,7 @@ no user-wide API keys.
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import redis.asyncio as aioredis
@@ -19,10 +19,12 @@ import structlog
 
 from core.exceptions import ValidationError
 from core.sorting import SortSpec
-from models.api_key import ApiKey
 from repositories.api_key_repository import ApiKeyRepository
 from schemas.api_keys import CreateApiKeyRequest
 from utils.crypto import compute_lookup_hash, generate_api_key, hash_api_key
+
+if TYPE_CHECKING:
+    from models.api_key import ApiKey
 
 logger = structlog.get_logger(__name__)
 

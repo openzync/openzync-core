@@ -86,31 +86,38 @@ class CacheService:
             ) from exc
 
     async def set(self, key: str, value: str, ttl: int | None = None) -> bool:
-        """Set a cached value with an optional TTL.
+        """Set a cached value with a TTL.
 
         Args:
             key: The full Redis key.
             value: The string value to cache.
             ttl: TTL in seconds.  Falls back to ``self._default_ttl``
-                (which defaults to ``30``) when ``None``.
+                when ``None`` — a missing TTL everywhere raises
+                ``ValueError`` via :func:`core.redis.cache_set` instead of
+                writing an unevictable key.
 
         Returns:
             ``True`` if the value was set.
 
         Raises:
+            ValueError: If neither ``ttl`` nor the default TTL is set.
             CacheUnavailableError: If Redis is unreachable or the write
                 fails.
         """
+        effective_ttl = ttl if ttl is not None else self._default_ttl
+        if effective_ttl is None or effective_ttl <= 0:
+            raise ValueError(
+                f"cache write for key {key!r} requires a positive TTL — "
+                "pass ttl= or construct CacheService with default_ttl"
+            )
         try:
-            from redis.asyncio import Redis as AsyncRedis
+            from core.redis import cache_set
 
-            r: AsyncRedis = self._redis  # type: ignore[assignment]
-            effective_ttl = ttl if ttl is not None else self._default_ttl
-            return await r.setex(key, effective_ttl, value)  # type: ignore[return-value]
+            return await cache_set(self._redis, key, value, effective_ttl)
         except Exception as exc:
             logger.error(
                 "cache.set_failed",
-                extra={"key": key, "ttl": ttl},
+                extra={"key": key, "ttl": effective_ttl},
                 exc_info=True,
             )
             raise CacheUnavailableError(

@@ -120,6 +120,48 @@ async def get_redis(request: Request) -> aioredis.Redis:
     return client
 
 
+def dedupe_key(*parts: str) -> str:
+    """Build a namespaced idempotency/dedupe key from parts.
+
+    Single helper for every dedupe key (enqueue guards, webhook job keys,
+    idempotency claims) so key formats stay consistent and greppable.
+
+    Args:
+        *parts: Key segments, joined with ``:``.
+
+    Returns:
+        The joined key string.
+    """
+    return ":".join(parts)
+
+
+async def cache_set(
+    client: aioredis.Redis, key: str, value: str, ttl: int | None
+) -> bool:
+    """Write a cache key with a mandatory TTL.
+
+    Args:
+        client: An async Redis client.
+        key: The full Redis key.
+        value: The string value to cache.
+        ttl: TTL in seconds — required. ``None`` (or non-positive) raises
+            instead of writing an unevictable key.
+
+    Returns:
+        ``True`` if the value was set.
+
+    Raises:
+        ValueError: If ``ttl`` is missing — a cache write without expiry
+            is a bug (unevictable keys push queue state toward OOM).
+    """
+    if ttl is None or ttl <= 0:
+        raise ValueError(
+            f"cache write for key {key!r} requires a positive TTL — "
+            "refusing to write an unevictable key"
+        )
+    return await client.setex(key, ttl, value)  # type: ignore[return-value]
+
+
 async def check_redis_health(client: aioredis.Redis) -> bool:
     """Check whether the Redis server is reachable via PING.
 
