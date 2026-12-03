@@ -2,8 +2,9 @@
 
 Runs as an ARQ background task after enough new conversation data has
 accumulated.  Fetches the user's episodic history, extracted facts, graph
-entities, and dialog classifications, then renders a ``summarise_user_v1``
-prompt and calls the LLM to produce or refresh the user profile summary.
+entities, and dialog classifications, then renders the default
+``user_summary`` prompt and calls the LLM to produce or refresh the user
+profile summary.
 
 Pipeline:
     1. Fetch the user's last 100 conversation episodes (chronological).
@@ -12,7 +13,8 @@ Pipeline:
     4. Fetch aggregate dialog classifications (top intents / emotions).
     5. Fetch custom instructions for the ``user_summary`` scope.
     6. Resolve the prompt template from the startup disk cache.
-    7. Render the Jinja2 prompt with all gathered context.
+    7. Render the Jinja2 prompt with all gathered context (the renderer
+       returns the raw template; the task renders it inline).
     8. Call the LLM backend (temperature 0.3).
     9. Persist the generated summary on the User model.
 """
@@ -52,7 +54,8 @@ async def generate_user_summary(
     Pipeline:
         1. Fetch last 100 episodes, facts, entities, and classifications.
         2. Fetch custom instructions + resolve prompt template.
-        3. Render ``summarise_user_v1`` Jinja2 prompt.
+        3. Render the default ``user_summary`` Jinja2 prompt (v2) with the
+           gathered context.
         4. Call LLM (temperature 0.3).
         5. Persist the summary on the User model via ``UserRepository.update_summary``.
 
@@ -86,9 +89,7 @@ async def generate_user_summary(
     if engine is None:
         from core.db import init_db_engine
 
-        engine = init_db_engine(
-            str(settings.DATABASE_URL), pool_size=2, max_overflow=1
-        )
+        engine = init_db_engine(str(settings.DATABASE_URL), pool_size=2, max_overflow=1)
         _own_engine = True
     else:
         _own_engine = False
@@ -139,12 +140,21 @@ async def generate_user_summary(
         )
 
     try:
-        prompt_text = await render_prompt(
+        from jinja2 import Environment  # noqa: PLC0415 — render-only dependency
+
+        template_text, prompt_ctx = await render_prompt(
             "user_summary",
             user_id=user_id,
             project_id=project_id,
             graph_backend=graph_backend,
             db_session_factory=session_factory,
+            return_context=True,
+        )
+        # S701: plain-text LLM prompt, not HTML — escaping would corrupt it.
+        prompt_text = (
+            Environment(autoescape=False)  # noqa: S701
+            .from_string(template_text)
+            .render(prompt_ctx)
         )
     except Exception:
         logger.error(

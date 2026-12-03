@@ -87,7 +87,7 @@ class TestGenerateUserSummary:
             patch(_GRAPH_BACKEND_TARGET, return_value=_GRAPH_BACKEND),
             patch(
                 "workers.tasks.generate_user_summary.render_prompt",
-                return_value="Summarize this user.",
+                return_value=("Summarize this user.", {}),
             ),
             patch("core.llm.resolve_backend", return_value=mock_llm),
             patch("core.platform_config.get_platform_config") as mock_cfg,
@@ -110,7 +110,6 @@ class TestGenerateUserSummary:
 
             await generate_user_summary(
                 ctx=self._ctx(backend_db, cfg_db, persist_db),
-                
                 user_id=_USER_ID,
                 project_id=_PROJECT_ID,
             )
@@ -147,7 +146,7 @@ class TestGenerateUserSummary:
             patch(_GRAPH_BACKEND_TARGET, return_value=_GRAPH_BACKEND),
             patch(
                 "workers.tasks.generate_user_summary.render_prompt",
-                return_value="No history.",
+                return_value=("No history.", {}),
             ),
             patch("core.llm.resolve_backend", return_value=mock_llm),
             patch("core.platform_config.get_platform_config") as mock_cfg,
@@ -162,7 +161,6 @@ class TestGenerateUserSummary:
 
             await generate_user_summary(
                 ctx=self._ctx(db),
-                
                 user_id=_USER_ID,
             )
 
@@ -179,7 +177,7 @@ class TestGenerateUserSummary:
             patch(_GRAPH_BACKEND_TARGET, return_value=_GRAPH_BACKEND),
             patch(
                 "workers.tasks.generate_user_summary.render_prompt",
-                return_value="Prompt.",
+                return_value=("Prompt.", {}),
             ),
             patch("core.llm.resolve_backend", side_effect=Exception("LLM timeout")),
             patch("core.platform_config.get_platform_config"),
@@ -190,7 +188,6 @@ class TestGenerateUserSummary:
             with pytest.raises(Exception, match="LLM timeout"):
                 await generate_user_summary(
                     ctx=self._ctx(db),
-                    
                     user_id=_USER_ID,
                 )
 
@@ -213,7 +210,6 @@ class TestGenerateUserSummary:
             with pytest.raises(Exception, match="Template error"):
                 await generate_user_summary(
                     ctx=self._ctx(self._make_db()),
-                    
                     user_id=_USER_ID,
                 )
 
@@ -231,7 +227,7 @@ class TestGenerateUserSummary:
             patch(_GRAPH_BACKEND_TARGET, return_value=_GRAPH_BACKEND),
             patch(
                 "workers.tasks.generate_user_summary.render_prompt",
-                return_value="Prompt.",
+                return_value=("Prompt.", {}),
             ),
             patch("core.llm.resolve_backend", return_value=mock_llm),
             patch("core.platform_config.get_platform_config") as mock_cfg,
@@ -250,7 +246,6 @@ class TestGenerateUserSummary:
             with pytest.raises(RuntimeError, match="DB write failed"):
                 await generate_user_summary(
                     ctx=self._ctx(db),
-                    
                     user_id=_USER_ID,
                 )
 
@@ -268,7 +263,7 @@ class TestGenerateUserSummary:
             patch(_GRAPH_BACKEND_TARGET, return_value=_GRAPH_BACKEND),
             patch(
                 "workers.tasks.generate_user_summary.render_prompt",
-                return_value="Prompt.",
+                return_value=("Prompt.", {}),
             ),
             patch("core.llm.resolve_backend", return_value=mock_llm),
             patch(
@@ -285,7 +280,6 @@ class TestGenerateUserSummary:
 
             await generate_user_summary(
                 ctx=self._ctx(db),
-                
                 user_id=_USER_ID,
             )
 
@@ -310,6 +304,5 @@ class TestGenerateUserSummary:
             with pytest.raises(ConnectionError, match="Connection refused"):
                 await generate_user_summary(
                     ctx=self._ctx(db),
-                    
                     user_id=_USER_ID,
                 )

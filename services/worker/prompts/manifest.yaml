@@ -11,14 +11,24 @@
 version: 1
 
 templates:
-  - file: summarise_user_v1.jinja2
-    name: summarise_user_v1
-    type: user_summary
-    description: Generate user summary from episode history
-    is_default_for_type: true
-
   - file: enrich_episode_v1.jinja2
     name: enrich_episode_v1
     type: enrich_episode
-    description: Combined episode enrichment (classification + entities + facts + LLM-driven fact invalidations + structured) in a single LLM call
+    description: Zero-shot combined episode enrichment (classification + entities + facts + LLM-driven fact invalidations + structured) in a single LLM call
+
+  - file: enrich_episode_v2.jinja2
+    name: enrich_episode_v2
+    type: enrich_episode
+    description: Multi-shot combined episode enrichment (classification + entities + facts + LLM-driven fact invalidations + structured) with five worked examples, in a single LLM call
+    is_default_for_type: true
+
+  - file: summarise_user_v1.jinja2
+    name: summarise_user_v1
+    type: user_summary
+    description: Zero-shot user summary from episode history
+
+  - file: summarise_user_v2.jinja2
+    name: summarise_user_v2
+    type: user_summary
+    description: Multi-shot user summary from episode history with five worked examples
     is_default_for_type: true
