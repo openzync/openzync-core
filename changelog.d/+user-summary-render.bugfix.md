@@ -1,0 +1,1 @@
+Fixed the user_summary worker sending the raw unrendered Jinja2 template to the LLM as user content — the template is now rendered with the gathered context (`render_prompt(..., return_context=True)` + inline Jinja render) before the chat call, so summary requests contain real profile data instead of Jinja syntax.

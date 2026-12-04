@@ -148,7 +148,8 @@ async def enrich_episode(
         1. Open session, set RLS context.
         2. Check idempotency — skip if all 5 LLM bits already set.
         3. Resolve ``user_id`` from the episode record.
-        4. Render the ``enrich_episode_v1.jinja2`` prompt with auto-injected
+        4. Render the default ``enrich_episode`` prompt
+           (``enrich_episode_v2.jinja2``) with auto-injected
            context (entities, facts, schemas, history, …).
         5. Resolve LLM backend from platform config.
         6. Single LLM call with ``CombinedLLMOutput`` as ``response_model``.
@@ -515,13 +516,10 @@ async def enrich_episode(
                 blobs = await blob_repo.get_by_episode(uuid.UUID(episode_id))
                 blob_texts = [b for b in blobs if b.extracted_text]
                 if blob_texts:
-                    blob_parts: list[str] = [
-                        "\n\n## ATTACHED FILE CONTENTS\n"
-                    ]
+                    blob_parts: list[str] = ["\n\n## ATTACHED FILE CONTENTS\n"]
                     for b in blob_texts:
                         blob_parts.append(
-                            f"### {b.file_name} ({b.mime_type})\n"
-                            f"{b.extracted_text}\n"
+                            f"### {b.file_name} ({b.mime_type})\n{b.extracted_text}\n"
                         )
                     prompt += "".join(blob_parts)
                     blob_count = len(blob_texts)
@@ -700,9 +698,7 @@ async def enrich_episode(
                             }
                             for ename, eid in entity_name_map.items():
                                 if ename.lower() not in known_names:
-                                    known_entities.append(
-                                        {"name": ename, "id": eid}
-                                    )
+                                    known_entities.append({"name": ename, "id": eid})
                         else:
                             # Graph disabled for this user — nothing was
                             # persisted to a graph.  The bit is still set so
