@@ -150,11 +150,14 @@ class ApiKeyService:
         lookup_hash = compute_lookup_hash(raw_key)
 
         # Project-only vocabulary is enforced at the boundary (the
-        # CreateApiKeyRequest validator rejects any non-project permission),
-        # so nothing is filtered here — silently dropping a permission would
-        # hide the caller's mistake.  The actor cap below is the only rule
-        # that needs runtime context the schema cannot see.
-        requested = list(payload.permissions or ["project:read", "project:write"])
+        # CreateApiKeyRequest validator rejects any non-project permission
+        # and requires a non-empty list), so nothing is filtered here —
+        # silently dropping a permission would hide the caller's mistake.
+        # ``payload.permissions`` is already validated non-empty by the
+        # schema, so no default-seeding fallback is applied.  The actor cap
+        # below is the only rule that needs runtime context the schema
+        # cannot see.
+        requested = list(payload.permissions)
         if actor_permissions is not None:
             # Cap the key at the creator's own set — keys never escalate.
             requested = sorted(set(requested) & set(actor_permissions))

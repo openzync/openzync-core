@@ -43,7 +43,9 @@ class CreateApiKeyRequest(BaseModel):
     """Request body for ``POST /v1/projects/{project_id}/api-keys``.
 
     Permissions are project-scoped: only ``project:*`` permissions are
-    accepted.
+    accepted, and at least one is required.  The empty-list default
+    seeding (``project:read`` + ``project:write``) was removed —
+    ``permissions`` must now be non-empty; omitted or empty is a 422.
     """
 
     name: str = Field(
@@ -53,12 +55,20 @@ class CreateApiKeyRequest(BaseModel):
         description="Human-readable label for the new API key.",
         examples=["Production Key", "CI/CD Key"],
     )
+    # ⚠️ BREAKING: ``permissions`` is now required with ``min_length=1``.
+    # An omitted field or an empty list is a 422 — the old silent seeding
+    # of ``project:read`` + ``project:write`` is removed (zero-fallback
+    # rule).  Both ``[]`` and omission fail here at the schema boundary;
+    # no DB access is needed for this check.
     permissions: list[str] = Field(
-        default_factory=list,
+        ...,
+        min_length=1,
         description=(
-            "Explicit project-scoped permission strings. Empty = the "
-            "service seeds the project defaults (project:read, "
-            "project:write). Non-project permissions are rejected."
+            "Explicit project-scoped permission strings. At least one "
+            "``project:*`` permission is required — omitted or empty is "
+            "a 422 (the service no longer seeds ``project:read`` + "
+            "``project:write`` defaults). Non-project permissions are "
+            "rejected."
         ),
         examples=[["project:read", "project:write"]],
     )
