@@ -60,7 +60,7 @@ class TestApiKeyRepository:
         mock_result.scalars.return_value.all.return_value = keys
         mock_db.execute.return_value = mock_result
 
-        result = await repo.list_by_org(user_id=self.ORG_ID)
+        result = await repo.list_by_user(user_id=self.ORG_ID)
 
         assert list(result) == keys
         mock_db.execute.assert_awaited_once()
@@ -74,7 +74,7 @@ class TestApiKeyRepository:
         mock_result.scalars.return_value.all.return_value = keys
         mock_db.execute.return_value = mock_result
 
-        result = await repo.list_by_org(
+        result = await repo.list_by_user(
             user_id=self.ORG_ID, include_revoked=True
         )
 
@@ -88,7 +88,7 @@ class TestApiKeyRepository:
         mock_result.scalars.return_value.all.return_value = []
         mock_db.execute.return_value = mock_result
 
-        result = await repo.list_by_org(
+        result = await repo.list_by_user(
             user_id=self.ORG_ID, project_id=self.PROJECT_ID
         )
 
@@ -103,53 +103,9 @@ class TestApiKeyRepository:
         mock_result.scalars.return_value.all.return_value = []
         mock_db.execute.return_value = mock_result
 
-        result = await repo.list_by_org(user_id=self.ORG_ID)
+        result = await repo.list_by_user(user_id=self.ORG_ID)
 
         assert result == []
-
-    # ── get_by_id ──────────────────────────────────────────────────────────────
-
-    async def test_get_by_id_found(
-        self, repo: ApiKeyRepository, mock_db: AsyncMock
-    ) -> None:
-        """get_by_id returns the key when found."""
-        key = self._mock_key()
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = key
-        mock_db.execute.return_value = mock_result
-
-        result = await repo.get_by_id(user_id=self.ORG_ID, key_id=self.KEY_ID)
-
-        assert result == key
-
-    async def test_get_by_id_not_found(
-        self, repo: ApiKeyRepository, mock_db: AsyncMock
-    ) -> None:
-        """get_by_id returns None when key does not exist."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = None
-        mock_db.execute.return_value = mock_result
-
-        result = await repo.get_by_id(user_id=self.ORG_ID, key_id=self.KEY_ID)
-
-        assert result is None
-
-    async def test_get_by_id_with_project_scope(
-        self, repo: ApiKeyRepository, mock_db: AsyncMock
-    ) -> None:
-        """get_by_id filters by project_id when provided."""
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = None
-        mock_db.execute.return_value = mock_result
-
-        result = await repo.get_by_id(
-            user_id=self.ORG_ID,
-            key_id=self.KEY_ID,
-            project_id=self.PROJECT_ID,
-        )
-
-        assert result is None
-        mock_db.execute.assert_awaited_once()
 
     # ── create ─────────────────────────────────────────────────────────────────
 

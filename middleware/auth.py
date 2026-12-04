@@ -7,14 +7,15 @@ Dual-mode authentication flow:
 2. Compute unsalted lookup hash via ``compute_lookup_hash``.
 3. Check Redis cache at ``auth:key:{lookup_hash}`` (TTL: 300 s).
 4. On miss, query ``api_keys`` table, verify salted hash.
-5. Set ``request.state.user_id``, ``request.state.api_key_permissions``.
+5. Set ``request.state.user_id`` (the key's owner — ``created_by``),
+   ``request.state.api_key_permissions``.
 6. Set PostgreSQL RLS context.
 
 **JWT mode** (for dashboard users):
 1. Bearer token is a three-segment JWT (starts with ``eyJ``).
 2. Verify signature with ``OZ_SECRET_KEY`` (HS256).
 3. Extract ``sub`` (user_id), ``user_id``, ``role`` claims.
-4. Set ``request.state.user_id``, ``request.state.user_id``,
+4. Set ``request.state.user_id`` (the JWT ``sub`` claim),
    ``request.state.role``, ``request.state.auth_type = "jwt"``.
 
 Public endpoints (``/health``, ``/docs``, ``/v1/auth/*``, etc.) pass
@@ -408,8 +409,9 @@ async def _query_key_from_db(
         lookup_hash: Unsalted SHA-256 hex digest of the API key.
 
     Returns:
-        Dict with ``id``, ``user_id``, ``permissions``, ``key_hash``,
-        ``salt``, ``is_revoked``, ``expires_at`` if found, or ``None``.
+        Dict with ``id``, ``user_id`` (the key's owner — ``created_by``),
+        ``permissions``, ``key_hash``, ``salt``, ``is_revoked``,
+        ``expires_at`` if found, or ``None``.
     """
     async with db_factory() as session, session.begin():
         repo = ApiKeyRepository(session)
@@ -420,9 +422,8 @@ async def _query_key_from_db(
 
     return {
         "id": str(api_key.id),
-        "user_id": str(api_key.user_id),
+        "user_id": str(api_key.created_by),
         "project_id": str(api_key.project_id) if api_key.project_id else None,
-        "created_by": str(api_key.created_by) if api_key.created_by else None,
         "permissions": list(api_key.permissions),
         "key_hash": api_key.key_hash,
         "salt": api_key.salt,
@@ -562,9 +563,9 @@ class AuthMiddleware:
     - ``scope["app"].state.db_session_factory`` — an ``async_sessionmaker``.
 
     It sets the following keys on ``scope["state"]``:
-    - ``user_id`` — the authenticated user's UUID (or ``None``).
-    - ``user_id`` — the JWT user's UUID, or the API key's ``created_by``
-      user UUID (``None`` if either is absent).
+    - ``user_id`` — the authenticated user's UUID (or ``None``): the JWT
+      ``sub`` claim, or the API key's owner (``created_by``).
+    - ``created_by`` — the API key's owner UUID (API key mode only).
     - ``role`` — user role string (JWT only; ``None`` for API key).
     - ``auth_type`` — ``"jwt"`` or ``"api_key"``.
     - ``api_key_permissions`` — list of permission strings (or ``[]``).
@@ -716,12 +717,7 @@ class AuthMiddleware:
                         return
                     scope["state"]["auth_type"] = "api_key"
                     scope["state"]["user_id"] = str(cached["user_id"])
-                    created_by_cached = cached.get("created_by")
-                    scope["state"]["created_by"] = (
-                        str(created_by_cached)
-                        if created_by_cached is not None
-                        else None
-                    )
+                    scope["state"]["created_by"] = str(cached["user_id"])
                     scope["state"]["api_key_permissions"] = cached["permissions"]
                     scope["state"]["api_key_project_id"] = cached.get("project_id")
                     scope["state"]["api_key_id"] = cached.get("api_key_id")
@@ -905,14 +901,10 @@ class AuthMiddleware:
         # these columns, but downstream state is typed (and consumed) as str.
         user_id_val: str = str(key_data["user_id"])
         permissions: list[str] = key_data["permissions"]
-        created_by_raw = key_data.get("created_by")
-        created_by: str | None = (
-            str(created_by_raw) if created_by_raw is not None else None
-        )
 
         scope["state"]["auth_type"] = "api_key"
         scope["state"]["user_id"] = user_id_val
-        scope["state"]["created_by"] = created_by  # None if key has no creator
+        scope["state"]["created_by"] = user_id_val
         scope["state"]["api_key_permissions"] = permissions
         scope["state"]["api_key_project_id"] = key_data.get("project_id")
         scope["state"]["api_key_id"] = key_data["id"]
@@ -935,10 +927,13 @@ class AuthMiddleware:
                     redis,
                     lookup_hash,
                     {
+                        # ``user_id`` carries the key's owner (``created_by``).
+                        # Entries written by the previous deploy also carry
+                        # ``user_id``, so the cache stays readable across the
+                        # deploy — no flush, no KeyError.
                         "user_id": user_id_val,
                         "permissions": permissions,
                         "project_id": key_data.get("project_id"),
-                        "created_by": created_by,
                         "api_key_id": key_data["id"],
                         # Cached so the cache-hit path can reject an expired
                         # key — the cache TTL (300 s) outlives a key's own

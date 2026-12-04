@@ -40,11 +40,11 @@ class ApiKeyRepository:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
 
-    async def list_by_org(
+    async def list_by_user(
         self,
         user_id: uuid.UUID,
-        include_revoked: bool = False,
-        project_id: uuid.UUID | None = None,
+        include_revoked: bool,
+        project_id: uuid.UUID,
         sort: SortSpec | None = None,
     ) -> Sequence[ApiKey]:
         """List API keys for a user, filtered by project scope.
@@ -53,7 +53,7 @@ class ApiKeyRepository:
         ``last_used_at``.
 
         Args:
-            user_id: Tenant scope.
+            user_id: Tenant scope — matched against ``ApiKey.created_by``.
             include_revoked: If ``True``, include revoked keys.
             project_id: When provided, only keys scoped to this exact
                 project are returned.
@@ -64,12 +64,10 @@ class ApiKeyRepository:
             by default.
         """
         query = select(ApiKey).where(
-            ApiKey.user_id == user_id,
+            ApiKey.created_by == user_id,
+            ApiKey.project_id == project_id,
+            ApiKey.is_revoked == include_revoked
         )
-        if project_id is not None:
-            query = query.where(ApiKey.project_id == project_id)
-        if not include_revoked:
-            query = query.where(ApiKey.is_revoked.is_(False))
         spec = sort if sort is not None else SortSpec()
         req_sort, req_dir = spec.effective("created_at", "desc")
         query = query.order_by(
@@ -86,31 +84,6 @@ class ApiKeyRepository:
         result = await self._db.execute(query)
         return result.scalars().all()
 
-    async def get_by_id(
-        self,
-        user_id: uuid.UUID,
-        key_id: uuid.UUID,
-        project_id: uuid.UUID | None = None,
-    ) -> ApiKey | None:
-        """Get a single API key by ID, scoped to the user and optionally project.
-
-        Args:
-            user_id: Tenant scope.
-            key_id: The API key UUID.
-            project_id: Optional project scope for additional filtering.
-
-        Returns:
-            The ApiKey if found, or ``None``.
-        """
-        query = select(ApiKey).where(
-            ApiKey.id == key_id,
-            ApiKey.user_id == user_id,
-        )
-        if project_id is not None:
-            query = query.where(ApiKey.project_id == project_id)
-        result = await self._db.execute(query)
-        return result.scalar_one_or_none()
-
     async def create(
         self,
         user_id: uuid.UUID,
@@ -121,12 +94,12 @@ class ApiKeyRepository:
         name: str,
         permissions: list[str] | None = None,
         project_id: uuid.UUID | None = None,
-        created_by: uuid.UUID | None = None,
     ) -> ApiKey:
         """Create a new API key record.
 
         Args:
-            user_id: Owning user.
+            user_id: Owning user — persisted as ``created_by``, the key's
+                single owner (RLS owner and request identity).
             lookup_hash: Unsalted SHA-256 of the raw key (for fast lookup).
             key_hash: Salted SHA-256 hash of the raw key (for verification).
             salt: Hex-encoded 16-byte salt.
@@ -135,14 +108,11 @@ class ApiKeyRepository:
             permissions: Permission strings (defaults to
                 ``["project:read", "project:write"]``).
             project_id: Optional project scope. ``None`` means user-wide key.
-            created_by: Optional UUID of the user creating this key.
-                Populated from the JWT session when created via the dashboard.
 
         Returns:
             The newly created ApiKey.
         """
         api_key = ApiKey(
-            user_id=user_id,
             project_id=project_id,
             lookup_hash=lookup_hash,
             key_hash=key_hash,
@@ -150,7 +120,7 @@ class ApiKeyRepository:
             prefix=prefix,
             name=name,
             permissions=permissions or ["project:read", "project:write"],
-            created_by=created_by,
+            created_by=user_id,
         )
         self._db.add(api_key)
         await self._db.flush()
@@ -166,7 +136,7 @@ class ApiKeyRepository:
         """Revoke an API key (soft delete), scoped to project.
 
         Args:
-            user_id: Tenant scope.
+            user_id: Tenant scope — matched against ``ApiKey.created_by``.
             key_id: The API key UUID to revoke.
             project_id: Optional project scope for additional access
                 control filtering.
@@ -176,7 +146,7 @@ class ApiKeyRepository:
         """
         query = select(ApiKey).where(
             ApiKey.id == key_id,
-            ApiKey.user_id == user_id,
+            ApiKey.created_by == user_id,
         )
         if project_id is not None:
             query = query.where(ApiKey.project_id == project_id)

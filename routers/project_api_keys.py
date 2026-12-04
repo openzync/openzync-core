@@ -123,9 +123,8 @@ async def create_api_key(
         payload: Key name/label.
         service: API key service.
         _: Project owner auth guard.
-        user_id: Authenticated user ID.
-        user_id: Authenticated user UUID (stored as ``created_by`` for
-            attribution in API-key-authenticated requests).
+        user_id: Authenticated user UUID — stored as ``created_by``, the
+            key's single owner (RLS owner and request identity).
         actor_permissions: Creator's explicit grantable set (fail-closed —
             an empty set caps the key to nothing); the key's permissions
             are capped to it.
@@ -137,7 +136,6 @@ async def create_api_key(
         user_id=UUID(user_id),
         project_id=project_id,
         payload=payload,
-        created_by=user_id,
         actor_permissions=actor_permissions,
     )
 
@@ -146,6 +144,7 @@ async def create_api_key(
         name=api_key.name or payload.name,
         prefix=api_key.prefix,
         project_id=api_key.project_id,
+        created_by=api_key.created_by,
         permissions=list(api_key.permissions),
         is_revoked=api_key.is_revoked,
         last_used_at=api_key.last_used_at,

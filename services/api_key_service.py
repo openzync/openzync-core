@@ -124,7 +124,6 @@ class ApiKeyService:
         user_id: UUID,
         project_id: UUID,
         payload: CreateApiKeyRequest,
-        created_by: UUID | None = None,
         actor_permissions: frozenset[str] | None = None,
     ) -> tuple[ApiKey, str]:
         """Create a new API key scoped to a specific project.
@@ -133,15 +132,15 @@ class ApiKeyService:
         the hash.  The raw key is returned exactly once.
 
         Args:
-            user_id: The owning user UUID.
+            user_id: The owning user UUID — persisted as ``created_by``,
+                the key's single owner (RLS owner and request identity).
             project_id: The project UUID to scope this key to.
-            payload: Key name from the request body.
-            created_by: Optional UUID of the user creating the key.
-                Populated from the JWT session when called via the dashboard.
+            payload: Validated key request — name plus project-scoped
+                permissions (the schema validator rejects non-project
+                permissions before this layer is reached).
             actor_permissions: The creator's grantable permission set,
                 resolved by the ``get_actor_permissions`` router dependency.
-                ``None`` = wildcard (admin) or system path
-                (``created_by`` is ``None``) — no cap applied.
+                ``None`` = wildcard (admin) — no cap applied.
 
         Returns:
             A tuple of ``(ApiKey record, raw_key_string)``.
@@ -150,14 +149,13 @@ class ApiKeyService:
         key_hash, salt = hash_api_key(raw_key)
         lookup_hash = compute_lookup_hash(raw_key)
 
-        # Project keys carry only project:* vocabulary; anything else is
-        # dropped before persistence.
-        requested = [
-            p
-            for p in (payload.permissions or ["project:read", "project:write"])
-            if p.startswith("project:")
-        ]
-        if created_by is not None and actor_permissions is not None:
+        # Project-only vocabulary is enforced at the boundary (the
+        # CreateApiKeyRequest validator rejects any non-project permission),
+        # so nothing is filtered here — silently dropping a permission would
+        # hide the caller's mistake.  The actor cap below is the only rule
+        # that needs runtime context the schema cannot see.
+        requested = list(payload.permissions or ["project:read", "project:write"])
+        if actor_permissions is not None:
             # Cap the key at the creator's own set — keys never escalate.
             requested = sorted(set(requested) & set(actor_permissions))
         if not requested:
@@ -175,7 +173,6 @@ class ApiKeyService:
             prefix="oz_live_",
             name=payload.name,
             permissions=requested,
-            created_by=created_by,
         )
 
         logger.info(
@@ -207,7 +204,7 @@ class ApiKeyService:
             A list of ``ApiKey`` records, newest first by default.
         """
         return list(
-            await self._repo.list_by_org(
+            await self._repo.list_by_user(
                 user_id=user_id,
                 project_id=project_id,
                 include_revoked=False,

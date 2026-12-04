@@ -56,7 +56,7 @@ async def _seed_episode(engine, user_id: UUID, session_id: UUID) -> UUID:
     async with AsyncSession(engine) as db:
         ep_repo = EpisodeRepository(db)
         episodes = await ep_repo.batch_create(
-            
+
             project_id=PROJECT_ID,
             session_id=session_id,
             messages=[{"role": "user", "content": "test episode", "metadata": {}}],
@@ -85,49 +85,19 @@ class TestApiKeyRepository:
             assert key.project_id == PROJECT_ID
 
             # List by org without project_id returns all for the org
-            keys = await repo.list_by_org(ORG_ID)
+            keys = await repo.list_by_user(ORG_ID)
             assert len(keys) >= 1
 
             # List by org + project returns only project-scoped keys
-            project_keys = await repo.list_by_org(ORG_ID, project_id=PROJECT_ID)
+            project_keys = await repo.list_by_user(ORG_ID, project_id=PROJECT_ID)
             assert len(project_keys) >= 1
 
             # List by a different project returns empty
-            other_keys = await repo.list_by_org(
+            other_keys = await repo.list_by_user(
                 ORG_ID,
                 project_id=UUID("00000000-0000-0000-0000-000000000099"),
             )
             assert len(other_keys) == 0
-
-    async def test_get_by_id_found(self, engine) -> None:
-        async with AsyncSession(engine) as db:
-            repo = ApiKeyRepository(db)
-            key = await repo.create(
-                user_id=ORG_ID,
-                project_id=PROJECT_ID,
-                key_hash="h2", salt="s2",
-                prefix="oz_test_", lookup_hash="l2", name="Key 2",
-            )
-            found = await repo.get_by_id(ORG_ID, key.id)
-            assert found is not None
-            assert found.id == key.id
-
-            # Found with project_id filter
-            found = await repo.get_by_id(ORG_ID, key.id, project_id=PROJECT_ID)
-            assert found is not None
-
-            # Not found with wrong project_id
-            not_found = await repo.get_by_id(
-                ORG_ID, key.id,
-                project_id=UUID("00000000-0000-0000-0000-000000000099"),
-            )
-            assert not_found is None
-
-    async def test_get_by_id_not_found(self, engine) -> None:
-        async with AsyncSession(engine) as db:
-            repo = ApiKeyRepository(db)
-            found = await repo.get_by_id(ORG_ID, uuid4())
-            assert found is None
 
     async def test_revoke(self, engine) -> None:
         async with AsyncSession(engine) as db:
@@ -155,7 +125,7 @@ class TestApiKeyRepository:
             )
             assert not_revoked is None
             # Key should still be active
-            still_active = await repo.get_by_id(ORG_ID, key2.id)
+            still_active = await repo.get_by_lookup_hash(key2.lookup_hash)
             assert still_active is not None
             assert still_active.is_revoked is False
 

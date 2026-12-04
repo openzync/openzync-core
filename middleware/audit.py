@@ -236,7 +236,6 @@ class AuditMiddleware:
         headers = dict(scope.get("headers") or [])
 
         user_id: str | None = state.get("user_id", None)
-        user_id: str | None = state.get("user_id", None)
         auth_type: str | None = state.get("auth_type", None)
         request_id: str | None = state.get("request_id", None)
 
