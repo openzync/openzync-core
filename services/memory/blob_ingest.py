@@ -73,8 +73,6 @@ class BlobIngestMixin:
         self,
         user_id: UUID,
         project_id: UUID,
-        session_id: UUID,
-        created_by: UUID,
         episodes: list[Any],  # Episode ORM models
         messages: list[Message],
         uploaded_blobs: list[UploadFile],
@@ -86,10 +84,8 @@ class BlobIngestMixin:
         ``BlobStorageService.upload_blobs`` for each batch.
 
         Args:
-            user_id: User UUID.
-            project_id: Project UUID.
-            session_id: Session UUID.
-            created_by: User UUID who uploaded the blobs.
+            user_id: User UUID used for S3 key scoping.
+            project_id: Project UUID used for S3 key scoping.
             episodes: List of ``Episode`` ORM models returned by
                 ``batch_create``, ordered by message index.
             messages: The original validated message objects (same order
@@ -151,8 +147,6 @@ class BlobIngestMixin:
                 user_id=user_id,
                 project_id=project_id,
                 episode_id=episode_id,
-                session_id=session_id,
-                created_by=created_by,
                 uploaded_files=slots,
                 blob_metadatas=metas,
                 storage=storage,

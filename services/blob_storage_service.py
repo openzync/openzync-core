@@ -204,8 +204,6 @@ class BlobStorageService:
             user_id=...,
             project_id=...,
             episode_id=...,
-            session_id=...,
-            created_by=...,
             uploaded_files=[UploadFile(...), ...],
             blob_metadatas=[BlobMetadata(...), ...],
         )
@@ -226,8 +224,6 @@ class BlobStorageService:
         user_id: UUID,
         project_id: UUID,
         episode_id: UUID,
-        session_id: UUID,
-        created_by: UUID,
         uploaded_files: Sequence[UploadFile | bytes],
         blob_metadatas: Sequence[BlobMetadata],
         storage: BlobStorage | None = None,
@@ -239,11 +235,9 @@ class BlobStorageService:
         entire operation is aborted — no partial DB records are created.
 
         Args:
-            user_id: User UUID.
-            project_id: Project UUID.
-            episode_id: Episode UUID.
-            session_id: Session UUID.
-            created_by: User UUID.
+            user_id: User UUID used for S3 key scoping.
+            project_id: Project UUID used for S3 key scoping.
+            episode_id: Episode UUID these blobs belong to.
             uploaded_files: The ``UploadFile`` objects from the multipart
                 request, or pre-read bytes (one entry per file — bytes
                 avoid re-reading the one-shot upload stream).
@@ -348,11 +342,7 @@ class BlobStorageService:
             return []
 
         return await self._blob_repo.batch_create(
-            user_id=user_id,
-            project_id=project_id,
-            session_id=session_id,
             episode_id=episode_id,
-            created_by=created_by,
             blobs=blob_dicts,
         )
 

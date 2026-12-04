@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from models.episode import Episode
 from models.episode_blob import EpisodeBlob
 
 
@@ -28,11 +29,7 @@ class EpisodeBlobRepository:
 
     async def batch_create(
         self,
-        user_id: UUID,
-        project_id: UUID,
-        session_id: UUID,
         episode_id: UUID,
-        created_by: UUID,
         blobs: list[dict],
     ) -> list[EpisodeBlob]:
         """Batch-insert blob records for an episode.
@@ -41,11 +38,7 @@ class EpisodeBlobRepository:
         matching the batch pattern in ``EpisodeRepository.batch_create``.
 
         Args:
-            user_id: Tenant isolation UUID.
-            project_id: Project UUID.
-            session_id: Session UUID.
             episode_id: Episode UUID these blobs belong to.
-            created_by: User UUID who uploaded the blobs.
             blobs: List of blob dicts with keys:
                 ``storage_backend``, ``storage_key``, ``file_name``,
                 ``mime_type``, ``file_size``, ``content_hash``,
@@ -61,67 +54,55 @@ class EpisodeBlobRepository:
 
         values: list[str] = []
         params: dict[str, str | int | None] = {}
-        tenant_id_str = str(user_id)
-        proj_id_str = str(project_id)
-        sess_id_str = str(session_id)
         ep_id_str = str(episode_id)
-        user_id_str = str(created_by)
 
         for i, blob in enumerate(blobs):
             pfx = f"b{i}"
-            params.update({
-                f"{pfx}_id": blob.get("id", str(uuid4())),
-                f"{pfx}_org": tenant_id_str,
-                f"{pfx}_proj": proj_id_str,
-                f"{pfx}_sess": sess_id_str,
-                f"{pfx}_ep": ep_id_str,
-                f"{pfx}_user": user_id_str,
-                f"{pfx}_backend": blob.get("storage_backend", "s3"),
-                f"{pfx}_key": blob.get("storage_key", ""),
-                f"{pfx}_fname": blob.get("file_name", ""),
-                f"{pfx}_mime": blob.get("mime_type", ""),
-                f"{pfx}_size": blob.get("file_size", 0),
-                f"{pfx}_hash": blob.get("content_hash", ""),
-                f"{pfx}_w": blob.get("width"),
-                f"{pfx}_h": blob.get("height"),
-                f"{pfx}_idx": blob.get("blob_index", 0),
-            })
+            params.update(
+                {
+                    f"{pfx}_id": blob.get("id", str(uuid4())),
+                    f"{pfx}_ep": ep_id_str,
+                    f"{pfx}_backend": blob.get("storage_backend", "s3"),
+                    f"{pfx}_key": blob.get("storage_key", ""),
+                    f"{pfx}_fname": blob.get("file_name", ""),
+                    f"{pfx}_mime": blob.get("mime_type", ""),
+                    f"{pfx}_size": blob.get("file_size", 0),
+                    f"{pfx}_hash": blob.get("content_hash", ""),
+                    f"{pfx}_w": blob.get("width"),
+                    f"{pfx}_h": blob.get("height"),
+                    f"{pfx}_idx": blob.get("blob_index", 0),
+                }
+            )
             values.append(
-                f"(:{pfx}_id, :{pfx}_org, :{pfx}_proj, :{pfx}_sess, "
-                f":{pfx}_ep, :{pfx}_user, :{pfx}_backend, :{pfx}_key, "
+                f"(:{pfx}_id, :{pfx}_ep, :{pfx}_backend, :{pfx}_key, "
                 f":{pfx}_fname, :{pfx}_mime, :{pfx}_size, :{pfx}_hash, "
                 f":{pfx}_w, :{pfx}_h, :{pfx}_idx)"
             )
 
-        stmt = text(f"""
+        stmt = text(
+            f"""
             INSERT INTO episode_blobs (
-                id, user_id, project_id, session_id, episode_id,
-                created_by, storage_backend, storage_key, file_name, mime_type,
-                file_size, content_hash, width, height, blob_index
+                id, episode_id, storage_backend, storage_key, file_name,
+                mime_type, file_size, content_hash, width, height, blob_index
             )
             VALUES {', '.join(values)}
             RETURNING
-                id, user_id, project_id, session_id, episode_id,
-                created_by, storage_backend, storage_key, file_name, mime_type,
-                file_size, content_hash, width, height, extracted_text,
-                blob_index, created_at, updated_at
-        """)
+                id, episode_id, storage_backend, storage_key, file_name,
+                mime_type, file_size, content_hash, width, height,
+                extracted_text, blob_index, created_at, updated_at
+            """
+        )
 
         result = await self._db.execute(stmt, params)
         rows = result.fetchall()
 
-        # Convert raw rows to ORM models
         episode_blobs: list[EpisodeBlob] = []
         for row in rows:
             mapping = row._mapping  # type: ignore[attr-defined]
             episode_blobs.append(
                 EpisodeBlob(
                     id=mapping["id"],
-
-                    project_id=mapping["project_id"],
-                    session_id=mapping["session_id"],
                     episode_id=mapping["episode_id"],
-                    created_by=mapping["created_by"],
                     storage_backend=mapping["storage_backend"],
                     storage_key=mapping["storage_key"],
                     file_name=mapping["file_name"],
@@ -195,7 +176,8 @@ class EpisodeBlobRepository:
         """
         result = await self._db.execute(
             select(EpisodeBlob)
-            .where(EpisodeBlob.session_id == session_id)
+            .join(Episode, EpisodeBlob.episode_id == Episode.id)
+            .where(Episode.session_id == session_id)
             .order_by(EpisodeBlob.created_at)
         )
         return list(result.scalars().all())
@@ -223,7 +205,11 @@ class EpisodeBlobRepository:
         Returns:
             List of ``EpisodeBlob`` instances ordered by ``id``.
         """
-        stmt = select(EpisodeBlob).where(EpisodeBlob.project_id == project_id)
+        stmt = (
+            select(EpisodeBlob)
+            .join(Episode, EpisodeBlob.episode_id == Episode.id)
+            .where(Episode.project_id == project_id)
+        )
         if last_id is not None:
             stmt = stmt.where(EpisodeBlob.id > last_id)
         result = await self._db.execute(stmt.order_by(EpisodeBlob.id).limit(limit))
@@ -293,17 +279,14 @@ class EpisodeBlobRepository:
         """
         from sqlalchemy import join
 
-        from models.episode import Episode
-
         result = await self._db.execute(
             select(EpisodeBlob)
             .select_from(
-                join(EpisodeBlob, Episode,
-                     EpisodeBlob.episode_id == Episode.id)
+                join(EpisodeBlob, Episode, EpisodeBlob.episode_id == Episode.id)
             )
             .where(
-                EpisodeBlob.user_id == user_id,
-                Episode.is_deleted == True,
+                Episode.user_id == user_id,
+                Episode.is_deleted.is_(True),
             )
             .limit(limit)
         )

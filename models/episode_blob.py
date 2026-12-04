@@ -31,13 +31,12 @@ class EpisodeBlob(TimestampMixin, Base):
     in S3-compatible storage; this table holds metadata and the path
     to retrieve them.
 
+    Tenant ownership is denormalized through ``episode_id`` → ``episodes.user_id``
+    and enforced by an episode-scoped RLS policy (see migration 0091).
+
     Columns:
         id: UUID primary key.
-        user_id: Tenant isolation FK.
-        project_id: Project-scoped FK (denormalized for query perf).
-        session_id: Session FK.
         episode_id: Episode FK — the message this blob is attached to.
-        created_by: User who uploaded this blob.
         storage_backend: Backend identifier (``"s3"``).
         storage_key: Full S3 object key for retrieval.
         file_name: Original filename from the upload.
@@ -56,42 +55,24 @@ class EpisodeBlob(TimestampMixin, Base):
     __tablename__ = "episode_blobs"
     __table_args__ = (
         UniqueConstraint("episode_id", "blob_index", name="uq_episode_blob_index"),
-        Index("ix_episode_blobs_session", "session_id"),
-        Index("ix_episode_blobs_project", "project_id"),
         Index("ix_episode_blobs_content_hash", "content_hash"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4,
-    )
-    user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    project_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("projects.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    session_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("sessions.id", ondelete="CASCADE"),
-        nullable=False,
+        primary_key=True,
+        default=uuid.uuid4,
     )
     episode_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("episodes.id", ondelete="CASCADE"),
         nullable=False,
     )
-    created_by: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False,
-    )
 
     # ── Storage metadata ────────────────────────────────────────────────
-    storage_backend: Mapped[str] = mapped_column(String(16), nullable=False, default="s3")
+    storage_backend: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="s3"
+    )
     storage_key: Mapped[str] = mapped_column(Text, nullable=False)
 
     # ── File metadata ───────────────────────────────────────────────────

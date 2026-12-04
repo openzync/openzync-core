@@ -239,8 +239,9 @@ async def _repair_missing_blob_texts(
     Returns:
         Number of ``extract_blob_text`` jobs enqueued.
     """
-    from sqlalchemy import select
+    from sqlalchemy import join, select
 
+    from models.episode import Episode
     from models.episode_blob import EpisodeBlob
     from models.project import Project
 
@@ -252,17 +253,21 @@ async def _repair_missing_blob_texts(
         result = await db.execute(
             select(
                 EpisodeBlob.id,
-                EpisodeBlob.user_id,
-                EpisodeBlob.project_id,
+                Episode.user_id,
+                Episode.project_id,
                 EpisodeBlob.episode_id,
                 EpisodeBlob.storage_key,
                 EpisodeBlob.mime_type,
                 EpisodeBlob.file_name,
             )
+            .select_from(
+                join(EpisodeBlob, Episode, EpisodeBlob.episode_id == Episode.id)
+            )
             .where(
                 EpisodeBlob.extracted_text.is_(None),
                 EpisodeBlob.created_at < cutoff,
-                EpisodeBlob.project_id.not_in(
+                Episode.is_deleted.is_(False),
+                Episode.project_id.not_in(
                     select(Project.id).where(Project.is_archived.is_(True))
                 ),
             )

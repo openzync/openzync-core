@@ -128,7 +128,21 @@ async def cleanup_orphan_blobs(
         try:
             # Fetch orphans
             if episode_id:
-                blobs = await blob_repo.get_by_episode(UUID(episode_id))
+                from models.episode import Episode
+
+                episode_uuid = UUID(episode_id)
+                ep_result = await db.execute(
+                    select(Episode.is_deleted).where(Episode.id == episode_uuid)
+                )
+                is_deleted = ep_result.scalar_one_or_none()
+                if is_deleted is None or not is_deleted:
+                    user_log.warning(
+                        "cleanup_orphan_blobs.episode_not_orphanable",
+                        episode_id=episode_id,
+                        reason="missing" if is_deleted is None else "not_soft_deleted",
+                    )
+                    return 0
+                blobs = await blob_repo.get_by_episode(episode_uuid)
             else:
                 blobs = await blob_repo.get_orphaned_blobs(
                     user_uuid, limit=batch_size,
