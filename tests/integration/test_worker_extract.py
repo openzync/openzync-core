@@ -319,11 +319,7 @@ class TestExtractBlobText:
 
         async with factory() as db:
             rows = await EpisodeBlobRepository(db).batch_create(
-                user_id=user_id,
-                project_id=project_id,
-                session_id=session_id,
                 episode_id=episode_id,
-                created_by=user_id,
                 blobs=[{
                     "storage_key": "test/note.txt",
                     "file_name": "note.txt",

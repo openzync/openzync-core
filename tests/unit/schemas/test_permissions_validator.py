@@ -102,7 +102,6 @@ class TestApiKeyPermissionsValidator:
         )
         assert req.permissions == ["project:read", "project:write"]
 
-    def test_empty_list_allowed(self) -> None:
-        """Empty permissions → member defaults seeded by the service layer."""
-        req = CreateApiKeyRequest(name="key", permissions=[])
-        assert req.permissions == []
+    def test_empty_list_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            CreateApiKeyRequest(name="key", permissions=[])

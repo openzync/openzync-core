@@ -85,16 +85,17 @@ class TestApiKeyRepository:
             assert key.project_id == PROJECT_ID
 
             # List by org without project_id returns all for the org
-            keys = await repo.list_by_user(ORG_ID)
+            keys = await repo.list_by_user(ORG_ID, include_revoked=False, project_id=PROJECT_ID)
             assert len(keys) >= 1
 
             # List by org + project returns only project-scoped keys
-            project_keys = await repo.list_by_user(ORG_ID, project_id=PROJECT_ID)
+            project_keys = await repo.list_by_user(ORG_ID, include_revoked=False, project_id=PROJECT_ID)
             assert len(project_keys) >= 1
 
             # List by a different project returns empty
             other_keys = await repo.list_by_user(
                 ORG_ID,
+                include_revoked=False,
                 project_id=UUID("00000000-0000-0000-0000-000000000099"),
             )
             assert len(other_keys) == 0

@@ -294,11 +294,7 @@ class TestEpisodeBlobRepository:
             repo = EpisodeBlobRepository(db)
 
             blobs = await repo.batch_create(
-                user_id=chain["user_id"],
-                project_id=PROJECT_ID,
-                session_id=chain["session_id"],
                 episode_id=chain["episode_id"],
-                created_by=chain["user_id"],
                 blobs=self._blob_dicts(chain["episode_id"]),
             )
             assert len(blobs) == 2
@@ -312,11 +308,7 @@ class TestEpisodeBlobRepository:
         async with AsyncSession(engine) as db:
             repo = EpisodeBlobRepository(db)
             result = await repo.batch_create(
-                user_id=uuid4(),
-                project_id=PROJECT_ID,
-                session_id=uuid4(),
                 episode_id=uuid4(),
-                created_by=uuid4(),
                 blobs=[],
             )
             assert result == []
@@ -327,11 +319,7 @@ class TestEpisodeBlobRepository:
             chain = await self._seed_chain(db)
             repo = EpisodeBlobRepository(db)
             await repo.batch_create(
-                user_id=chain["user_id"],
-                project_id=PROJECT_ID,
-                session_id=chain["session_id"],
                 episode_id=chain["episode_id"],
-                created_by=chain["user_id"],
                 blobs=self._blob_dicts(chain["episode_id"]),
             )
 
@@ -347,11 +335,7 @@ class TestEpisodeBlobRepository:
             chain = await self._seed_chain(db)
             repo = EpisodeBlobRepository(db)
             blobs = await repo.batch_create(
-                user_id=chain["user_id"],
-                project_id=PROJECT_ID,
-                session_id=chain["session_id"],
                 episode_id=chain["episode_id"],
-                created_by=chain["user_id"],
                 blobs=self._blob_dicts(chain["episode_id"]),
             )
 
@@ -372,11 +356,7 @@ class TestEpisodeBlobRepository:
             chain = await self._seed_chain(db)
             repo = EpisodeBlobRepository(db)
             blobs = await repo.batch_create(
-                user_id=chain["user_id"],
-                project_id=PROJECT_ID,
-                session_id=chain["session_id"],
                 episode_id=chain["episode_id"],
-                created_by=chain["user_id"],
                 blobs=self._blob_dicts(chain["episode_id"]),
             )
 
@@ -401,11 +381,7 @@ class TestEpisodeBlobRepository:
             chain = await self._seed_chain(db)
             repo = EpisodeBlobRepository(db)
             blobs = await repo.batch_create(
-                user_id=chain["user_id"],
-                project_id=PROJECT_ID,
-                session_id=chain["session_id"],
                 episode_id=chain["episode_id"],
-                created_by=chain["user_id"],
                 blobs=self._blob_dicts(chain["episode_id"]),
             )
 
@@ -420,11 +396,7 @@ class TestEpisodeBlobRepository:
             chain = await self._seed_chain(db)
             repo = EpisodeBlobRepository(db)
             await repo.batch_create(
-                user_id=chain["user_id"],
-                project_id=PROJECT_ID,
-                session_id=chain["session_id"],
                 episode_id=chain["episode_id"],
-                created_by=chain["user_id"],
                 blobs=self._blob_dicts(chain["episode_id"]),
             )
 

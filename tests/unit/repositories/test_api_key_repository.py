@@ -33,7 +33,6 @@ class TestApiKeyRepository:
     def _mock_key(self, **overrides: object) -> MagicMock:
         key = MagicMock()
         key.id = overrides.get("id", self.KEY_ID)
-        key.user_id = overrides.get("user_id", self.ORG_ID)
         key.project_id = overrides.get("project_id", self.PROJECT_ID)
         key.name = overrides.get("name", "Test Key")
         key.lookup_hash = overrides.get("lookup_hash", "abc123")
@@ -46,64 +45,73 @@ class TestApiKeyRepository:
         key.is_revoked = overrides.get("is_revoked", False)
         key.last_used_at = overrides.get("last_used_at")
         key.created_at = overrides.get("created_at")
-        key.created_by = overrides.get("created_by")
+        key.created_by = overrides.get("created_by", self.ORG_ID)
         return key
 
-    # ── list_by_org ────────────────────────────────────────────────────────────
+    # ── list_by_user ────────────────────────────────────────────────────────────
 
-    async def test_list_by_org_returns_all_keys(
+    async def test_list_by_user_returns_project_keys(
         self, repo: ApiKeyRepository, mock_db: AsyncMock
     ) -> None:
-        """list_by_org returns all non-revoked keys for an org."""
+        """list_by_user returns non-revoked keys for a project."""
         keys = [self._mock_key(), self._mock_key(id=uuid4())]
         mock_result = MagicMock()
         mock_result.scalars.return_value.all.return_value = keys
         mock_db.execute.return_value = mock_result
 
-        result = await repo.list_by_user(user_id=self.ORG_ID)
+        result = await repo.list_by_user(
+            user_id=self.ORG_ID, include_revoked=False, project_id=self.PROJECT_ID
+        )
 
         assert list(result) == keys
         mock_db.execute.assert_awaited_once()
 
-    async def test_list_by_org_includes_revoked(
+    async def test_list_by_user_revoked_only(
         self, repo: ApiKeyRepository, mock_db: AsyncMock
     ) -> None:
-        """list_by_org returns revoked keys when include_revoked=True."""
-        keys = [self._mock_key(is_revoked=True), self._mock_key()]
+        """list_by_user with include_revoked=True returns revoked-only keys."""
+        revoked_key = self._mock_key(is_revoked=True)
         mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = keys
+        mock_result.scalars.return_value.all.return_value = [revoked_key]
         mock_db.execute.return_value = mock_result
 
         result = await repo.list_by_user(
-            user_id=self.ORG_ID, include_revoked=True
+            user_id=self.ORG_ID, include_revoked=True, project_id=self.PROJECT_ID
         )
 
-        assert len(result) == 2
+        assert len(result) == 1
+        assert result[0].is_revoked is True
+        statements = [call.args[0] for call in mock_db.execute.await_args_list]
+        compiled = str(statements[0].compile(compile_kwargs={"literal_binds": True}))
+        assert "api_keys.is_revoked = true" in compiled
+        mock_db.execute.assert_awaited_once()
 
-    async def test_list_by_org_filters_by_project(
+    async def test_list_by_user_filters_by_project(
         self, repo: ApiKeyRepository, mock_db: AsyncMock
     ) -> None:
-        """list_by_org filters keys by project_id when provided."""
+        """list_by_user filters keys by required project_id."""
         mock_result = MagicMock()
         mock_result.scalars.return_value.all.return_value = []
         mock_db.execute.return_value = mock_result
 
         result = await repo.list_by_user(
-            user_id=self.ORG_ID, project_id=self.PROJECT_ID
+            user_id=self.ORG_ID, project_id=self.PROJECT_ID, include_revoked=False
         )
 
         assert result == []
         mock_db.execute.assert_awaited_once()
 
-    async def test_list_by_org_empty(
+    async def test_list_by_user_empty(
         self, repo: ApiKeyRepository, mock_db: AsyncMock
     ) -> None:
-        """list_by_org returns empty list when no keys exist."""
+        """list_by_user returns empty list when no keys exist."""
         mock_result = MagicMock()
         mock_result.scalars.return_value.all.return_value = []
         mock_db.execute.return_value = mock_result
 
-        result = await repo.list_by_user(user_id=self.ORG_ID)
+        result = await repo.list_by_user(
+            user_id=self.ORG_ID, include_revoked=False, project_id=self.PROJECT_ID
+        )
 
         assert result == []
 
@@ -133,7 +141,6 @@ class TestApiKeyRepository:
             name="Test Key",
             permissions=["project:read", "project:write"],
             project_id=self.PROJECT_ID,
-            created_by=uuid4(),
         )
 
         assert result is not None

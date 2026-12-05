@@ -86,8 +86,6 @@ class TestBlobStorageService:
                 user_id=self.ORG_ID,
                 project_id=self.PROJECT_ID,
                 episode_id=self.EPISODE_ID,
-                session_id=self.SESSION_ID,
-                created_by=self.USER_ID,
                 uploaded_files=[upload_file],
                 blob_metadatas=[
                     BlobMetadata(blob_id=0, mime_type="application/pdf", file_name="test.pdf"),
@@ -119,8 +117,6 @@ class TestBlobStorageService:
                 user_id=self.ORG_ID,
                 project_id=self.PROJECT_ID,
                 episode_id=self.EPISODE_ID,
-                session_id=self.SESSION_ID,
-                created_by=self.USER_ID,
                 uploaded_files=[],
                 blob_metadatas=metadatas,
                 storage=self._make_storage(),
@@ -138,8 +134,6 @@ class TestBlobStorageService:
                 user_id=self.ORG_ID,
                 project_id=self.PROJECT_ID,
                 episode_id=self.EPISODE_ID,
-                session_id=self.SESSION_ID,
-                created_by=self.USER_ID,
                 uploaded_files=[upload_file],  # only 1 file
                 blob_metadatas=[
                     BlobMetadata(blob_id=3, mime_type="text/plain", file_name="ghost.txt"),
@@ -174,8 +168,6 @@ class TestBlobStorageService:
                     user_id=self.ORG_ID,
                     project_id=self.PROJECT_ID,
                     episode_id=self.EPISODE_ID,
-                    session_id=self.SESSION_ID,
-                    created_by=self.USER_ID,
                     uploaded_files=[upload_file],
                     blob_metadatas=[
                         BlobMetadata(blob_id=0, mime_type="application/pdf", file_name="big.pdf"),
@@ -212,8 +204,6 @@ class TestBlobStorageService:
                     user_id=self.ORG_ID,
                     project_id=self.PROJECT_ID,
                     episode_id=self.EPISODE_ID,
-                    session_id=self.SESSION_ID,
-                    created_by=self.USER_ID,
                     uploaded_files=[upload_file],
                     blob_metadatas=[
                         BlobMetadata(blob_id=0, mime_type="application/pdf", file_name="big.pdf"),
@@ -239,8 +229,6 @@ class TestBlobStorageService:
                 user_id=self.ORG_ID,
                 project_id=self.PROJECT_ID,
                 episode_id=self.EPISODE_ID,
-                session_id=self.SESSION_ID,
-                created_by=self.USER_ID,
                 uploaded_files=[upload_file],
                 blob_metadatas=[
                     BlobMetadata(
@@ -274,8 +262,6 @@ class TestBlobStorageService:
                 user_id=self.ORG_ID,
                 project_id=self.PROJECT_ID,
                 episode_id=self.EPISODE_ID,
-                session_id=self.SESSION_ID,
-                created_by=self.USER_ID,
                 uploaded_files=[upload_file],
                 blob_metadatas=[
                     BlobMetadata(
@@ -303,8 +289,6 @@ class TestBlobStorageService:
                 user_id=self.ORG_ID,
                 project_id=self.PROJECT_ID,
                 episode_id=self.EPISODE_ID,
-                session_id=self.SESSION_ID,
-                created_by=self.USER_ID,
                 uploaded_files=[],
                 blob_metadatas=[],
                 storage=self._make_storage(),
@@ -333,8 +317,6 @@ class TestBlobStorageService:
                 user_id=self.ORG_ID,
                 project_id=self.PROJECT_ID,
                 episode_id=self.EPISODE_ID,
-                session_id=self.SESSION_ID,
-                created_by=self.USER_ID,
                 uploaded_files=[upload_file],
                 blob_metadatas=[
                     BlobMetadata(blob_id=0, mime_type="application/octet-stream", file_name="file.bin"),

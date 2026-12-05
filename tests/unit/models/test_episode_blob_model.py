@@ -15,22 +15,14 @@ class TestEpisodeBlobModel:
     def test_required_fields(self) -> None:
         """Minimal required fields produce a valid instance."""
         blob = EpisodeBlob(
-            user_id=uuid.uuid4(),
-            project_id=uuid.uuid4(),
-            session_id=uuid.uuid4(),
             episode_id=uuid.uuid4(),
-            created_by=uuid.uuid4(),
             storage_key="uploads/abc123.pdf",
             file_name="report.pdf",
             mime_type="application/pdf",
             file_size=1024,
             content_hash="a" * 64,
         )
-        assert blob.user_id is not None
-        assert blob.project_id is not None
-        assert blob.session_id is not None
         assert blob.episode_id is not None
-        assert blob.created_by is not None
         assert blob.storage_key == "uploads/abc123.pdf"
         assert blob.file_name == "report.pdf"
         assert blob.mime_type == "application/pdf"
@@ -49,11 +41,7 @@ class TestEpisodeBlobModel:
     def test_nullable_fields(self) -> None:
         """width, height, extracted_text default to None."""
         blob = EpisodeBlob(
-            user_id=uuid.uuid4(),
-            project_id=uuid.uuid4(),
-            session_id=uuid.uuid4(),
             episode_id=uuid.uuid4(),
-            created_by=uuid.uuid4(),
             storage_key="k",
             file_name="f",
             mime_type="t",
@@ -81,11 +69,7 @@ class TestEpisodeBlobModel:
     def test_repr(self) -> None:
         """repr includes file_name, mime_type, episode_id."""
         blob = EpisodeBlob(
-            user_id=uuid.uuid4(),
-            project_id=uuid.uuid4(),
-            session_id=uuid.uuid4(),
             episode_id=uuid.uuid4(),
-            created_by=uuid.uuid4(),
             storage_key="k",
             file_name="photo.png",
             mime_type="image/png",

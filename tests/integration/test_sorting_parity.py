@@ -1039,7 +1039,7 @@ class TestApiKeysParity:
             for name in self._NAMES:
                 r = await jwt_cli.post(
                     f"/v1/projects/{isolated_project_id}/api-keys",
-                    json={"name": name},
+                    json={"name": name, "permissions": ["project:read"]},
                 )
                 assert r.status_code == 201, r.text
 
