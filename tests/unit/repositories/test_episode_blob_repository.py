@@ -63,11 +63,7 @@ class TestEpisodeBlobRepository:
     ) -> None:
         """batch_create returns empty list when no blobs provided."""
         result = await repo.batch_create(
-            user_id=self.ORG_ID,
-            project_id=self.PROJECT_ID,
-            session_id=self.SESSION_ID,
             episode_id=self.EPISODE_ID,
-            created_by=self.USER_ID,
             blobs=[],
         )
 
@@ -102,11 +98,7 @@ class TestEpisodeBlobRepository:
         mock_db.execute.return_value.fetchall.return_value = [
             MagicMock(_mapping={
                 "id": uuid4(),
-                "user_id": self.ORG_ID,
-                "project_id": self.PROJECT_ID,
-                "session_id": self.SESSION_ID,
                 "episode_id": self.EPISODE_ID,
-                "created_by": self.USER_ID,
                 "storage_backend": "s3",
                 "storage_key": "key-1",
                 "file_name": "img1.jpg",
@@ -122,11 +114,7 @@ class TestEpisodeBlobRepository:
             }),
             MagicMock(_mapping={
                 "id": uuid4(),
-                "user_id": self.ORG_ID,
-                "project_id": self.PROJECT_ID,
-                "session_id": self.SESSION_ID,
                 "episode_id": self.EPISODE_ID,
-                "created_by": self.USER_ID,
                 "storage_backend": "s3",
                 "storage_key": "key-2",
                 "file_name": "img2.jpg",
@@ -143,11 +131,7 @@ class TestEpisodeBlobRepository:
         ]
 
         result = await repo.batch_create(
-            user_id=self.ORG_ID,
-            project_id=self.PROJECT_ID,
-            session_id=self.SESSION_ID,
             episode_id=self.EPISODE_ID,
-            created_by=self.USER_ID,
             blobs=blobs_data,
         )
 

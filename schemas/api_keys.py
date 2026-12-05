@@ -12,29 +12,41 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from core.rbac import ALL_PERMISSIONS
+from core.rbac import PROJECT_PERMISSIONS
 
 
-def _normalize_permissions(v: list[str]) -> list[str]:
-    """Validate, dedupe, and sort a permission list (fail-closed).
+def _normalize_project_permissions(v: list[str]) -> list[str]:
+    """Validate, dedupe, and sort a project-scoped permission list.
+
+    API keys are project-scoped (``api_keys.project_id`` NOT NULL), so
+    only the ``project:*`` subset of the vocabulary is accepted.
 
     Args:
-        v: Raw permission strings from the request/ORM.
+        v: Raw permission strings from the request.
 
     Returns:
-        Deduplicated, sorted permission strings.
+        Deduplicated, sorted project permission strings.
 
     Raises:
-        ValueError: If any string is not in ``ALL_PERMISSIONS``.
+        ValueError: If any string is not in ``PROJECT_PERMISSIONS``.
     """
-    unknown = [p for p in v if p not in ALL_PERMISSIONS]
+    unknown = [p for p in v if p not in PROJECT_PERMISSIONS]
     if unknown:
-        raise ValueError(f"Unknown permissions: {sorted(unknown)}")
+        raise ValueError(
+            f"Unknown permissions: {sorted(unknown)} — API keys only "
+            f"accept project:* permissions."
+        )
     return sorted(set(v))
 
 
 class CreateApiKeyRequest(BaseModel):
-    """Request body for ``POST /v1/projects/{project_id}/api-keys``."""
+    """Request body for ``POST /v1/projects/{project_id}/api-keys``.
+
+    Permissions are project-scoped: only ``project:*`` permissions are
+    accepted, and at least one is required.  The empty-list default
+    seeding (``project:read`` + ``project:write``) was removed —
+    ``permissions`` must now be non-empty; omitted or empty is a 422.
+    """
 
     name: str = Field(
         ...,
@@ -43,21 +55,31 @@ class CreateApiKeyRequest(BaseModel):
         description="Human-readable label for the new API key.",
         examples=["Production Key", "CI/CD Key"],
     )
+    # ⚠️ BREAKING: ``permissions`` is now required with ``min_length=1``.
+    # An omitted field or an empty list is a 422 — the old silent seeding
+    # of ``project:read`` + ``project:write`` is removed (zero-fallback
+    # rule).  Both ``[]`` and omission fail here at the schema boundary;
+    # no DB access is needed for this check.
     permissions: list[str] = Field(
-        default_factory=list,
+        ...,
+        min_length=1,
         description=(
-            "Explicit permission strings using the same vocabulary as "
-            "users. Empty = wildcard via role. Member defaults are seeded "
-            "by the service layer, not here."
+            "Explicit project-scoped permission strings. At least one "
+            "``project:*`` permission is required — omitted or empty is "
+            "a 422 (the service no longer seeds ``project:read`` + "
+            "``project:write`` defaults). Non-project permissions are "
+            "rejected."
         ),
         examples=[["project:read", "project:write"]],
     )
 
+    # ⚠️ BREAKING: API keys now accept project:* permissions only — a
+    # non-project permission is a 422 instead of being silently dropped.
     @field_validator("permissions")
     @classmethod
     def validate_permissions(cls, v: list[str]) -> list[str]:
-        """Reject unknown permission strings; dedupe and sort."""
-        return _normalize_permissions(v)
+        """Reject non-project permission strings; dedupe and sort."""
+        return _normalize_project_permissions(v)
 
 
 class ApiKeyResponse(BaseModel):
@@ -73,10 +95,10 @@ class ApiKeyResponse(BaseModel):
     project_id: UUID = Field(
         ..., description="Project UUID this key is scoped to."
     )
-    created_by: UUID | None = Field(
-        default=None,
-        description="UUID of the user who created this key. "
-        "``None`` for keys created before this field was added.",
+    created_by: UUID = Field(
+        ...,
+        description="UUID of the owning user — the key's RLS owner, tenant "
+        "scope, and request identity.",
     )
     permissions: list[str] = Field(
         ...,
@@ -97,11 +119,16 @@ class ApiKeyResponse(BaseModel):
         description="Full API key string — only populated on creation.",
     )
 
+    # note: stays on the full ALL_PERMISSIONS vocabulary — pre-migration-0050
+    # API-key rows may still carry legacy non-project permissions (the 0050
+    # backfill mapped the legacy `admin` scope to configuration:* / members:*),
+    # so tightening this RESPONSE validator would turn a legacy row into a 500
+    # response-validation error on GET/list.
     @field_validator("permissions")
     @classmethod
     def validate_permissions(cls, v: list[str]) -> list[str]:
         """Reject unknown permission strings; dedupe and sort."""
-        return _normalize_permissions(v)
+        return _normalize_project_permissions(v)
 
     model_config = ConfigDict(from_attributes=True)
 

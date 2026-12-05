@@ -144,35 +144,7 @@ async def test_get_platform_config_success() -> None:
     body = resp.json()
     assert body["stored"]["llm_backend"] == "ollama"
     assert body["stored"]["llm_model"] == "llama3"
-    assert body["system_managed_fields"] == []
     mock_service.get_config.assert_awaited_once_with(USER_ID)
-
-
-@pytest.mark.asyncio
-async def test_get_platform_config_system_managed_fields_always_empty() -> None:
-    """GET /admin/platform-config always returns ``system_managed_fields == []``.
-
-    Graph connection details moved to env (``OZ_FALKORDB_URL`` /
-    ``OZ_SURREALDB_*``) with no per-user override, so there is nothing
-    left to lock — the router hard-overrides the field to ``[]`` even
-    when the service layer reports stale managed fields.
-    """
-    app, _ = _create_app()
-    transport = ASGITransport(app=app)
-
-    mock_service = AsyncMock(spec=PlatformConfigService)
-    mock_service.get_config.return_value = PlatformConfigBase(
-        llm_backend="ollama", llm_base_url="http://localhost:11434"
-    )
-
-    app.dependency_overrides[_get_config_service] = lambda: mock_service
-
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/admin/platform-config")
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["system_managed_fields"] == []
 
 
 # ── PATCH "" ────────────────────────────────────────────────────────────────────
@@ -246,40 +218,6 @@ async def test_update_platform_config_422_invalid_field() -> None:
         )
 
     assert resp.status_code == 422
-
-
-# ── PUT "" ──────────────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_replace_org_config_success() -> None:
-    """PUT /admin/platform-config returns 200 with replaced config."""
-    app, _ = _create_app()
-    transport = ASGITransport(app=app)
-
-    mock_service = AsyncMock(spec=PlatformConfigService)
-    mock_service.update_config.return_value = PlatformConfigBase(
-        llm_backend="anthropic",
-        llm_model="claude-3-opus",
-        llm_api_key="sk-test",
-    )
-
-    app.dependency_overrides[_get_config_service] = lambda: mock_service
-
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.put(
-            "/admin/platform-config",
-            json={
-                "llm_backend": "anthropic",
-                "llm_model": "claude-3-opus",
-                "llm_api_key": "sk-test",
-            },
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["llm_backend"] == "anthropic"
-    assert body["llm_model"] == "claude-3-opus"
 
 
 # ── 401 / 403 auth ─────────────────────────────────────────────────────────────

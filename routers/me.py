@@ -61,7 +61,6 @@ async def get_my_config(
     return UserConfigResponse(
         override=override,
         effective=effective,
-        system_managed_fields=service.get_system_managed_fields(),
     )
 
 
@@ -95,7 +94,6 @@ async def update_my_config(
     return UserConfigResponse(
         override=override,
         effective=effective,
-        system_managed_fields=service.get_system_managed_fields(),
     )
 
 

@@ -57,7 +57,9 @@ class TestApiKeyService:
         mock_key = self._make_mock_key()
         mock_repo.create.return_value = mock_key
 
-        payload = CreateApiKeyRequest(name="CI/CD Key")
+        payload = CreateApiKeyRequest(
+            name="CI/CD Key", permissions=["project:read", "project:write"]
+        )
         api_key, raw_key = await service.create_project_key(
             user_id=self.ORG_ID,
             project_id=self.PROJECT_ID,
@@ -78,14 +80,16 @@ class TestApiKeyService:
         assert call_kwargs["name"] == "CI/CD Key"
         assert call_kwargs["permissions"] == ["project:read", "project:write"]
 
-    async def test_create_project_key_with_default_scopes(self) -> None:
-        """Ensure default scopes are applied when none specified."""
+    async def test_create_project_key_with_explicit_scopes(self) -> None:
+        """Explicit scopes are forwarded to the repository."""
         service, mock_repo = self._make_service()
 
         mock_key = self._make_mock_key()
         mock_repo.create.return_value = mock_key
 
-        payload = CreateApiKeyRequest(name="Default Scopes Key")
+        payload = CreateApiKeyRequest(
+            name="Default Scopes Key", permissions=["project:read", "project:write"]
+        )
         api_key, raw_key = await service.create_project_key(
             user_id=self.ORG_ID,
             project_id=self.PROJECT_ID,
@@ -95,6 +99,10 @@ class TestApiKeyService:
         assert api_key.project_id == self.PROJECT_ID
         assert raw_key.startswith("oz_live_")
 
+        mock_repo.create.assert_awaited_once()
+        call_kwargs = mock_repo.create.call_args.kwargs
+        assert call_kwargs["permissions"] == ["project:read", "project:write"]
+
     async def test_create_project_key_hash_properties(self) -> None:
         """The generated key hash and lookup hash should be set correctly."""
         service, mock_repo = self._make_service()
@@ -102,7 +110,9 @@ class TestApiKeyService:
         mock_key = self._make_mock_key()
         mock_repo.create.return_value = mock_key
 
-        payload = CreateApiKeyRequest(name="Hash Test")
+        payload = CreateApiKeyRequest(
+            name="Hash Test", permissions=["project:read", "project:write"]
+        )
         await service.create_project_key(
             user_id=self.ORG_ID,
             project_id=self.PROJECT_ID,
@@ -124,7 +134,7 @@ class TestApiKeyService:
 
         mock_key1 = self._make_mock_key(id=uuid4(), name="Key 1")
         mock_key2 = self._make_mock_key(id=uuid4(), name="Key 2")
-        mock_repo.list_by_org.return_value = [mock_key1, mock_key2]
+        mock_repo.list_by_user.return_value = [mock_key1, mock_key2]
 
         keys = await service.list_project_keys(
             user_id=self.ORG_ID,
@@ -135,7 +145,7 @@ class TestApiKeyService:
         assert keys[0].name == "Key 1"
         assert keys[1].name == "Key 2"
 
-        mock_repo.list_by_org.assert_awaited_once_with(
+        mock_repo.list_by_user.assert_awaited_once_with(
             user_id=self.ORG_ID,
             project_id=self.PROJECT_ID,
             include_revoked=False,
@@ -145,7 +155,7 @@ class TestApiKeyService:
     async def test_list_project_keys_forwards_sort(self) -> None:
         """An explicit SortSpec is forwarded opaque to the repository."""
         service, mock_repo = self._make_service()
-        mock_repo.list_by_org.return_value = []
+        mock_repo.list_by_user.return_value = []
         spec = SortSpec(sort_by="name", sort_dir="asc")
 
         await service.list_project_keys(
@@ -154,7 +164,7 @@ class TestApiKeyService:
             sort=spec,
         )
 
-        mock_repo.list_by_org.assert_awaited_once_with(
+        mock_repo.list_by_user.assert_awaited_once_with(
             user_id=self.ORG_ID,
             project_id=self.PROJECT_ID,
             include_revoked=False,
@@ -164,7 +174,7 @@ class TestApiKeyService:
     async def test_list_project_keys_empty(self) -> None:
         """List returns empty list when no keys exist for the project."""
         service, mock_repo = self._make_service()
-        mock_repo.list_by_org.return_value = []
+        mock_repo.list_by_user.return_value = []
 
         keys = await service.list_project_keys(
             user_id=self.ORG_ID,
@@ -214,7 +224,7 @@ class TestApiKeyService:
         service, mock_repo = self._make_service()
 
         # Keys for project A
-        mock_repo.list_by_org.return_value = [
+        mock_repo.list_by_user.return_value = [
             self._make_mock_key(id=uuid4(), name="Project A Key"),
         ]
 
@@ -224,12 +234,12 @@ class TestApiKeyService:
         )
 
         assert len(keys_a) == 1
-        first_call_project = mock_repo.list_by_org.call_args.kwargs["project_id"]
+        first_call_project = mock_repo.list_by_user.call_args.kwargs["project_id"]
         assert first_call_project == self.PROJECT_ID
 
         # Keys for project B (empty)
         other_project = UUID("00000000-0000-0000-0000-000000000099")
-        mock_repo.list_by_org.return_value = []
+        mock_repo.list_by_user.return_value = []
 
         keys_b = await service.list_project_keys(
             user_id=self.ORG_ID,
@@ -237,7 +247,7 @@ class TestApiKeyService:
         )
 
         assert len(keys_b) == 0
-        second_call_project = mock_repo.list_by_org.call_args.kwargs["project_id"]
+        second_call_project = mock_repo.list_by_user.call_args.kwargs["project_id"]
         assert second_call_project == other_project
 
     # ── Cache invalidation on revoke ──────────────────────────────────────────

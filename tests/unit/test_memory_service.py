@@ -898,8 +898,6 @@ class TestMemoryServiceInfrastructure:
         count, records = await service._process_blobs(
             user_id=self.ORG_ID,
             project_id=self.PROJECT_ID,
-            session_id=uuid4(),
-            created_by=self.USER_ID,
             episodes=[MagicMock(id=uuid4()), MagicMock(id=uuid4())],
             messages=[
                 Message(role="user", content="No blobs here", blobs=[]),

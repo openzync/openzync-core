@@ -28,12 +28,7 @@ GraphSearchType = Literal["hybrid", "bm25", "vector"]
 # single local ONNX model (``core.embeddings``) with no provider routing, so
 # there is nothing left for a Literal to constrain.
 
-# ── System-managed field sets ──────────────────────────────────────────────
-# ⚠️ BREAKING: system-managed field sets removed — graph connection
-# details (falkordb_url, surrealdb_*) live only in .env (``OZ_FALKORDB_URL``
-# / ``OZ_SURREALDB_*`` Settings) with no per-user override, so there is
-# nothing left to lock at the system level. ``system_managed_fields`` in
-# API responses is always ``[]``.
+# System-managed field sets removed — graph connection details live only in .env with no per-user override.
 
 #: Allowed per-episode enrichment toggle keys. Local copy — schemas must
 #: never import from ``core/`` (canonical home is
@@ -664,15 +659,9 @@ class TestPlatformConfigResponse(BaseModel):
 class PlatformConfigResponse(BaseModel):
     """Response for config GET endpoints.
 
-    Returns the raw stored config along with metadata about which
-    fields are managed at the system level.
+    Returns the raw stored config (only explicitly set fields).
     """
 
     stored: PlatformConfigBase = Field(
         description="Raw config stored in the DB — only explicitly set fields.",
-    )
-    system_managed_fields: list[str] = Field(
-        default=[],
-        description="List of field names that are configured at the system level "
-        "and cannot be modified via this API.",
     )

@@ -64,11 +64,25 @@ ALL_PERMISSIONS: frozenset[str] = frozenset(
         "platform:manage",
     }
 )
-"""The full permission vocabulary shared by users and API keys.
+"""The full permission vocabulary for users.
 
 Explicit grants only — role is label-only.  Users carry an explicit
 subset (seeded to MEMBER_DEFAULT_PERMISSIONS (no members:*, no
 platform:*) for new users); an empty set grants nothing.
+
+API keys are restricted to the ``PROJECT_PERMISSIONS`` subset.
+"""
+
+PROJECT_PERMISSIONS: frozenset[str] = frozenset(
+    p for p in ALL_PERMISSIONS if p.startswith("project:")
+)
+"""The project-only permission vocabulary — the entire surface an API key
+may carry.
+
+API keys are project-scoped (``api_keys.project_id`` is NOT NULL, so
+there are no org-wide or user-wide keys); therefore a key can only ever
+hold ``project:*`` permissions.  Derived from :data:`ALL_PERMISSIONS` —
+the single source of truth — so the two vocabularies cannot drift.
 """
 
 MEMBER_DEFAULT_PERMISSIONS: tuple[str, ...] = tuple(

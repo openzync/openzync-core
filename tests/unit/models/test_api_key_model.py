@@ -15,14 +15,14 @@ class TestApiKeyModel:
     def test_required_fields(self) -> None:
         """Minimal required fields produce a valid instance."""
         key = ApiKey(
-            user_id=uuid.uuid4(),
+            created_by=uuid.uuid4(),
             project_id=uuid.uuid4(),
             lookup_hash="abc123",
             key_hash="salted_hash",
             salt="random_salt",
             prefix="oz_live_",
         )
-        assert key.user_id is not None
+        assert key.created_by is not None
         assert key.project_id is not None
         assert key.lookup_hash == "abc123"
         assert key.key_hash == "salted_hash"
@@ -39,16 +39,16 @@ class TestApiKeyModel:
 
     @pytest.mark.unit
     def test_nullable_fields(self) -> None:
-        """created_by, name, last_used_at, expires_at are nullable."""
+        """name, last_used_at, expires_at are nullable; created_by is NOT NULL."""
         key = ApiKey(
-            user_id=uuid.uuid4(),
+            created_by=uuid.uuid4(),
             project_id=uuid.uuid4(),
             lookup_hash="abc",
             key_hash="def",
             salt="salt",
             prefix="oz_live_",
         )
-        assert key.created_by is None
+        assert key.created_by is not None
         assert key.name is None
         assert key.last_used_at is None
         assert key.expires_at is None
@@ -83,7 +83,7 @@ class TestApiKeyModel:
     def test_repr(self) -> None:
         """repr includes id, prefix, and is_revoked."""
         key = ApiKey(
-            user_id=uuid.uuid4(),
+            created_by=uuid.uuid4(),
             project_id=uuid.uuid4(),
             lookup_hash="abc",
             key_hash="def",

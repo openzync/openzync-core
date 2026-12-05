@@ -7,9 +7,9 @@ Tests depend on testcontainers (PostgreSQL + Redis) bootstrapped in
 
     The bootstrap ``POST /admin/organizations`` generates an API key with
     scopes ``['read', 'write', 'admin']`` — **not** ``['admin:write']``.
-    Since ``require_scope("admin:write")`` uses exact-string matching, the
-    PATCH/PUT endpoints (guarded by ``admin:write``) will **not** work with
-    the bootstrap key.  Those tests are exercised indirectly via the core
+    Since ``require_permission("configuration:write")`` uses exact-string matching, the
+    PATCH endpoint (guarded by ``configuration:write``) will **not** work with
+    the bootstrap key.  That path is exercised indirectly via the core
     resolution functions in ``TestResolutionEndToEnd``.
 """
 
@@ -116,33 +116,6 @@ class TestPatchOrgConfig:
         resp = await auth_client.patch(
             "/admin/platform-config",
             json={"llm_backend": "anthropic"},
-        )
-        assert resp.status_code == 403
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# PUT /admin/platform-config — scope-gated tests
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-class TestPutOrgConfig:
-    """Validate that PUT enforces scope requirements."""
-
-    async def test_requires_auth(self, async_client: AsyncClient) -> None:
-        """PUT without auth should return 401."""
-        resp = await async_client.put(
-            "/admin/platform-config",
-            json={"llm_backend": "openai"},
-        )
-        assert resp.status_code == 401
-
-    async def test_requires_admin_write_scope(
-        self, auth_client: AsyncClient
-    ) -> None:
-        """PUT with read/write key (no admin:write) should return 403."""
-        resp = await auth_client.put(
-            "/admin/platform-config",
-            json={"llm_backend": "openai"},
         )
         assert resp.status_code == 403
 

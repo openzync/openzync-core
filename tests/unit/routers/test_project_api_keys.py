@@ -185,7 +185,10 @@ class TestProjectApiKeysRouter:
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
                 f"/v1/projects/{PROJECT_ID}/api-keys",
-                json={"name": "Production Key"},
+                json={
+                    "name": "Production Key",
+                    "permissions": ["project:read", "project:write"],
+                },
             )
 
         assert response.status_code == 201
@@ -232,7 +235,7 @@ class TestProjectApiKeysRouter:
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
                 f"/v1/projects/{PROJECT_ID}/api-keys",
-                json={"name": ""},
+                json={"name": "", "permissions": ["project:read"]},
             )
 
         assert response.status_code == 422

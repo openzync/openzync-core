@@ -179,8 +179,6 @@ class IngestMixin:
                 blob_count, blob_records = await self._process_blobs(
                     user_id=user_id,
                     project_id=project_id,
-                    session_id=session_id,
-                    created_by=created_by,
                     episodes=episodes,
                     messages=messages,
                     uploaded_blobs=uploaded_blobs,

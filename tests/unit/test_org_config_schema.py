@@ -170,10 +170,11 @@ class TestPlatformConfigResponse:
     """Validate the response schema."""
 
     def test_response_contains_stored_config(self) -> None:
-        """Response should include the stored config."""
+        """Response should include the stored config, and no managed-field metadata."""
         stored = PlatformConfigBase(llm_backend="openai", llm_api_key="sk-test")
         resp = PlatformConfigResponse(stored=stored)
         assert resp.stored.llm_backend == "openai"
+        assert "system_managed_fields" not in resp.model_dump()
 
     def test_response_stored_all_none_when_empty(self) -> None:
         """Response with empty stored config should have all-None fields,
