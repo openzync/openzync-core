@@ -16,7 +16,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.dict_merge import deep_merge
-from core.exceptions import NotFoundError, ValidationError
+from core.exceptions import NotFoundError
 from core.platform_config import get_platform_config
 from core.system_config import get_system_config
 from repositories.auth_repository import AuthRepository
@@ -58,18 +58,6 @@ class UserConfigService:
         """
         return await self._user_repo.get_config_override(user_id)
 
-    def get_system_managed_fields(self) -> list[str]:
-        """Return field names locked at the system level.
-
-        ⚠️ BREAKING: always ``[]`` — graph connection details moved to
-        .env (``OZ_FALKORDB_URL`` / ``OZ_SURREALDB_*``) with no per-user
-        override, so there is nothing left to lock.
-
-        Returns:
-            An empty list.
-        """
-        return []
-
     async def update_override(
         self, user_id: UUID, patch: dict[str, Any]
     ) -> dict[str, Any]:
@@ -85,19 +73,7 @@ class UserConfigService:
 
         Returns:
             The updated override dict.
-
-        Raises:
-            ValidationError: If *patch* touches system-managed fields.
         """
-        managed = set(self.get_system_managed_fields())
-        if managed:
-            overridden = managed.intersection(patch)
-            if overridden:
-                raise ValidationError(
-                    "These fields are configured at the system level "
-                    "and cannot be modified: "
-                    f"{', '.join(sorted(overridden))}."
-                )
         return await self._user_repo.merge_config_override(user_id, patch)
 
     async def get_effective_config(self, user_id: UUID) -> dict[str, Any]:

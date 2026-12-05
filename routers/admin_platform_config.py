@@ -133,7 +133,10 @@ async def get_platform_config_defaults() -> UpdatePlatformConfigRequest:
     the user must fill them in.
     """
     if not DEFAULTS_PATH.is_file():
-        raise HTTPException(status_code=500, detail="Defaults configuration file not found")
+        raise HTTPException(
+            status_code=500,
+            detail="Defaults configuration file not found"
+        )
     with DEFAULTS_PATH.open() as f:
         data: dict = yaml.safe_load(f)
     return UpdatePlatformConfigRequest(**data)
@@ -162,7 +165,7 @@ async def get_platform_config(
     response contains unmasked secrets.
     """
     stored = await service.get_config(UUID(user_id))
-    return PlatformConfigResponse(stored=stored, system_managed_fields=[])
+    return PlatformConfigResponse(stored=stored)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -187,36 +190,6 @@ async def update_platform_config(
     will be returned as ``null`` on subsequent reads).  Exception:
     ``graph_backend`` ``null`` persists as disabled (stored ``None``)
     rather than removing the key.
-
-    Requires an API key with ``admin:write`` scope or a JWT dashboard
-    session.
-    """
-    return await service.update_config(UUID(_user_id), body)
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# PUT — Full replace
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-@router.put(
-    "",
-    response_model=PlatformConfigBase,
-)
-@audit_action("config.update", "config", "Configuration updated")
-async def replace_platform_config(
-    body: UpdatePlatformConfigRequest,
-    _user_id: str = Depends(require_permission("configuration:write")),
-    service: PlatformConfigService = Depends(_get_config_service),
-) -> PlatformConfigBase:
-    """Merge-alias for ``PATCH /admin/platform-config`` (kept for API compat).
-
-    Despite the ``PUT`` verb, this does NOT replace the stored config:
-    only fields explicitly provided in the request body are updated and
-    missing keys are preserved (merge, not replace).  Set a field to
-    ``null`` to remove it — except ``graph_backend``, where ``null``
-    persists as disabled (stored ``None``).  Documented as an alias — not a true replace —
-    so callers are never surprised by preserved keys.
 
     Requires an API key with ``admin:write`` scope or a JWT dashboard
     session.
