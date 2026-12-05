@@ -36,6 +36,10 @@ _TRACE_ID = "test-trace-001"
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+class _FakeFileDataError(Exception):
+    """Stand-in for ``fitz.FileDataError`` without requiring PyMuPDF."""
+
+
 @pytest.mark.unit
 class TestExtractPdf:
     """``_extract_pdf`` — PyMuPDF-based PDF text extraction."""
@@ -100,12 +104,10 @@ class TestExtractPdf:
 
     def test_propagates_on_unknown_runtime_error(self) -> None:
         """Unknown RuntimeError from ``fitz.open`` still propagates (retryable)."""
-        import pymupdf as fitz  # same FileDataError class fitz re-exports
-
         from workers.tasks.extract_blob_text import _extract_pdf
 
         mock_fitz = MagicMock()
-        mock_fitz.FileDataError = fitz.FileDataError
+        mock_fitz.FileDataError = _FakeFileDataError
         mock_fitz.open.side_effect = RuntimeError("Corrupt PDF")
         with (
             patch.dict("sys.modules", {"fitz": mock_fitz}),
@@ -115,13 +117,11 @@ class TestExtractPdf:
 
     def test_returns_none_on_file_data_error(self) -> None:
         """Typed ``fitz.FileDataError`` at open is a permanent failure → None."""
-        import pymupdf as fitz  # same FileDataError class fitz re-exports
-
         from workers.tasks.extract_blob_text import _extract_pdf
 
         mock_fitz = MagicMock()
-        mock_fitz.FileDataError = fitz.FileDataError
-        mock_fitz.open.side_effect = fitz.FileDataError(
+        mock_fitz.FileDataError = _FakeFileDataError
+        mock_fitz.open.side_effect = _FakeFileDataError(
             "cannot open broken document"
         )
         with patch.dict("sys.modules", {"fitz": mock_fitz}):
@@ -131,12 +131,10 @@ class TestExtractPdf:
 
     def test_returns_none_when_oversized_bytes(self) -> None:
         """Input larger than ``_PDF_MAX_BYTES`` returns None without opening."""
-        import pymupdf as fitz  # same FileDataError class fitz re-exports
-
         from workers.tasks.extract_blob_text import _PDF_MAX_BYTES, _extract_pdf
 
         mock_fitz = MagicMock()
-        mock_fitz.FileDataError = fitz.FileDataError
+        mock_fitz.FileDataError = _FakeFileDataError
         with patch.dict("sys.modules", {"fitz": mock_fitz}):
             result = _extract_pdf(b"x" * (_PDF_MAX_BYTES + 1))
 

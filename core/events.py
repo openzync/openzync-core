@@ -45,8 +45,9 @@ class EventType(str):
     GRAPH_ENTITY_UPDATED: ClassVar[str] = "graph.entity.updated"
     GRAPH_EDGE_CREATED: ClassVar[str] = "graph.edge.created"
     FACT_EXTRACTED: ClassVar[str] = "fact.extracted"
-    # Reserved/unwired pending a fact delete API — deliberately absent
-    # from EVENT_REGISTRY until a hard-delete path exists to emit it.
+    # Reserved/unwired pending a fact delete API — listed in
+    # RESERVED_EVENT_TYPES below and deliberately absent from
+    # EVENT_REGISTRY until a hard-delete path exists to emit it.
     FACT_DELETED: ClassVar[str] = "fact.deleted"
     FACT_SUPERSEDED: ClassVar[str] = "fact.superseded"
     FACT_RETRACTED: ClassVar[str] = "fact.retracted"
@@ -54,6 +55,16 @@ class EventType(str):
     CLASSIFICATION_CREATED: ClassVar[str] = "classification.created"
     EXTRACTION_CREATED: ClassVar[str] = "extraction.created"
     USER_CREATED: ClassVar[str] = "user.created"
+
+
+RESERVED_EVENT_TYPES: frozenset[str] = frozenset({EventType.FACT_DELETED})
+"""Event types with a constant but no ``EVENT_REGISTRY`` entry.
+
+Single source of truth for constants deliberately excluded from the
+registry (reserved pending the feature that will emit them).  Registry
+consumers must not surface these; tests subtract this set from the
+``EventType`` constants when asserting registry completeness.
+"""
 
 
 # ── Event metadata ──────────────────────────────────────────────────────────────
