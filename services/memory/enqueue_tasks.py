@@ -90,7 +90,11 @@ class EnqueueTasksMixin:
             env = get_settings().ENVIRONMENT
             qname_high = get_queue_name(env, "high")
             qname_low = get_queue_name(env, "low")
-            await asyncio.gather(
+            # return_exceptions: one episode's fan-out failure must not
+            # suppress the per-episode completed events (or the enqueue
+            # outcome) of the episodes that succeeded. The first failure
+            # is re-raised below, preserving the degraded-ingest path.
+            results = await asyncio.gather(
                 *(
                     self._enqueue_one_episode(
                         arq_pool,
@@ -107,8 +111,31 @@ class EnqueueTasksMixin:
                         enrichment_gate,
                     )
                     for episode in episodes
-                )
+                ),
+                return_exceptions=True,
             )
+
+            # Per-episode completion events for episodes whose fan-out
+            # actually succeeded — sequential, keeping the request
+            # session single-threaded (emit lookups share it).
+            if self._webhook_service:
+                for episode, result in zip(episodes, results, strict=True):
+                    if isinstance(result, BaseException):
+                        continue
+                    await self._webhook_service.emit(
+                        user_id=UUID(user_id),
+                        event_type=EventType.INGEST_EPISODE_COMPLETED,
+                        payload={
+                            "episode_id": str(episode["id"]),
+                            "session_id": session_id,
+                            "project_id": project_id,
+                            "job_id": job_id,
+                        },
+                    )
+
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
             logger.info(
                 "memory.arq_tasks_enqueued",

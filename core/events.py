@@ -45,6 +45,8 @@ class EventType(str):
     GRAPH_ENTITY_UPDATED: ClassVar[str] = "graph.entity.updated"
     GRAPH_EDGE_CREATED: ClassVar[str] = "graph.edge.created"
     FACT_EXTRACTED: ClassVar[str] = "fact.extracted"
+    # Reserved/unwired pending a fact delete API — deliberately absent
+    # from EVENT_REGISTRY until a hard-delete path exists to emit it.
     FACT_DELETED: ClassVar[str] = "fact.deleted"
     FACT_SUPERSEDED: ClassVar[str] = "fact.superseded"
     FACT_RETRACTED: ClassVar[str] = "fact.retracted"
@@ -78,7 +80,6 @@ EVENT_REGISTRY: list[EventMeta] = [
     EventMeta(EventType.GRAPH_ENTITY_UPDATED, "Graph Entity Updated", "Graph", "Fired when a graph entity is updated"),
     EventMeta(EventType.GRAPH_EDGE_CREATED, "Graph Edge Created", "Graph", "Fired when a relationship edge is created between entities"),
     EventMeta(EventType.FACT_EXTRACTED, "Fact Extracted", "Fact", "Fired when a fact (triple) is extracted"),
-    EventMeta(EventType.FACT_DELETED, "Fact Deleted", "Fact", "Fired when a fact is deleted"),
     EventMeta(EventType.FACT_SUPERSEDED, "Fact Superseded", "Fact", "Fired when a conflicting newer fact invalidates an existing active fact (valid_to set)"),
     EventMeta(EventType.FACT_RETRACTED, "Fact Retracted", "Fact", "Fired when a fact is manually retracted"),
     EventMeta(EventType.FACT_INVALIDATED, "Fact Invalidated", "Fact", "Fired when an LLM-driven invalidation retires an active fact"),

@@ -112,7 +112,7 @@ class DataSource(Enum):
     """Aggregate classification labels (top intents / emotions) for a user."""
 
     CUSTOM_INSTRUCTIONS = "org.custom_instructions"
-    """Custom instructions for the prompt's scope (currently used by user_summary)."""
+    """Custom instructions for the prompt's scope (extraction unless user_summary)."""
 
     EPISODE_METADATA = "episode.metadata"
     """The ``metadata`` JSONB of the current episode being enriched."""
@@ -718,13 +718,19 @@ async def _fetch_user_classifications(
 async def _fetch_custom_instructions(
     db: AsyncSession,
     user_id: UUID,
+    prompt_type: str | None = None,
     **_: Any,
 ) -> dict[str, Any]:
-    """Fetch custom instructions for the user.
+    """Fetch custom instructions for the prompt's scope.
 
-    For ``user_summary`` scope, also accepts a ``user_id`` for per-user
-    custom instructions.  Returns ``{"custom_instructions": "<text>"}``
-    or empty string if none found.
+    Scope is selected by ``prompt_type``, never by ``user_id`` presence:
+    ``"user_summary"`` reads the ``user_summary`` rows, anything else
+    (including the default ``None`` for direct provider calls, e.g.
+    ``enrich_episode``) reads the ``extraction`` rows.
+    ``render_prompt`` threads ``prompt_type`` through dispatch.
+
+    Returns ``{"custom_instructions": "<text>"}`` or empty string if
+    none found.
     """
     from repositories.custom_instruction_repository import (  # noqa: PLC0415 — lazy import
         CustomInstructionRepository,
@@ -733,8 +739,7 @@ async def _fetch_custom_instructions(
     repo = CustomInstructionRepository(db)
     raw = await repo.get_by_scope(
         user_id=user_id,
-        # user_summary is keyed by user_id; other scopes use "extraction".
-        scope="user_summary" if user_id is not None else "extraction",
+        scope="user_summary" if prompt_type == "user_summary" else "extraction",
     )
     if raw:
         from services.custom_instruction_service import (  # noqa: PLC0415 — lazy import
@@ -902,6 +907,7 @@ async def render_prompt(
                         project_id=resolved_project_id,
                         graph_backend=graph_backend,
                         db_session_factory=db_session_factory,
+                        prompt_type=prompt_type,
                     )
 
                     # Provider returns dict[str, Any] — merge into context,

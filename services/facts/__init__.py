@@ -84,6 +84,7 @@ class FactInvalidationService(
         self._graph_sync = graph_sync
         self._pending_effects: list[Any] = []
         self._events_attached = False
+        self._savepoint_snapshots: dict[Any, int] = {}
 
 
 __all__ = [

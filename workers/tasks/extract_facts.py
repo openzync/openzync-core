@@ -425,16 +425,24 @@ async def process_facts_output(
         # same transaction; identical-content facts are skipped so ARQ retries
         # are idempotent.  Enrichment bit handling below is unchanged —
         # supersession is a side effect, not episode state.
+        from repositories.webhook_repository import WebhookRepository
         from services.cache_service import CacheService
         from services.fact_invalidation_service import (
             PURGE_ONLY_CACHE_TTL,
             FactInvalidationService,
         )
         from services.graph_edge_sync_service import GraphEdgeSyncService
+        from services.webhook_service import WebhookService
 
         invalidation = FactInvalidationService(
             db=db,
             fact_repo=fact_repo,
+            # Supersessions from the enrichment worker must emit
+            # FACT_SUPERSEDED post-commit exactly like the API path;
+            # without a webhook service the queued effects are dropped.
+            # ``_make_webhook_effect`` rebuilds it on a fresh
+            # tenant-bound session at commit time.
+            webhook_service=WebhookService(repo=WebhookRepository(db)),
             cache_service=(
                 CacheService(arq_redis, default_ttl=PURGE_ONLY_CACHE_TTL)
                 if arq_redis is not None

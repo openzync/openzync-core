@@ -9,7 +9,7 @@ standalone ``extract_entities`` ARQ task was retired in favour of
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +26,50 @@ from workers.tasks.base import ENRICHMENT_ENTITIES
 logger = structlog.get_logger()
 
 
+class EntityNameMap(dict[str, str]):
+    """Entity name → id map returned by :func:`process_entities_output`.
+
+    Behaves exactly like the plain ``dict[str, str]`` callers have
+    always received; the extra attributes carry the per-entity upsert
+    actions (``created``/``updated``, from
+    :meth:`EntityRepository.upsert_entity`) and the edges materialised
+    in this run, so ``enrich_episode`` can emit graph webhooks without
+    a second graph round-trip.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.entity_events: list[dict[str, Any]] = []
+        self.edge_events: list[dict[str, Any]] = []
+
+
+def _record_entity_event(
+    name_map: EntityNameMap, node: dict, seen_ids: set[str]
+) -> None:
+    """Record a created/updated entity event from an upserted node, once.
+
+    Args:
+        name_map: Result map collecting events for the caller.
+        node: Entity dict returned by ``upsert_entity`` (carries ``action``).
+        seen_ids: Entity ids already recorded in this run.
+    """
+    action = node.get("action") if isinstance(node, dict) else None
+    entity_id = str(node.get("id") or "") if isinstance(node, dict) else ""
+    if action not in ("created", "updated"):
+        return
+    if not entity_id or entity_id in seen_ids:
+        return
+    seen_ids.add(entity_id)
+    name_map.entity_events.append(
+        {
+            "entity_id": entity_id,
+            "name": str(node.get("name") or ""),
+            "type": str(node.get("type") or node.get("entity_type") or ""),
+            "action": action,
+        }
+    )
+
+
 # ── Shared post-processing (exported for combined worker) ──────────────────
 
 
@@ -39,7 +83,7 @@ async def process_entities_output(
     project_id: str,
     parsed: EntityExtractionOutput,
     entity_types: list[str],
-) -> dict[str, str]:
+) -> EntityNameMap:
     """Process and persist entity extraction output from LLM.
 
     Filters pronouns, validates entity types, upserts entities and
@@ -59,8 +103,9 @@ async def process_entities_output(
         entity_types: List of allowed entity type strings from platform config.
 
     Returns:
-        A dict mapping entity names to their UUID strings, for use by
-        downstream fact processing.
+        An :class:`EntityNameMap` — a dict mapping entity names to
+        their UUID strings (for downstream fact processing) that also
+        carries ``entity_events``/``edge_events`` for webhook emission.
 
     Raises:
         Various DB/graph errors on persistence failure.
@@ -206,6 +251,9 @@ async def process_entities_output(
 
     # ── 3. Upsert entities to graph ────────────────────────────────────
     name_to_node: dict[str, dict] = {}
+    result_map = EntityNameMap()
+    seen_entity_ids: set[str] = set()
+    seen_edge_ids: set[str] = set()
 
     # ── Failure counters for enrichment-bit gating ─────────────────────
     # Note: entity failures now raise GraphBackendUnavailableError and trigger
@@ -230,7 +278,7 @@ async def process_entities_output(
 
         summary = (
             f"{normalized_name} ({entity_type}) — "
-            f"mentioned as: {', '.join(set(mentions))}"
+            f"mentioned as: {', '.join(sorted(set(mentions)))}"
             if mentions
             else f"{normalized_name} ({entity_type})"
         )
@@ -242,6 +290,7 @@ async def process_entities_output(
             entity_type=entity_type,
             summary=summary,
         )
+        _record_entity_event(result_map, node, seen_entity_ids)
         name_to_node[normalized_name] = node
         # Also key by original name as fallback for callers
         # that might use the raw LLM output
@@ -273,6 +322,7 @@ async def process_entities_output(
                         f"{subject} {predicate} {obj}"
                     ),
                 )
+                _record_entity_event(result_map, fallback_node, seen_entity_ids)
                 name_to_node[name] = fallback_node
                 logger.info(
                     "entity_extraction.relationship_entity_recovered",
@@ -291,6 +341,29 @@ async def process_entities_output(
             )
             if result is None:
                 relationship_failure_count += 1
+            elif (
+                isinstance(result, dict)
+                and result.get("id")
+                and result.get("created") is True
+            ):
+                # Only genuinely new edges emit: the repository pre-checks
+                # existence (backends MERGE and return existing edge ids on
+                # re-mention). The seen-set still dedupes duplicate LLM
+                # relationships within this run.
+                edge_id = str(result["id"])
+                if edge_id not in seen_edge_ids:
+                    seen_edge_ids.add(edge_id)
+                    result_map.edge_events.append(
+                        {
+                            "edge_id": edge_id,
+                            "subject": subject,
+                            "predicate": predicate,
+                            "object": obj,
+                            "source_id": str(result.get("source_id") or ""),
+                            "target_id": str(result.get("target_id") or ""),
+                            "type": str(result.get("type") or predicate),
+                        }
+                    )
         else:
             relationship_skip_count += 1
             logger.warning(
@@ -331,6 +404,7 @@ async def process_entities_output(
         relationship_skip_count=relationship_skip_count,
     )
 
-    return {name: node["id"] for name, node in name_to_node.items()}
+    result_map.update({name: node["id"] for name, node in name_to_node.items()})
+    return result_map
 
 

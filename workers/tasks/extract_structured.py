@@ -177,7 +177,7 @@ async def process_structured_output(
     parsed: dict[str, Any],
     schemas: list[dict],
     episode_repo: EpisodeRepository | None = None,
-) -> None:
+) -> list[dict[str, Any]]:
     """Validate and persist structured extraction output from LLM.
 
     Validates extracted data against org-defined JSON schemas and
@@ -199,9 +199,16 @@ async def process_structured_output(
         episode_repo: Optional episode repository for setting enrichment bits.
             If None, bits are not set (caller manages this).
 
+    Returns:
+        One ``{extraction_id, schema_id, schema_name}`` dict per row this
+        call actually inserted (the ``ON CONFLICT DO UPDATE`` upsert
+        reports ``xmax = 0`` only for freshly inserted tuples), so
+        callers can emit per-row events for created rows only.
+
     Raises:
         Various DB errors on persistence failure.
     """
+    created_rows: list[dict[str, Any]] = []
     if parsed:
         schema_map: dict[str, dict[str, Any]] = {s["name"]: s for s in schemas}
 
@@ -260,7 +267,7 @@ async def process_structured_output(
                 )
                 continue
 
-            await db.execute(
+            insert_result = await db.execute(
                 text("""
                     INSERT INTO structured_extractions
                         (user_id, project_id, session_id, episode_id,
@@ -272,6 +279,7 @@ async def process_structured_output(
                     ON CONFLICT (episode_id, schema_id)
                     DO UPDATE SET data = CAST(:data AS jsonb),
                                   updated_at = now()
+                    RETURNING id, (xmax = 0) AS inserted
                 """),
                 {
                     "user_id": uuid.UUID(user_id),
@@ -283,6 +291,21 @@ async def process_structured_output(
                 },
             )
             inserted_count += 1
+
+            # xmax = 0 only for a freshly inserted tuple; the DO UPDATE
+            # path rewrites an existing row (xmax != 0) and created
+            # nothing this run. The isinstance guard keeps result doubles
+            # (non-int rowcount) out of the RETURNING read.
+            if isinstance(insert_result.rowcount, int) and insert_result.rowcount > 0:
+                row = insert_result.fetchone()
+                if row is not None and len(row) > 1 and row[1]:
+                    created_rows.append(
+                        {
+                            "extraction_id": str(row[0]),
+                            "schema_id": str(schema_info["id"]),
+                            "schema_name": schema_name,
+                        }
+                    )
 
         logger.info(
             "structured_extraction.inserted",
@@ -304,3 +327,4 @@ async def process_structured_output(
         )
 
     await db.flush()
+    return created_rows

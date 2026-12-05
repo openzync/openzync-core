@@ -88,6 +88,7 @@ class PostCommitEffectsMixin:
     _graph_sync: Any
     _pending_effects: list
     _events_attached: bool
+    _savepoint_snapshots: dict[Any, int]
 
     def _queue_post_commit_effect(self, effect: Callable[[], Awaitable[None]]) -> None:
         """Queue an async effect to run only after the caller commits.
@@ -178,6 +179,13 @@ class PostCommitEffectsMixin:
                     event_type=event_type,
                     payload=payload,
                 )
+                if fresh is not None:
+                    # ``emit`` may backfill a NULL signing secret via a
+                    # flush-only repo write — commit so the backfill
+                    # persists instead of rolling back when the fresh
+                    # session closes uncommitted. This session performs
+                    # no other writes.
+                    await fresh.commit()
             finally:
                 if fresh is not None:
                     await fresh.close()
@@ -236,7 +244,7 @@ class PostCommitEffectsMixin:
 
         return _effect
     def _attach_post_commit_events(self) -> None:
-        """Attach ``after_commit``/``after_rollback`` hooks to the session.
+        """Attach commit/rollback hooks to the session.
 
         Idempotent per service instance.  Listeners stay attached for the
         session's lifetime (per-request / per-task here) and no-op when
@@ -246,20 +254,97 @@ class PostCommitEffectsMixin:
         """
         if self._events_attached:
             return
+        if getattr(self, "_savepoint_snapshots", None) is None:
+            self._savepoint_snapshots = {}
         event.listen(self._db.sync_session, "after_commit", self._on_after_commit)
         event.listen(self._db.sync_session, "after_rollback", self._on_after_rollback)
+        event.listen(
+            self._db.sync_session,
+            "after_transaction_create",
+            self._on_after_transaction_create,
+        )
+        event.listen(
+            self._db.sync_session,
+            "after_soft_rollback",
+            self._on_after_soft_rollback,
+        )
         self._events_attached = True
 
-    def _on_after_commit(self, _session: Session) -> None:
-        """Sync event hook — schedule queued effects once the txn commits.
+    @staticmethod
+    def _current_transaction(session: Session) -> Any:
+        """Return the session's current transaction, or ``None``.
 
-        Runs inside ``await db.commit()`` where the event loop is active,
-        so the queued async work is dispatched as a task rather than
-        awaited here.  Failures inside that task are logged loudly — the
+        ``Session.get_transaction()`` (SQLAlchemy 2.1) returns the
+        transaction ``after_commit``/``after_rollback`` is firing for:
+        on a savepoint release/rollback it is the still-active OUTER
+        transaction; on the outermost commit/rollback it is the ending
+        transaction (no longer active).  Doubles without the method (or
+        sessions outside any transaction) yield ``None`` and are treated
+        as outermost — the direct-hook test doubles rely on that.
+        """
+        get_transaction = getattr(session, "get_transaction", None)
+        if not callable(get_transaction):
+            return None
+        try:
+            return get_transaction()
+        except Exception:
+            return None
+
+    def _on_after_transaction_create(
+        self, _session: Session, transaction: Any
+    ) -> None:
+        """Snapshot the queue length when a savepoint (nested txn) opens.
+
+        A later rollback of that savepoint truncates the queue back to
+        this length, dropping only the effects queued inside it — work
+        from earlier savepoints in the same outer transaction survives.
+        """
+        if getattr(transaction, "parent", None) is not None:
+            self._savepoint_snapshots[transaction] = len(self._pending_effects)
+
+    def _on_after_soft_rollback(
+        self, _session: Session, previous_transaction: Any
+    ) -> None:
+        """Drop precisely the rolled-back scope's queued effects.
+
+        Fires for nested rollbacks (truncate to the savepoint snapshot)
+        and for outermost rollbacks (clear everything).  Residual:
+        snapshots for savepoints that RELEASED successfully are only
+        reaped at the outermost commit/rollback — bounded by the
+        per-request/per-task session lifetime.
+        """
+        if getattr(previous_transaction, "parent", None) is None:
+            self._pending_effects = []
+            self._savepoint_snapshots.clear()
+            return
+        snapshot = self._savepoint_snapshots.pop(previous_transaction, None)
+        if snapshot is not None:
+            del self._pending_effects[snapshot:]
+
+    def _on_after_commit(self, _session: Session) -> None:
+        """Sync event hook — schedule queued effects at the OUTERMOST commit.
+
+        ``after_commit`` also fires when a savepoint RELEASES (nested
+        commit); draining then would emit webhooks/metrics for work the
+        still-open outer transaction may yet roll back (phantom emits,
+        duplicates on retry).  Guard: drain only when the current
+        transaction is not a still-active outer transaction — verified
+        against SQLAlchemy 2.1.9's event ordering (savepoint release:
+        outer txn still active; root commit: txn inactive).  Runs inside
+        ``await db.commit()`` where the event loop is active, so the
+        queued async work is dispatched as a task rather than awaited
+        here.  Failures inside that task are logged loudly — the
         transaction is already committed, so there is nothing left to
         roll back.  No-op when nothing is queued.
         """
+        txn = self._current_transaction(_session)
+        if txn is not None and (
+            getattr(txn, "parent", None) is not None
+            or getattr(txn, "is_active", False)
+        ):
+            return
         pending, self._pending_effects = self._pending_effects, []
+        self._savepoint_snapshots.clear()
         if not pending:
             return
         try:
@@ -273,8 +358,19 @@ class PostCommitEffectsMixin:
         loop.create_task(self._run_pending_effects(pending))
 
     def _on_after_rollback(self, _session: Session) -> None:
-        """Sync event hook — drop queued effects, the txn was rolled back."""
+        """Sync hook — drop queued effects when the OUTERMOST txn rolls back.
+
+        A savepoint rollback also fires ``after_rollback`` (with the
+        outer transaction still active); clearing there would drop
+        effects from earlier savepoints of the same outer transaction.
+        Nested scopes are truncated precisely by
+        ``_on_after_soft_rollback`` instead.
+        """
+        txn = self._current_transaction(_session)
+        if txn is not None and getattr(txn, "is_active", False):
+            return
         self._pending_effects = []
+        self._savepoint_snapshots.clear()
 
     async def _run_pending_effects(
         self, pending: list[Callable[[], Awaitable[None]]]

@@ -14,7 +14,7 @@ Bitmask:
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 from sqlalchemy import select
@@ -125,6 +125,74 @@ async def _resolve_existing_fact_refs(
             )
         ref_to_fact[f"E{index}"] = fact_row
     return ref_to_fact
+
+
+async def _emit_enrichment_webhooks(
+    session_factory: Any,
+    caller_session: Any,
+    user_id: str,
+    episode_id: str,
+    events: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """Emit collected enrichment webhooks on a fresh tenant-bound session.
+
+    Mirrors ``PostCommitEffectsMixin._make_webhook_effect``: the endpoint
+    lookup inside ``WebhookService.emit`` is RLS-scoped, so the fresh
+    session (same bind, from the worker's session factory) is bound to
+    the emitting user via ``rls.init_context`` before emitting —
+    otherwise the lookup silently matches zero rows.  ``emit`` itself
+    never raises (existing contract); fan-out failures are logged and
+    counted inside it.
+
+    The WHOLE wrapper (session checkout, RLS bind, UUID parse, commit)
+    is guarded: those steps sit outside ``emit``'s never-raises
+    contract, and a failure there must never fail/retry the task — the
+    enrichment rows are already committed, and a retry would re-enter
+    as already-done and silently lose the events.  Failures are logged
+    loudly with episode/user context and swallowed (best-effort
+    post-commit fan-out, same contract as ``emit``).
+
+    Args:
+        session_factory: Worker session factory for a fresh session.
+        caller_session: The task's own session, already committed. The
+            fan-out commit below applies only to a session this wrapper
+            opened itself — production ``async_sessionmaker`` factories
+            always return a fresh session, so the identity guard is
+            inert in deployment and only keeps a singleton factory's
+            transaction boundary caller-owned.
+        user_id: Tenant scope (webhook recipients).
+        episode_id: Episode being enriched (failure log context).
+        events: ``(event_type, payload)`` pairs collected during the run,
+            one per created row, in section order.
+    """
+    try:
+        from core import rls  # noqa: PLC0415 — lazy import
+        from repositories.webhook_repository import (  # noqa: PLC0415
+            WebhookRepository,
+        )
+        from services.webhook_service import WebhookService  # noqa: PLC0415
+
+        target_user_id = uuid.UUID(user_id)
+        async with session_factory() as fresh:
+            await rls.init_context(fresh, str(user_id))
+            service = WebhookService(repo=WebhookRepository(fresh))
+            for event_type, payload in events:
+                await service.emit(
+                    user_id=target_user_id,
+                    event_type=event_type,
+                    payload=payload,
+                )
+            # ``emit`` may backfill a NULL signing secret via a
+            # flush-only repo write — commit so it persists instead of
+            # rolling back when the fresh session closes uncommitted.
+            if fresh is not caller_session:
+                await fresh.commit()
+    except Exception:
+        logger.exception(
+            "enrich_episode.webhook_emit_failed",
+            episode_id=episode_id,
+            user_id=str(user_id),
+        )
 
 
 @with_task_metrics
@@ -649,11 +717,23 @@ async def enrich_episode(
             errors: list[str] = []
             set_bits = 0
 
+            # ── Webhook emits collected per section ─────────────────────
+            # One (event_type, payload) per row actually created in THIS
+            # run, appended only after that section's savepoint releases
+            # and fired after the outer commit (below) — mid-transaction
+            # emits would claim events for work a rollback can still
+            # undo. Sections skipped by an already-set bit (idempotent
+            # retry) collect nothing.
+            from core.events import EventType
+
+            pending_events: list[tuple[str, dict[str, Any]]] = []
+            episode_session_id = str(episode.session_id)
+
             # ── SECTION 1: Classification (bit 4) ────────────────────────
             if not (episode.enrichment_status & ENRICHMENT_CLASSIFICATION):
                 try:
                     async with db.begin_nested():
-                        await process_classification_output(
+                        classification_created = await process_classification_output(
                             db=db,
                             user_id=user_id,
                             episode_id=episode_id,
@@ -663,6 +743,30 @@ async def enrich_episode(
                             episode_repo=episode_repo,
                         )
                     set_bits |= ENRICHMENT_CLASSIFICATION
+                    if isinstance(classification_created, dict) and (
+                        classification_created.get("classification_id")
+                    ):
+                        pending_events.append(
+                            (
+                                EventType.CLASSIFICATION_CREATED,
+                                {
+                                    "classification_id": classification_created.get(
+                                        "classification_id"
+                                    ),
+                                    "intent": classification_created.get("intent"),
+                                    "emotion": classification_created.get("emotion"),
+                                    "valence": classification_created.get("valence"),
+                                    "arousal": classification_created.get("arousal"),
+                                    "confidence": classification_created.get(
+                                        "confidence"
+                                    ),
+                                    "episode_id": episode_id,
+                                    "session_id": episode_session_id,
+                                    "project_id": project_id,
+                                    "user_id": user_id,
+                                },
+                            )
+                        )
                     log.info("enrich_episode.classification_done")
                 except Exception:
                     log.exception("enrich_episode.classification_failed")
@@ -671,6 +775,7 @@ async def enrich_episode(
                 set_bits |= ENRICHMENT_CLASSIFICATION
 
             # ── SECTION 2: Entities (bit 0) ──────────────────────────────
+            entity_name_map: Any = {}
             if not (episode.enrichment_status & ENRICHMENT_ENTITIES):
                 try:
                     async with db.begin_nested():
@@ -709,6 +814,52 @@ async def enrich_episode(
                                 entity_count=len(parsed.entities),
                             )
                     set_bits |= ENRICHMENT_ENTITIES
+                    # EntityNameMap carries created/updated actions + the
+                    # edges materialised this run (plain dicts from older
+                    # doubles carry neither — getattr yields no events).
+                    for entity_event in getattr(entity_name_map, "entity_events", []):
+                        if not isinstance(entity_event, dict):
+                            continue
+                        action = entity_event.get("action")
+                        if action not in ("created", "updated"):
+                            continue
+                        pending_events.append(
+                            (
+                                EventType.GRAPH_ENTITY_CREATED
+                                if action == "created"
+                                else EventType.GRAPH_ENTITY_UPDATED,
+                                {
+                                    "entity_id": entity_event.get("entity_id"),
+                                    "name": entity_event.get("name"),
+                                    "type": entity_event.get("type"),
+                                    "episode_id": episode_id,
+                                    "session_id": episode_session_id,
+                                    "project_id": project_id,
+                                    "user_id": user_id,
+                                },
+                            )
+                        )
+                    for edge_event in getattr(entity_name_map, "edge_events", []):
+                        if not isinstance(edge_event, dict):
+                            continue
+                        pending_events.append(
+                            (
+                                EventType.GRAPH_EDGE_CREATED,
+                                {
+                                    "edge_id": edge_event.get("edge_id"),
+                                    "subject": edge_event.get("subject"),
+                                    "predicate": edge_event.get("predicate"),
+                                    "object": edge_event.get("object"),
+                                    "type": edge_event.get("type"),
+                                    "source_id": edge_event.get("source_id"),
+                                    "target_id": edge_event.get("target_id"),
+                                    "episode_id": episode_id,
+                                    "session_id": episode_session_id,
+                                    "project_id": project_id,
+                                    "user_id": user_id,
+                                },
+                            )
+                        )
                     log.info("enrich_episode.entities_done")
                 except Exception:
                     log.exception("enrich_episode.entities_failed")
@@ -759,6 +910,9 @@ async def enrich_episode(
                             else []
                         )
                         if invalidation_enabled and invalidations:
+                            from repositories.webhook_repository import (
+                                WebhookRepository,
+                            )
                             from services.cache_service import CacheService
                             from services.fact_invalidation_service import (
                                 PURGE_ONLY_CACHE_TTL,
@@ -767,6 +921,7 @@ async def enrich_episode(
                             from services.graph_edge_sync_service import (
                                 GraphEdgeSyncService,
                             )
+                            from services.webhook_service import WebhookService
 
                             ref_to_fact = await _resolve_existing_fact_refs(
                                 db, existing_facts
@@ -782,6 +937,13 @@ async def enrich_episode(
                             invalidation_svc = FactInvalidationService(
                                 db=db,
                                 fact_repo=fact_repo,
+                                # LLM invalidations from the worker must
+                                # emit FACT_INVALIDATED post-commit like
+                                # the API path; without a webhook service
+                                # the queued effects are dropped.
+                                webhook_service=WebhookService(
+                                    repo=WebhookRepository(db)
+                                ),
                                 cache_service=(
                                     CacheService(
                                         arq_redis, default_ttl=PURGE_ONLY_CACHE_TTL
@@ -820,6 +982,44 @@ async def enrich_episode(
                             uuid.UUID(episode_id), LLM_INVALIDATION_BIT
                         )
                     set_bits |= ENRICHMENT_FACTS | LLM_INVALIDATION_BIT
+                    # facts_result[0] is the created-fact list (slot-map
+                    # mode); plain-list legacy doubles carry no rows to
+                    # describe, so they collect nothing.
+                    if isinstance(facts_result, tuple) and isinstance(
+                        facts_result[0], list
+                    ):
+                        for fact_row in facts_result[0]:
+                            fact_id = getattr(fact_row, "id", None)
+                            if fact_id is None:
+                                continue
+                            pending_events.append(
+                                (
+                                    EventType.FACT_EXTRACTED,
+                                    {
+                                        "fact_id": str(fact_id),
+                                        "subject": str(
+                                            getattr(fact_row, "subject", "") or ""
+                                        ),
+                                        "predicate": str(
+                                            getattr(fact_row, "predicate", "") or ""
+                                        ),
+                                        "object": str(
+                                            getattr(fact_row, "object", "") or ""
+                                        ),
+                                        "content": str(
+                                            getattr(fact_row, "content", "") or ""
+                                        ),
+                                        "source_episode_id": str(
+                                            getattr(fact_row, "source_episode_id", None)
+                                            or episode_id
+                                        ),
+                                        "episode_id": episode_id,
+                                        "session_id": episode_session_id,
+                                        "project_id": project_id,
+                                        "user_id": user_id,
+                                    },
+                                )
+                            )
                     log.info("enrich_episode.facts_done")
                 except Exception:
                     log.exception("enrich_episode.facts_failed")
@@ -840,7 +1040,7 @@ async def enrich_episode(
             if not (episode.enrichment_status & ENRICHMENT_STRUCTURED_EXTRACTION):
                 try:
                     async with db.begin_nested():
-                        await process_structured_output(
+                        structured_created = await process_structured_output(
                             db=db,
                             user_id=user_id,
                             episode_id=episode_id,
@@ -851,6 +1051,28 @@ async def enrich_episode(
                             episode_repo=episode_repo,
                         )
                     set_bits |= ENRICHMENT_STRUCTURED_EXTRACTION
+                    if isinstance(structured_created, list):
+                        for created_row in structured_created:
+                            if not isinstance(created_row, dict):
+                                continue
+                            pending_events.append(
+                                (
+                                    EventType.EXTRACTION_CREATED,
+                                    {
+                                        "extraction_id": created_row.get(
+                                            "extraction_id"
+                                        ),
+                                        "schema_id": created_row.get("schema_id"),
+                                        "schema_name": created_row.get(
+                                            "schema_name"
+                                        ),
+                                        "episode_id": episode_id,
+                                        "session_id": episode_session_id,
+                                        "project_id": project_id,
+                                        "user_id": user_id,
+                                    },
+                                )
+                            )
                     log.info("enrich_episode.structured_done")
                 except Exception:
                     log.exception("enrich_episode.structured_failed")
@@ -865,6 +1087,61 @@ async def enrich_episode(
             except Exception:
                 log.exception("enrich_episode.commit_failed")
                 raise
+
+            # ── 7b. Fire collected webhook emits post-commit ────────────
+            # Per-row events fire even when another section failed (their
+            # savepoints committed); episode.processed is reserved for a
+            # fully successful pass — gate-skipped, already-done and
+            # partial runs never emit it.
+            if not errors:
+                # Counts are per-run emitted counts: on a partial-retry
+                # completion they cover only rows created in THIS run
+                # (earlier partial runs already emitted theirs).
+                pending_events.append(
+                    (
+                        EventType.EPISODE_PROCESSED,
+                        {
+                            "episode_id": episode_id,
+                            "session_id": episode_session_id,
+                            "project_id": project_id,
+                            "user_id": user_id,
+                            "classification_count": sum(
+                                1
+                                for kind, _ in pending_events
+                                if kind == EventType.CLASSIFICATION_CREATED
+                            ),
+                            "entity_created_count": sum(
+                                1
+                                for kind, _ in pending_events
+                                if kind == EventType.GRAPH_ENTITY_CREATED
+                            ),
+                            "entity_updated_count": sum(
+                                1
+                                for kind, _ in pending_events
+                                if kind == EventType.GRAPH_ENTITY_UPDATED
+                            ),
+                            "edge_created_count": sum(
+                                1
+                                for kind, _ in pending_events
+                                if kind == EventType.GRAPH_EDGE_CREATED
+                            ),
+                            "fact_extracted_count": sum(
+                                1
+                                for kind, _ in pending_events
+                                if kind == EventType.FACT_EXTRACTED
+                            ),
+                            "extraction_created_count": sum(
+                                1
+                                for kind, _ in pending_events
+                                if kind == EventType.EXTRACTION_CREATED
+                            ),
+                        },
+                    )
+                )
+            if pending_events:
+                await _emit_enrichment_webhooks(
+                    session_factory, db, user_id, episode_id, pending_events
+                )
 
         # ── Report partial failure for ARQ retry ──────────────────────────
         if errors:

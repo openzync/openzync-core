@@ -121,7 +121,7 @@ async def process_classification_output(
     parsed: ClassificationOutput,
     validation_sets: dict[str, set[str]] | None = None,
     episode_repo: EpisodeRepository | None = None,
-) -> None:
+) -> dict[str, Any] | None:
     """Validate and persist classification output from LLM.
 
     This function is called by both the standalone ``classify_dialog`` task
@@ -145,6 +145,11 @@ async def process_classification_output(
             that already have this data.
         episode_repo: Optional repository for setting enrichment bits.
             If ``None``, enrichment bits are not set (caller manages this).
+
+    Returns:
+        The created classification's id and labels, or ``None`` when the
+        insert was skipped by ``ON CONFLICT DO NOTHING`` (a row already
+        existed for this episode — nothing was created in this run).
 
     Raises:
         Various DB errors on insert failure.
@@ -185,7 +190,7 @@ async def process_classification_output(
     raw = parsed.model_dump()
 
     # ── Insert classification row ──────────────────────────────────────────
-    await db.execute(
+    insert_result = await db.execute(
         text("""
             INSERT INTO dialog_classifications
                 (user_id, episode_id, project_id, intent,
@@ -196,6 +201,7 @@ async def process_classification_output(
                  :emotion, :valence, :arousal, :confidence,
                  CAST(:raw AS jsonb), now(), now())
             ON CONFLICT (user_id, episode_id) DO NOTHING
+            RETURNING id
         """),
         {
             "user_id": uuid.UUID(user_id),
@@ -217,5 +223,22 @@ async def process_classification_output(
         )
 
     await db.flush()
+
+    # ``rowcount`` is the inserted-row count: 1 when this run created the
+    # row, 0 when ON CONFLICT DO NOTHING skipped it. The isinstance guard
+    # keeps result doubles (which expose a non-int rowcount) out of the
+    # RETURNING read below.
+    created: dict[str, Any] | None = None
+    if isinstance(insert_result.rowcount, int) and insert_result.rowcount > 0:
+        row = insert_result.fetchone()
+        created = {
+            "classification_id": str(row[0]) if row is not None else None,
+            "intent": intent,
+            "emotion": emotion,
+            "valence": valence,
+            "arousal": arousal,
+            "confidence": confidence,
+        }
+    return created
 
 

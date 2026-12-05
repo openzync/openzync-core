@@ -16,7 +16,9 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 from arq import Retry
+from sqlalchemy import func, update
 
+from core import rls
 from core.config import get_settings
 from core.db import get_async_session, init_db_engine
 from core.prom_client import get_shared_prom_client
@@ -24,7 +26,7 @@ from core.webhook_security import (
     assert_webhook_host_resolves_safe,
     assert_webhook_url_safe,
 )
-from models.webhook import WebhookDeliveryLog
+from models.webhook import WebhookDeliveryLog, WebhookEndpoint
 from services.worker.tasks.base import with_task_metrics
 
 logger = logging.getLogger(__name__)
@@ -209,54 +211,63 @@ async def _log_delivery(
     error: str | None,
     session_factory: Callable[[], Any] | None = None,
 ) -> None:
-    """Persist a delivery log entry.
+    """Persist a delivery log entry; stamp ``last_delivery_at`` on success.
 
     Reuses the worker's ``ctx["db_session_factory"]`` when present —
     building + disposing an engine per delivery opens a pool per row.
+    ``last_delivery_at`` records the most recent **successful** delivery
+    (2xx, server time): it is stamped in the same transaction as the log
+    insert, and only when ``success`` — failed attempts (blocked URL,
+    4xx/5xx, timeouts) still get log rows but never move the stamp.
 
     Args:
         endpoint_id: Webhook endpoint UUID string.
         event_type: Event type string.
         attempt: 1-based attempt number.
         status_code: Consumer HTTP status, or ``None`` when no response.
-        success: Whether the delivery succeeded.
+        success: Whether the delivery succeeded (2xx).
         error: Failure detail, or ``None`` on success.
         session_factory: Worker session factory; engine fallback when absent.
     """
-    if session_factory is not None:
-        try:
-            async with session_factory() as session:
-                session.add(WebhookDeliveryLog(
-                    endpoint_id=uuid.UUID(endpoint_id),
-                    event_type=event_type,
-                    attempt=attempt,
-                    status_code=status_code,
-                    success=success,
-                    error=error,
-                ))
-                await session.commit()
-        except Exception:
-            logger.exception("Failed to persist webhook delivery log")
-        return
-    _engine = init_db_engine(
-        str(get_settings().DATABASE_URL),
-        pool_size=2,
-        max_overflow=2,
-    )
-    _session_factory = get_async_session(_engine)
+    factory = session_factory
+    _engine = None
+    if factory is None:
+        _engine = init_db_engine(
+            str(get_settings().DATABASE_URL),
+            pool_size=2,
+            max_overflow=2,
+        )
+        factory = get_async_session(_engine)
 
     try:
-        async with _session_factory() as session:
+        # Inside the try: this runs from ``deliver_webhook``'s ``finally``
+        # block, so a malformed id must be logged/swallowed here rather
+        # than mask an in-flight ``Retry``.
+        endpoint_uuid = uuid.UUID(endpoint_id)
+        async with factory() as session:
+            # ``webhook_endpoints`` is tenant-scoped (FORCE RLS) and this
+            # worker session carries no tenant, so the UPDATE below would
+            # match zero rows unbound. Bypass RLS for this transaction
+            # only — ``endpoint_id`` is a trusted internal enqueue arg,
+            # not user input (same pattern as the audit_log task).
+            await rls.set_bypass_rls(session, True)
             session.add(WebhookDeliveryLog(
-                endpoint_id=uuid.UUID(endpoint_id),
+                endpoint_id=endpoint_uuid,
                 event_type=event_type,
                 attempt=attempt,
                 status_code=status_code,
                 success=success,
                 error=error,
             ))
+            if success:
+                await session.execute(
+                    update(WebhookEndpoint)
+                    .where(WebhookEndpoint.id == endpoint_uuid)
+                    .values(last_delivery_at=func.now())
+                )
             await session.commit()
     except Exception:
         logger.exception("Failed to persist webhook delivery log")
     finally:
-        await _engine.dispose()
+        if _engine is not None:
+            await _engine.dispose()
