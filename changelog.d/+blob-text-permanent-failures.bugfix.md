@@ -1,0 +1,1 @@
+Fixed `extract_blob_text` retry poison loops: undecodable or oversized (PDF/image/DOCX) blob content is now treated as permanent no-text, and BOM-marked/UTF-16 text is decoded, instead of failing and reconciling forever.
