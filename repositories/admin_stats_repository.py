@@ -18,7 +18,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from models.dialog_classification import DialogClassification
 from models.episode import Episode
 from models.fact import Fact
-from models.graph_observation import GraphObservation
 from models.project import Project
 from models.session import Session
 from models.structured_extraction import StructuredExtraction
@@ -158,33 +157,6 @@ class AdminStatsRepository:
         result = await self._db.execute(stmt)
         return [(row.date, row.count) for row in result]
 
-    async def observations_per_day(
-        self,
-        user_id: UUID,
-        start: datetime,
-        end_exclusive: datetime | None,
-        project_id: UUID | None,
-    ) -> list[tuple[datetime, int]]:
-        """Return ``(day, count)`` observation rows in the window."""
-        conds: list[Any] = [
-            GraphObservation.user_id == user_id,
-            *self._window(GraphObservation.created_at, start, end_exclusive),
-        ]
-        if project_id is not None:
-            conds.append(GraphObservation.project_id == project_id)
-        stmt = (
-            select(
-                func.date_trunc("day", GraphObservation.created_at).label("date"),
-                func.count(GraphObservation.id).label("count"),
-            )
-            .select_from(GraphObservation)
-            .where(*conds)
-            .group_by(text("date"))
-            .order_by(text("date DESC"))
-        )
-        result = await self._db.execute(stmt)
-        return [(row.date, row.count) for row in result]
-
     async def classifications_per_day(
         self,
         user_id: UUID,
@@ -210,31 +182,6 @@ class AdminStatsRepository:
             .order_by(text("date DESC"))
         )
         result = await self._db.execute(stmt)
-        return [(row.date, row.count) for row in result]
-
-    async def edges_per_day(
-        self,
-        user_id: UUID,
-        start: datetime,
-        end_exclusive: datetime | None,
-        project_id: UUID | None,
-    ) -> list[tuple[datetime, int]]:
-        """Return ``(day, count)`` graph-relationship rows in the window."""
-        params: dict[str, object] = {"user_id": str(user_id), "start": start}
-        edge_where = "WHERE user_id = :user_id AND created_at >= :start"
-        if end_exclusive is not None:
-            edge_where += " AND created_at < :end_exclusive"
-            params["end_exclusive"] = end_exclusive
-        if project_id is not None:
-            edge_where += " AND project_id = :project_id"
-            params["project_id"] = str(project_id)
-        stmt = text(  # noqa: S608
-            "SELECT date_trunc('day', created_at) AS date, COUNT(id) AS count "  # noqa: S608
-            "FROM graph_relationships "  # noqa: S608
-            f"{edge_where} "  # noqa: S608
-            "GROUP BY date ORDER BY date DESC"  # noqa: S608
-        )
-        result = await self._db.execute(stmt, params)
         return [(row.date, row.count) for row in result]
 
     async def count_episodes(
@@ -306,24 +253,6 @@ class AdminStatsRepository:
             .select_from(StructuredExtraction)
             .join(Project, StructuredExtraction.project_id == Project.id)
             .where(*conds)
-        )
-
-    async def count_observations(
-        self,
-        user_id: UUID,
-        start: datetime,
-        end_exclusive: datetime | None,
-        project_id: UUID | None,
-    ) -> int:
-        """Return windowed observation count."""
-        conds: list[Any] = [
-            GraphObservation.user_id == user_id,
-            *self._window(GraphObservation.created_at, start, end_exclusive),
-        ]
-        if project_id is not None:
-            conds.append(GraphObservation.project_id == project_id)
-        return await self._scalar_count(
-            select(func.count(GraphObservation.id)).where(*conds)
         )
 
     async def count_classifications(
@@ -448,31 +377,6 @@ class AdminStatsRepository:
         result = await self._db.execute(stmt)
         return [(row.date, row.count) for row in result]
 
-    async def observations_sitewide_per_day(
-        self,
-        start: datetime,
-        end_exclusive: datetime | None,
-        project_id: UUID | None,
-    ) -> list[tuple[datetime, int]]:
-        """Return ``(day, count)`` observation rows across all users."""
-        conds: list[Any] = [
-            *self._window(GraphObservation.created_at, start, end_exclusive),
-        ]
-        if project_id is not None:
-            conds.append(GraphObservation.project_id == project_id)
-        stmt = (
-            select(
-                func.date_trunc("day", GraphObservation.created_at).label("date"),
-                func.count(GraphObservation.id).label("count"),
-            )
-            .select_from(GraphObservation)
-            .where(*conds)
-            .group_by(text("date"))
-            .order_by(text("date DESC"))
-        )
-        result = await self._db.execute(stmt)
-        return [(row.date, row.count) for row in result]
-
     async def classifications_sitewide_per_day(
         self,
         start: datetime,
@@ -496,30 +400,6 @@ class AdminStatsRepository:
             .order_by(text("date DESC"))
         )
         result = await self._db.execute(stmt)
-        return [(row.date, row.count) for row in result]
-
-    async def edges_sitewide_per_day(
-        self,
-        start: datetime,
-        end_exclusive: datetime | None,
-        project_id: UUID | None,
-    ) -> list[tuple[datetime, int]]:
-        """Return ``(day, count)`` graph-relationship rows across all users."""
-        params: dict[str, object] = {"start": start}
-        edge_where = "WHERE created_at >= :start"
-        if end_exclusive is not None:
-            edge_where += " AND created_at < :end_exclusive"
-            params["end_exclusive"] = end_exclusive
-        if project_id is not None:
-            edge_where += " AND project_id = :project_id"
-            params["project_id"] = str(project_id)
-        stmt = text(  # noqa: S608
-            "SELECT date_trunc('day', created_at) AS date, COUNT(id) AS count "  # noqa: S608
-            "FROM graph_relationships "  # noqa: S608
-            f"{edge_where} "  # noqa: S608
-            "GROUP BY date ORDER BY date DESC"  # noqa: S608
-        )
-        result = await self._db.execute(stmt, params)
         return [(row.date, row.count) for row in result]
 
     async def count_episodes_sitewide(
@@ -580,22 +460,6 @@ class AdminStatsRepository:
             conds.append(StructuredExtraction.project_id == project_id)
         return await self._scalar_count(
             select(func.count(StructuredExtraction.id)).where(*conds)
-        )
-
-    async def count_observations_sitewide(
-        self,
-        start: datetime,
-        end_exclusive: datetime | None,
-        project_id: UUID | None,
-    ) -> int:
-        """Return windowed observation count across all users."""
-        conds: list[Any] = [
-            *self._window(GraphObservation.created_at, start, end_exclusive),
-        ]
-        if project_id is not None:
-            conds.append(GraphObservation.project_id == project_id)
-        return await self._scalar_count(
-            select(func.count(GraphObservation.id)).where(*conds)
         )
 
     async def count_classifications_sitewide(
