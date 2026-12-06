@@ -13,14 +13,17 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.dict_merge import deep_merge
-from core.exceptions import NotFoundError
-from core.platform_config import get_platform_config
+from core.exceptions import NotFoundError, ServiceUnavailableError
+from core.platform_config import CACHE_KEY_PREFIX, get_platform_config
 from core.system_config import get_system_config
 from repositories.auth_repository import AuthRepository
 from repositories.user_repository import UserRepository
+
+logger = structlog.get_logger(__name__)
 
 
 class UserConfigService:
@@ -67,14 +70,38 @@ class UserConfigService:
         nested key (e.g. ``{"enrichment": {"facts": None}}`` resets just
         the ``facts`` toggle, restoring its default ``True``).
 
+        The platform-config cache is invalidated after the write so
+        cache-first readers never serve the pre-save config.
+
         Args:
             user_id: The internal OpenZync user UUID.
             patch: Partial keys to merge; ``None`` values remove keys.
 
         Returns:
             The updated override dict.
+
+        Raises:
+            ServiceUnavailableError: If Redis cache invalidation fails —
+                the request transaction rolls the write back.
         """
-        return await self._user_repo.merge_config_override(user_id, patch)
+        merged = await self._user_repo.merge_config_override(user_id, patch)
+        if self._redis is not None:
+            try:
+                await self._redis.delete(f"{CACHE_KEY_PREFIX}:{user_id}")
+            except Exception as exc:
+                logger.error(
+                    "platform_config.cache_invalidation_failed",
+                    user_id=str(user_id),
+                    exc_info=True,
+                )
+                raise ServiceUnavailableError(
+                    message=(
+                        "Config cache invalidation failed; save rolled back. "
+                        "Retry when Redis is available."
+                    ),
+                    detail={"user_id": str(user_id)},
+                ) from exc
+        return merged
 
     async def get_effective_config(self, user_id: UUID) -> dict[str, Any]:
         """Resolve ``user ⊕ platform(system)`` for a dashboard user.

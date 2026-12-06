@@ -14,7 +14,8 @@ There is **no** env-var fallback — if a field is not set in the DB it is
 returned as ``None`` and the caller decides what to do.
 
 On config update the cache is invalidated inline; invalidation failures are
-logged at ERROR but do not fail the operation (stale cache expires via TTL).
+logged at ERROR and abort the save (503) — the flush-only DB write rolls
+back via the request transaction, so stale config is never a successful save.
 """
 
 from __future__ import annotations
@@ -28,7 +29,10 @@ import structlog
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.exceptions import ValidationError as PlatformConfigValidationError
+from core.exceptions import ServiceUnavailableError
+from core.exceptions import (
+    ValidationError as PlatformConfigValidationError,
+)
 from schemas.platform_config import (
     PlatformConfigBase,
     UpdatePlatformConfigRequest,
@@ -256,6 +260,11 @@ async def update_platform_config(
 
     Returns:
         The freshly stored config after the update.
+
+    Raises:
+        ServiceUnavailableError: If Redis cache invalidation fails — the
+            save is aborted and the flush-only write rolls back via the
+            request-scoped transaction.
     """
     if isinstance(update_data, UpdatePlatformConfigRequest):
         update_dict = update_data.model_dump(exclude_unset=True)
@@ -305,12 +314,19 @@ async def update_platform_config(
         cache_key = f"{CACHE_KEY_PREFIX}:{user_id}"
         try:
             await redis.delete(cache_key)
-        except Exception:
+        except Exception as exc:
             logger.error(
                 "platform_config.cache_invalidation_failed",
                 extra={"user_id": str(user_id), "request_id": _request_id()},
                 exc_info=True,
             )
+            raise ServiceUnavailableError(
+                message=(
+                    "Config cache invalidation failed; save rolled back. "
+                    "Retry when Redis is available."
+                ),
+                detail={"user_id": str(user_id)},
+            ) from exc
 
     # 5. Re-read from DB (cache is cold — forces fresh read)
     return await get_platform_config(user_id, redis=redis, db=db, skip_cache=True)
