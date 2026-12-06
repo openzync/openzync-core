@@ -1,1 +1,0 @@
-Fixed structured extraction prompts not showing the LLM the expected output shape: the `enrich_episode` templates now render each schema's `json_schema` as a fenced JSON block, so structured outputs match the declared schema instead of being guessed free-form.

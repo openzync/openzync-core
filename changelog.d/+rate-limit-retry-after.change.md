@@ -1,1 +1,0 @@
-Return Retry-After on every 429 problem response (login throttle carries its 15-minute window) and log a loud rate_limit.exceeded warning as the burst alert hook; login 10/window limits unchanged, no backoff complexity.

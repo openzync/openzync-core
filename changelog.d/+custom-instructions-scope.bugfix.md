@@ -1,1 +1,0 @@
-Fixed custom-instruction scope selection: the prompt scope is now chosen by `prompt_type` (`user_summary` vs extraction rows), never by `user_id` presence, so extraction prompts no longer receive user-summary instructions.

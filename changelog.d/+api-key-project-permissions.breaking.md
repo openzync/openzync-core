@@ -1,1 +1,0 @@
-BREAKING: API keys are restricted to the `project:*` permission vocabulary — `POST /v1/projects/{project_id}/api-keys` now rejects any non-project permission (e.g. `members:write`, `platform:manage`) with a 422 at the request boundary instead of silently dropping it; the key's grant is still capped to the creator's own permission set.

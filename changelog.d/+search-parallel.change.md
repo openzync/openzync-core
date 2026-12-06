@@ -1,1 +1,0 @@
-Parallelize global search legs and graph-stats per-project fan-out via asyncio.gather over sibling sessions (sharing one AsyncSession across gather corrupts results), cutting p95 on multi-project accounts.

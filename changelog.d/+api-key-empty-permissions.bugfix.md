@@ -1,1 +1,0 @@
-Fixed an empty `permission[]` on an API key being silently upgraded to `[project:read, project:write]`: `permissions` is now required (`min_length=1`), so omitted or empty is a 422 instead of seeding defaults.

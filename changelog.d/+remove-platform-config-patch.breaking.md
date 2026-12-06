@@ -1,1 +1,0 @@
-BREAKING: removed `PATCH /admin/platform-config` (and the underlying `PlatformConfigService.update_config` / core `update_platform_config`): per-user configuration writes now go exclusively through `PATCH /v1/me/config`. `GET /admin/platform-config`, `GET /admin/platform-config/defaults`, and `POST /admin/platform-config/test` are unchanged.

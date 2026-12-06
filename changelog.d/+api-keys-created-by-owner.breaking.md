@@ -1,1 +1,0 @@
-BREAKING: dropped the `api_keys.user_id` column — `created_by` is now the single owner column (`NOT NULL`, `ON DELETE CASCADE`, RLS owner, tenant scope, and API-key request identity); the `user_isolation` policy is keyed on `created_by` and the `ApiKeyResponse.created_by` field is now required.

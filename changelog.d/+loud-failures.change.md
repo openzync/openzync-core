@@ -1,1 +1,0 @@
-Stop silently swallowing infrastructure failures: Redis system-config cache errors, SurrealDB/graph-backend resolution errors, and audit actor-display enrichment errors now propagate loudly (503 mapping) instead of degrading to stale rows, zeroed dashboards, or empty labels.
