@@ -9,7 +9,7 @@
 repos:
   # ── Ruff: linter + formatter ────────────────────────────────────────────────
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.4.0
+    rev: v0.15.16
     hooks:
       - id: ruff
         args: [--fix, --exit-non-zero-on-fix]
@@ -58,7 +58,7 @@ repos:
 
   # ── Detect secrets ──────────────────────────────────────────────────────────
   - repo: https://github.com/Yelp/detect-secrets
-    rev: v1.4.13
+    rev: v1.5.0
     hooks:
       - id: detect-secrets
         args: [--baseline, .secrets.baseline]
@@ -73,4 +73,4 @@ repos:
         entry: scripts/check-credentials.sh
         language: script
         types: [shell, yaml, python]
-        stages: [commit, push]
+        stages: [pre-commit, pre-push]
