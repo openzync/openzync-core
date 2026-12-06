@@ -61,8 +61,8 @@ _GATE_ON = {"enabled": True, "threshold": 0.5, "model": "bogus/gate-stubbed"}
 async def _ensure_ollama_backend(admin_client: AsyncClient) -> None:
     """Plant unified ollama creds via the real PATCH so ``to_llm_config()`` resolves."""
     resp = await admin_client.patch(
-        "/admin/platform-config",
-        json={"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"},
+        "/v1/me/config",
+        json={"config": {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"}},
     )
     assert resp.status_code == 200, resp.text
 
