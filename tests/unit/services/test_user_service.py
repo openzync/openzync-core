@@ -69,6 +69,7 @@ class TestUserService:
         user.role = role
         user.is_active = is_active
         user.is_deleted = is_deleted
+        user.invited_by_id = None
         user.created_at = datetime(2025, 6, 1, tzinfo=UTC)
         user.updated_at = datetime(2025, 6, 1, tzinfo=UTC)
         return user
@@ -673,6 +674,7 @@ class TestUserServicePermissionSeeding:
         user.permissions = permissions or []
         user.is_active = True
         user.is_deleted = False
+        user.invited_by_id = None
         user.created_at = datetime(2025, 6, 1, tzinfo=UTC)
         user.updated_at = datetime(2025, 6, 1, tzinfo=UTC)
         return user

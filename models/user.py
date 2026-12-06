@@ -58,6 +58,9 @@ class User(TimestampMixin, Base):
         email: Optional email address.
         metadata: Arbitrary JSONB metadata.
         is_active: Soft toggle for deactivation.
+        invited_by_id: UUID of the user who invited this user via the
+            invite flow (``NULL`` for self-registered / root / pre-existing
+            users).
     """
 
     __tablename__ = "users"
@@ -142,6 +145,16 @@ class User(TimestampMixin, Base):
             "SHA-256 hash of the pending admin-invite token.  Non-NULL means "
             "this user was invited but has not yet accepted; NULL after accept "
             "or revoke."
+        ),
+    )
+    invited_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment=(
+            "User who invited this user (invite flow only).  NULL for "
+            "self-registered, root, and pre-existing users; SET NULL when "
+            "the inviter is hard-deleted."
         ),
     )
     config_override: Mapped[dict] = mapped_column(

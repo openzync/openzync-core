@@ -1,0 +1,1 @@
+Record who invited each user: the invite flow now persists `users.invited_by_id` (nullable, `ON DELETE SET NULL`, no backfill — self-registered, root, and pre-existing users stay `NULL`). `UserResponse` exposes `invited_by_id` everywhere, and the detail response (`UserResponseWithStats`) additionally resolves `invited_by_name`/`invited_by_email` display attribution.

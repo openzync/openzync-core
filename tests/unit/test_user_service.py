@@ -40,6 +40,7 @@ class TestUserService:
         user.role = kwargs.get("role", "member")
         user.is_active = kwargs.get("is_active", True)
         user.is_deleted = kwargs.get("is_deleted", False)
+        user.invited_by_id = kwargs.get("invited_by_id", None)
         user.created_at = kwargs.get("created_at", datetime.now(UTC))
         user.updated_at = kwargs.get("updated_at", datetime.now(UTC))
         return user
