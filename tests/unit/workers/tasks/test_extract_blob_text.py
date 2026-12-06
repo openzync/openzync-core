@@ -12,6 +12,9 @@ Tests cover:
 
 from __future__ import annotations
 
+import codecs
+import io
+import zipfile
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
@@ -31,6 +34,10 @@ _TRACE_ID = "test-trace-001"
 # ═══════════════════════════════════════════════════════════════════════════════
 # _extract_pdf
 # ═══════════════════════════════════════════════════════════════════════════════
+
+
+class _FakeFileDataError(Exception):
+    """Stand-in for ``fitz.FileDataError`` without requiring PyMuPDF."""
 
 
 @pytest.mark.unit
@@ -95,17 +102,55 @@ class TestExtractPdf:
         ):
             _extract_pdf(b"data")
 
-    def test_returns_none_on_extraction_failure(self) -> None:
-        """Exception during PDF open/read propagates (retryable)."""
+    def test_propagates_on_unknown_runtime_error(self) -> None:
+        """Unknown RuntimeError from ``fitz.open`` still propagates (retryable)."""
         from workers.tasks.extract_blob_text import _extract_pdf
 
         mock_fitz = MagicMock()
+        mock_fitz.FileDataError = _FakeFileDataError
         mock_fitz.open.side_effect = RuntimeError("Corrupt PDF")
         with (
             patch.dict("sys.modules", {"fitz": mock_fitz}),
             pytest.raises(RuntimeError, match="Corrupt PDF"),
         ):
             _extract_pdf(b"corrupt data")
+
+    def test_returns_none_on_file_data_error(self) -> None:
+        """Typed ``fitz.FileDataError`` at open is a permanent failure → None."""
+        from workers.tasks.extract_blob_text import _extract_pdf
+
+        mock_fitz = MagicMock()
+        mock_fitz.FileDataError = _FakeFileDataError
+        mock_fitz.open.side_effect = _FakeFileDataError(
+            "cannot open broken document"
+        )
+        with patch.dict("sys.modules", {"fitz": mock_fitz}):
+            result = _extract_pdf(b"corrupt data")
+
+        assert result is None
+
+    def test_returns_none_when_oversized_bytes(self) -> None:
+        """Input larger than ``_PDF_MAX_BYTES`` returns None without opening."""
+        from workers.tasks.extract_blob_text import _PDF_MAX_BYTES, _extract_pdf
+
+        mock_fitz = MagicMock()
+        mock_fitz.FileDataError = _FakeFileDataError
+        with patch.dict("sys.modules", {"fitz": mock_fitz}):
+            result = _extract_pdf(b"x" * (_PDF_MAX_BYTES + 1))
+
+        assert result is None
+        mock_fitz.open.assert_not_called()
+
+    def test_returns_none_when_over_100_pages(self) -> None:
+        """A 101-page document returns None (no-text path), not an error."""
+        from workers.tasks.extract_blob_text import _extract_pdf
+
+        mock_fitz = self._mock_fitz(["page"])
+        mock_fitz.open.return_value.page_count = 101
+        with patch.dict("sys.modules", {"fitz": mock_fitz}):
+            result = _extract_pdf(b"huge pdf")
+
+        assert result is None
 
     def test_returns_none_for_empty_result(self) -> None:
         """Empty text after stripping returns None."""
@@ -187,8 +232,8 @@ class TestExtractDocx:
         ):
             _extract_docx(b"data")
 
-    def test_returns_none_on_extraction_failure(self) -> None:
-        """Exception during DOCX parsing propagates (retryable)."""
+    def test_propagates_on_unknown_extraction_error(self) -> None:
+        """Unknown ValueError during DOCX parsing still propagates (retryable)."""
         from workers.tasks.extract_blob_text import _extract_docx
 
         mock_docx = MagicMock()
@@ -198,6 +243,29 @@ class TestExtractDocx:
             pytest.raises(ValueError, match="Corrupt DOCX"),
         ):
             _extract_docx(b"corrupt data")
+
+    def test_returns_none_on_bad_zip_file(self) -> None:
+        """Typed ``zipfile.BadZipFile`` from ``Document()`` returns None."""
+        from workers.tasks.extract_blob_text import _extract_docx
+
+        mock_docx = MagicMock()
+        mock_docx.Document.side_effect = zipfile.BadZipFile("not a zip file")
+        with patch.dict("sys.modules", {"docx": mock_docx}):
+            result = _extract_docx(b"not a zip")
+
+        assert result is None
+
+    def test_returns_none_for_valid_zip_wrong_content(self) -> None:
+        """Valid ZIP missing ``[Content_Types].xml`` raises KeyError → None."""
+        pytest.importorskip("docx")
+
+        from workers.tasks.extract_blob_text import _extract_docx
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("dummy.txt", "hello")
+
+        assert _extract_docx(buf.getvalue()) is None
 
     def test_returns_none_when_all_paragraphs_empty(self) -> None:
         """All-empty paragraphs result in None."""
@@ -217,7 +285,7 @@ class TestExtractDocx:
 
 @pytest.mark.unit
 class TestExtractTextPlain:
-    """``_extract_text_plain`` — raw UTF-8 text decoding."""
+    """``_extract_text_plain`` — BOM-sniffed text decoding."""
 
     def test_decodes_utf8(self) -> None:
         """Valid UTF-8 bytes produce the decoded string."""
@@ -247,14 +315,44 @@ class TestExtractTextPlain:
         assert _extract_text_plain(b"   ") is None
         assert _extract_text_plain(b"\n\t\r") is None
 
-    def test_no_exception_for_binary_data(self) -> None:
-        """Binary data is never rejected — errors='replace' covers all bytes."""
+    def test_decodes_utf16_le_bom(self) -> None:
+        """UTF-16 LE BOM input decodes to the original text."""
         from workers.tasks.extract_blob_text import _extract_text_plain
 
-        # With errors='replace', even invalid UTF-8 bytes produce output
-        # rather than raising. The function's except path guards against
-        # non-decode exceptions (e.g. MemoryError).
-        result = _extract_text_plain(b"\xff\xfe\x00\x01binary data")
+        result = _extract_text_plain("hello utf16".encode("utf-16"))
+
+        assert result == "hello utf16"
+
+    def test_decodes_utf16_be_bom(self) -> None:
+        """UTF-16 BE BOM input decodes to the original text."""
+        from workers.tasks.extract_blob_text import _extract_text_plain
+
+        data = codecs.BOM_UTF16_BE + "hello utf16".encode("utf-16-be")
+        result = _extract_text_plain(data)
+
+        assert result == "hello utf16"
+
+    def test_decodes_utf32_bom(self) -> None:
+        """UTF-32 BOM input decodes to the original text."""
+        from workers.tasks.extract_blob_text import _extract_text_plain
+
+        result = _extract_text_plain("hello utf32".encode("utf-32"))
+
+        assert result == "hello utf32"
+
+    def test_decodes_utf8_bom(self) -> None:
+        """UTF-8 BOM input decodes without the BOM."""
+        from workers.tasks.extract_blob_text import _extract_text_plain
+
+        result = _extract_text_plain(b"\xef\xbb\xbfhello utf8")
+
+        assert result == "hello utf8"
+
+    def test_no_exception_for_binary_data(self) -> None:
+        """BOM-less invalid UTF-8 is never rejected — errors='replace' covers it."""
+        from workers.tasks.extract_blob_text import _extract_text_plain
+
+        result = _extract_text_plain(b"binary\xffdata")
         assert result is not None
         assert "\ufffd" in result  # replacement character present
 
@@ -296,12 +394,41 @@ class TestExtractImageOcr:
             await _extract_image_ocr(b"image bytes")
 
     @pytest.mark.asyncio
-    async def test_returns_none_on_ocr_failure(self) -> None:
-        """Exception during OCR propagates (retryable)."""
+    async def test_returns_none_on_unidentified_image_error(self) -> None:
+        """Typed ``UnidentifiedImageError`` from the OCR thread path returns None."""
+        from PIL import UnidentifiedImageError
+
         from workers.tasks.extract_blob_text import _extract_image_ocr
 
         mock_pyt = MagicMock()
         mock_pil = MagicMock()
+        mock_pil.UnidentifiedImageError = UnidentifiedImageError
+
+        with (
+            patch.dict("sys.modules", {"pytesseract": mock_pyt, "PIL": mock_pil}),
+            patch(
+                "asyncio.to_thread",
+                AsyncMock(
+                    side_effect=UnidentifiedImageError(
+                        "cannot identify image file"
+                    )
+                ),
+            ),
+        ):
+            result = await _extract_image_ocr(b"not an image")
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_propagates_on_ocr_failure(self) -> None:
+        """Generic RuntimeError during OCR still propagates (retryable)."""
+        from PIL import UnidentifiedImageError
+
+        from workers.tasks.extract_blob_text import _extract_image_ocr
+
+        mock_pyt = MagicMock()
+        mock_pil = MagicMock()
+        mock_pil.UnidentifiedImageError = UnidentifiedImageError
 
         with (
             patch.dict("sys.modules", {"pytesseract": mock_pyt, "PIL": mock_pil}),
@@ -309,6 +436,42 @@ class TestExtractImageOcr:
             pytest.raises(RuntimeError, match="OCR failed"),
         ):
             await _extract_image_ocr(b"image bytes")
+
+    @pytest.mark.asyncio
+    async def test_image_undecodable_warning_carries_bound_blob_id(self) -> None:
+        """Helper warning carries ``blob_id`` bound as the task binds it."""
+        import structlog
+        from structlog.testing import capture_logs
+
+        from workers.tasks.extract_blob_text import _extract_image_ocr
+
+        pytest.importorskip("pytesseract")
+        pytest.importorskip("PIL")
+
+        structlog.contextvars.clear_contextvars()
+        structlog.contextvars.bind_contextvars(
+            blob_id=_BLOB_ID,
+            user_id=_ORG_ID,
+            episode_id=_EPISODE_ID,
+            file_name="note.png",
+            mime_type="image/png",
+        )
+        try:
+            with capture_logs(
+                [structlog.contextvars.merge_contextvars]
+            ) as logs:
+                result = await _extract_image_ocr(b"not an image")
+        finally:
+            structlog.contextvars.clear_contextvars()
+
+        assert result is None
+        warnings = [
+            log
+            for log in logs
+            if log.get("event") == "extract_blob_text.image_undecodable"
+        ]
+        assert len(warnings) == 1
+        assert warnings[0]["blob_id"] == _BLOB_ID
 
     @pytest.mark.asyncio
     async def test_returns_none_for_empty_result(self) -> None:
@@ -838,6 +1001,125 @@ class TestExtractBlobText:
             # No text was stored, bit stays unset, nothing commits
             mock_blob_repo.update_extracted_text.assert_not_called()
             assert not (mock_episode.enrichment_status & ENRICHMENT_BLOB_TEXT)
+            db.commit.assert_not_called()
+
+    # ═══════════════════════════════════════════════════════════════════════
+    # NUL guard
+    # ═══════════════════════════════════════════════════════════════════════
+
+    @pytest.mark.asyncio
+    async def test_strips_nul_bytes_before_redaction_and_store(self) -> None:
+        """Dispatched text with ``\\x00`` is stripped before PII and storage."""
+        from workers.tasks.extract_blob_text import extract_blob_text
+
+        db = self._make_db()
+        ctx = self._make_ctx(db)
+
+        with (
+            patch("workers.tasks.extract_blob_text.with_retry", lambda **kw: lambda f: f),
+            patch("repositories.episode_blob_repository.EpisodeBlobRepository") as mock_repo_cls,
+            patch("repositories.episode_repository.EpisodeRepository") as mock_ep_repo_cls,
+            patch("core.blob_storage.BlobStorage") as mock_storage_cls,
+            patch("core.blob_storage.BlobStorageConfig"),
+            patch(
+                "workers.tasks.extract_blob_text._dispatch_extraction",
+                AsyncMock(return_value="he\x00llo\x00 world"),
+            ),
+            patch(
+                "workers.tasks.extract_blob_text._redact_extracted_text",
+                AsyncMock(return_value="hello world"),
+            ) as mock_redact,
+        ):
+            mock_blob_repo = AsyncMock()
+            mock_blob_repo.get_by_id.return_value = MagicMock(id=UUID(_BLOB_ID))
+            mock_blob_repo.update_extracted_text = AsyncMock()
+            mock_repo_cls.return_value = mock_blob_repo
+
+            mock_ep_repo = AsyncMock()
+            mock_episode = MagicMock()
+            mock_episode.enrichment_status = 0
+            mock_ep_repo.get_by_id.return_value = mock_episode
+            mock_ep_repo_cls.return_value = mock_ep_repo
+
+            mock_storage = AsyncMock()
+            mock_storage.download = AsyncMock(return_value=b"data")
+            mock_storage_cls.return_value = mock_storage
+
+            await extract_blob_text(
+                ctx=ctx,
+                blob_id=_BLOB_ID,
+                user_id=_ORG_ID,
+                project_id=_PROJECT_ID,
+                episode_id=_EPISODE_ID,
+                storage_key=_STORAGE_KEY,
+                mime_type=_MIME_TYPE,
+            )
+
+            mock_redact.assert_awaited_once()
+            assert mock_redact.await_args.args[0] == "hello world"
+            assert "\x00" not in mock_redact.await_args.args[0]
+            mock_blob_repo.update_extracted_text.assert_awaited_once_with(
+                UUID(_BLOB_ID), "hello world"
+            )
+
+    @pytest.mark.parametrize(
+        "dispatch_text",
+        ["\x00\x00\x00", "\x00 \x00"],
+        ids=["nul_only", "nul_space_nul"],
+    )
+    @pytest.mark.asyncio
+    async def test_nul_only_text_takes_no_text_path(
+        self, dispatch_text: str
+    ) -> None:
+        """NUL/whitespace-only text → no DB write, bit unset, no exception."""
+        from workers.tasks.extract_blob_text import extract_blob_text
+
+        db = self._make_db()
+        ctx = self._make_ctx(db)
+
+        with (
+            patch("workers.tasks.extract_blob_text.with_retry", lambda **kw: lambda f: f),
+            patch("repositories.episode_blob_repository.EpisodeBlobRepository") as mock_repo_cls,
+            patch("repositories.episode_repository.EpisodeRepository") as mock_ep_repo_cls,
+            patch("core.blob_storage.BlobStorage") as mock_storage_cls,
+            patch("core.blob_storage.BlobStorageConfig"),
+            patch(
+                "workers.tasks.extract_blob_text._dispatch_extraction",
+                AsyncMock(return_value=dispatch_text),
+            ),
+            patch(
+                "workers.tasks.extract_blob_text._redact_extracted_text",
+                AsyncMock(return_value=dispatch_text),
+            ) as mock_redact,
+        ):
+            mock_blob_repo = AsyncMock()
+            mock_blob_repo.get_by_id.return_value = MagicMock(id=UUID(_BLOB_ID))
+            mock_blob_repo.update_extracted_text = AsyncMock()
+            mock_repo_cls.return_value = mock_blob_repo
+
+            mock_ep_repo = AsyncMock()
+            mock_episode = MagicMock()
+            mock_episode.enrichment_status = 0
+            mock_ep_repo.get_by_id.return_value = mock_episode
+            mock_ep_repo_cls.return_value = mock_ep_repo
+
+            mock_storage = AsyncMock()
+            mock_storage.download = AsyncMock(return_value=b"data")
+            mock_storage_cls.return_value = mock_storage
+
+            await extract_blob_text(
+                ctx=ctx,
+                blob_id=_BLOB_ID,
+                user_id=_ORG_ID,
+                project_id=_PROJECT_ID,
+                episode_id=_EPISODE_ID,
+                storage_key=_STORAGE_KEY,
+                mime_type=_MIME_TYPE,
+            )
+
+            mock_blob_repo.update_extracted_text.assert_not_called()
+            mock_ep_repo.apply_enrichment_bits.assert_not_called()
+            mock_redact.assert_not_called()
             db.commit.assert_not_called()
 
     # ═══════════════════════════════════════════════════════════════════════

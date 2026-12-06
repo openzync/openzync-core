@@ -104,6 +104,11 @@ Relationships must reference entities from this table OR from the entities list 
 {% if schema.get('prompt_template') %}
 {{ schema.get('prompt_template', '') }}
 {% endif %}
+{% if schema.get('json_schema') %}
+```json
+{{ schema.get('json_schema') | tojson(indent=2) }}
+```
+{% endif %}
 {% endfor %}
 {% endif %}
 {% if message_metadata %}

@@ -27,7 +27,7 @@ class WebhookEndpoint(TimestampMixin, Base):
         is_active: Whether this endpoint is currently accepting deliveries.
         signing_secret: Per-endpoint HMAC-SHA256 signing secret.  NULL on
             legacy rows until lazily backfilled at first emit.
-        last_delivery_at: Timestamp of the most recent delivery attempt.
+        last_delivery_at: Timestamp of the most recent successful delivery.
     """
 
     __tablename__ = "webhook_endpoints"

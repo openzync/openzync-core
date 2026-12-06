@@ -7,7 +7,7 @@ LLM backend is stubbed (``fake_llm``) and S3 is stubbed where noted:
 - ``extract_facts`` (via ``enrich_episode``): 1 fact row + supersession.
 - ``extract_structured`` (direct helper): 1 row for a known schema.
 - ``extract_blob_text`` (ARQ task): text stored + bit set; >100-page
-  PDF rejected; download failure raises.
+  PDF takes the no-text path; download failure raises.
 
 Each section has a happy path and an LLM-throws (or backend-throws)
 error path.
@@ -309,7 +309,7 @@ class TestExtractStructured:
 
 
 class TestExtractBlobText:
-    """Blob text extraction: store, page-limit reject, download failure."""
+    """Blob text extraction: store, page-limit no-text, download failure."""
 
     async def _seed_blob(
         self, factory: Any, user_id: UUID, project_id: UUID,
@@ -377,20 +377,99 @@ class TestExtractBlobText:
         assert row.enrichment_status & ENRICHMENT_BLOB_TEXT
 
     @pytest.mark.asyncio
-    async def test_over_100_pages_rejected(self) -> None:
-        """PDF with 101 pages → PayloadTooLargeError before extraction."""
-        from core.exceptions import PayloadTooLargeError
-        from workers.tasks.extract_blob_text import _extract_pdf
+    async def test_over_100_pages_no_text(
+        self, worker_ctx: Any, isolated_org_and_key: dict,
+    ) -> None:
+        """PDF with 101 pages → no exception, no text stored, bit unset."""
+        from core.rls import rls_bypass
+        from models.episode_blob import EpisodeBlob
+        from workers.tasks.base import ENRICHMENT_BLOB_TEXT
+        from workers.tasks.extract_blob_text import extract_blob_text
 
+        factory = worker_ctx["db_session_factory"]
+        user_id = isolated_org_and_key["user_id"]
+        project_id = isolated_org_and_key["project_id"]
+        session_id, episodes = await seed_session_with_episodes(
+            factory, user_id, project_id
+        )
+        blob_id = await self._seed_blob(
+            factory, user_id, project_id, session_id, episodes[0]
+        )
         doc = MagicMock()
         doc.page_count = 101
         fitz = MagicMock()
         fitz.open.return_value = doc
         with (
             patch.dict("sys.modules", {"fitz": fitz}),
-            pytest.raises(PayloadTooLargeError),
+            patch(
+                "core.blob_storage.BlobStorage.download",
+                new=AsyncMock(return_value=b"dummy"),
+            ),
         ):
-            await _extract_pdf(b"dummy")
+            await extract_blob_text(
+                worker_ctx,
+                blob_id=str(blob_id),
+                user_id=str(user_id),
+                project_id=str(project_id),
+                episode_id=str(episodes[0]),
+                storage_key="test/note.txt",
+                mime_type="application/pdf",
+                file_name="big.pdf",
+            )
+        async with factory() as db:
+            async with rls_bypass(db):
+                blob = (
+                    await db.execute(
+                        select(EpisodeBlob).where(EpisodeBlob.id == blob_id)
+                    )
+                ).scalar_one()
+        assert blob.extracted_text is None
+        row = await episode_row(factory, episodes[0])
+        assert not (row.enrichment_status & ENRICHMENT_BLOB_TEXT)
+
+    @pytest.mark.asyncio
+    async def test_utf16_text_plain_stores_decoded_text(
+        self, worker_ctx: Any, isolated_org_and_key: dict,
+    ) -> None:
+        """UTF-16 text/plain blob → decoded text stored + blob-text bit set."""
+        from core.rls import rls_bypass
+        from models.episode_blob import EpisodeBlob
+        from workers.tasks.base import ENRICHMENT_BLOB_TEXT
+        from workers.tasks.extract_blob_text import extract_blob_text
+
+        factory = worker_ctx["db_session_factory"]
+        user_id = isolated_org_and_key["user_id"]
+        project_id = isolated_org_and_key["project_id"]
+        session_id, episodes = await seed_session_with_episodes(
+            factory, user_id, project_id
+        )
+        blob_id = await self._seed_blob(
+            factory, user_id, project_id, session_id, episodes[0]
+        )
+        with patch(
+            "core.blob_storage.BlobStorage.download",
+            new=AsyncMock(return_value="hello utf16".encode("utf-16")),
+        ):
+            await extract_blob_text(
+                worker_ctx,
+                blob_id=str(blob_id),
+                user_id=str(user_id),
+                project_id=str(project_id),
+                episode_id=str(episodes[0]),
+                storage_key="test/note.txt",
+                mime_type="text/plain",
+                file_name="note.txt",
+            )
+        async with factory() as db:
+            async with rls_bypass(db):
+                blob = (
+                    await db.execute(
+                        select(EpisodeBlob).where(EpisodeBlob.id == blob_id)
+                    )
+                ).scalar_one()
+        assert blob.extracted_text == "hello utf16"
+        row = await episode_row(factory, episodes[0])
+        assert row.enrichment_status & ENRICHMENT_BLOB_TEXT
 
     @pytest.mark.asyncio
     async def test_download_failure_raises(

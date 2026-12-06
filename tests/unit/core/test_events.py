@@ -122,14 +122,22 @@ class TestEventRegistry:
     """EVENT_REGISTRY contains all event types with metadata."""
 
     def test_all_event_types_are_in_registry(self) -> None:
-        """Every EventType constant has an entry in EVENT_REGISTRY."""
-        from core.events import EVENT_REGISTRY, EventType
+        """Every non-reserved EventType constant is in EVENT_REGISTRY."""
+        from core.events import EVENT_REGISTRY, RESERVED_EVENT_TYPES, EventType
 
         registered_types = {meta.type for meta in EVENT_REGISTRY}
+        for reserved_type in RESERVED_EVENT_TYPES:
+            assert reserved_type not in registered_types, (
+                f"Reserved event type '{reserved_type}' must not be in EVENT_REGISTRY"
+            )
         # Collect ClassVar string values
         for attr_name in dir(EventType):
             attr = getattr(EventType, attr_name)
-            if isinstance(attr, str) and attr_name.isupper():
+            if (
+                isinstance(attr, str)
+                and attr_name.isupper()
+                and attr not in RESERVED_EVENT_TYPES
+            ):
                 assert attr in registered_types, (
                     f"EventType.{attr_name} = '{attr}' is missing from EVENT_REGISTRY"
                 )
@@ -142,14 +150,14 @@ class TestEventRegistry:
         assert len(types) == len(set(types)), "Duplicate event types in EVENT_REGISTRY"
 
     def test_registry_count_matches_event_type_classvars(self) -> None:
-        """Number of registry entries equals number of EventType constants."""
-        from core.events import EVENT_REGISTRY, EventType
+        """Registry count equals EventType constants minus reserved types."""
+        from core.events import EVENT_REGISTRY, RESERVED_EVENT_TYPES, EventType
 
         event_count = sum(
             1 for attr_name in dir(EventType)
             if isinstance(getattr(EventType, attr_name), str) and attr_name.isupper()
         )
-        assert len(EVENT_REGISTRY) == event_count
+        assert len(EVENT_REGISTRY) == event_count - len(RESERVED_EVENT_TYPES)
 
     def test_registry_entries_have_non_empty_descriptions(self) -> None:
         """Every registry entry has a non-empty description."""

@@ -296,7 +296,8 @@ class SessionService:
             the raw ``enrichment_status`` bitmask off its episode row —
             populated inline from the already-fetched rows, no extra query —
             plus ``is_enrichment_skipped``, derived from batched
-            presence checks (see below).
+            Postgres presence checks and a per-episode entity-link
+            check (see below).
 
         Raises:
             NotFoundError: If the session does not exist.
@@ -372,21 +373,23 @@ class SessionService:
     ) -> set[UUID]:
         """Return page episode IDs whose enrichment was mark-skipped.
 
-        An episode flags only when every LLM-section bit is set on its
-        row (in-flight episodes with partial bits never flag) AND no
-        LLM-produced rows exist for it in ``dialog_classifications``,
-        ``facts``, ``structured_extractions``, or the graph entity
-        links.  Presence is checked batched: one ``IN`` query per
-        Postgres table for the whole page plus one
-        ``get_entities_for_episodes`` call.  No query runs when no
-        episode has all bits set.
-
-        The entity-link check is page-wide and conservative: the
-        backend returns a flat entity list with no per-episode
-        mapping, so any linked entity clears the flag for every
-        candidate (an empty result proves zero links for all of
-        them).  Unknown link state (no resolver, backend down)
-        likewise never flags — fail closed with a loud log.
+        Per episode: an episode flags only when every LLM-section bit
+        is set on its row (in-flight episodes with partial bits never
+        flag) AND no LLM-produced rows exist for it in
+        ``dialog_classifications``, ``facts``,
+        ``structured_extractions`` AND zero graph entities are linked
+        to that episode. Presence in the Postgres tables is checked
+        batched (one ``IN`` query per table for the whole page); the
+        entity-link check then runs per episode over only the
+        candidates with zero Postgres rows, so enriched siblings
+        neither suppress nor are queried for another episode's flag.
+        No query runs when no episode has all bits set, and no
+        entity-link lookup runs when every candidate has rows. The
+        graph backend is resolved at most once per call, and only
+        when a zero-row candidate exists. Unknown backend state
+        never flags: a missing or unresolved backend flags nothing
+        (resolution failures log once at resolve time), and a
+        per-episode lookup failure flags only that episode.
 
         Args:
             user_id: The user UUID for tenant isolation.
@@ -407,37 +410,43 @@ class SessionService:
         candidate_ids = [m.id for m in candidates]
 
         with_rows = await self._repo.get_episodes_with_llm_rows(candidate_ids)
-        if len(with_rows) == len(candidate_ids):
+        no_row_ids = [ep_id for ep_id in candidate_ids if ep_id not in with_rows]
+        if not no_row_ids:
             return set()
 
-        if not await self._has_no_entity_links(
-            user_id, project_id, candidate_ids
-        ):
+        backend = await self._resolve_graph_backend(user_id, project_id)
+        if backend is None:
             return set()
-        return {m.id for m in candidates if m.id not in with_rows}
 
-    async def _has_no_entity_links(
+        skipped_ids: set[UUID] = set()
+        for ep_id in no_row_ids:
+            if await self._has_no_entity_links(
+                user_id, project_id, [ep_id], backend
+            ):
+                skipped_ids.add(ep_id)
+        return skipped_ids
+
+    async def _resolve_graph_backend(
         self,
         user_id: UUID,
         project_id: UUID,
-        episode_ids: list[UUID],
-    ) -> bool:
-        """Return ``True`` only when no episode has linked entities.
+    ) -> GraphBackend | None:
+        """Resolve the graph backend once for a page's entity checks.
 
         Args:
             user_id: The user UUID for tenant isolation.
             project_id: The project UUID for graph scoping.
-            episode_ids: Candidate episode UUIDs to scope the lookup to.
 
         Returns:
-            ``True`` when the batched backend lookup returns zero
-            entities; ``False`` on any unknown state (no resolver,
-            unresolved backend, backend error) — fail closed.
+            The resolved backend, or ``None`` when no resolver is
+            configured or none resolves — callers treat that as
+            unknown link state and flag nothing. A resolver raising
+            ``GraphBackendUnavailableError`` is logged once here.
         """
         if self._graph_resolver is None:
-            return False
+            return None
         try:
-            backend = await self._graph_resolver(user_id)
+            return await self._graph_resolver(user_id)
         except GraphBackendUnavailableError as exc:
             logger.warning(
                 "session.messages.entity_links_unresolved",
@@ -447,9 +456,29 @@ class SessionService:
                     "error": str(exc),
                 },
             )
-            return False
-        if backend is None:
-            return False
+            return None
+
+    async def _has_no_entity_links(
+        self,
+        user_id: UUID,
+        project_id: UUID,
+        episode_ids: list[UUID],
+        backend: GraphBackend,
+    ) -> bool:
+        """Return ``True`` only when the lookup finds zero entities.
+
+        Args:
+            user_id: The user UUID for tenant isolation.
+            project_id: The project UUID for graph scoping.
+            episode_ids: Episode UUIDs to scope the lookup to (one
+                per call from ``_find_skipped_episodes``).
+            backend: The already-resolved graph backend.
+
+        Returns:
+            ``True`` when the backend lookup returns zero entities;
+            ``False`` when the lookup fails — fail closed for the
+            scoped episode(s) only.
+        """
         try:
             entities = await backend.get_entities_for_episodes(
                 user_id=user_id,
@@ -462,6 +491,9 @@ class SessionService:
                 extra={
                     "user_id": str(user_id),
                     "project_id": str(project_id),
+                    "episode_id": (
+                        str(episode_ids[0]) if len(episode_ids) == 1 else None
+                    ),
                     "episode_count": len(episode_ids),
                     "error": str(exc),
                 },

@@ -35,7 +35,9 @@ heal. Nothing is ever stored unredacted.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import io
+import zipfile
 from uuid import UUID
 
 import structlog
@@ -60,40 +62,56 @@ _GENERIC_MIMES = frozenset({"application/octet-stream", "binary/octet-stream"})
 def _extract_pdf(data: bytes) -> str | None:
     """Extract text from a PDF using PyMuPDF (fitz).
 
-    Only a missing library is reported here — decode failures propagate
-    so the task retries instead of marking the blob done with no text.
+    Permanent content failures return ``None``: oversized inputs
+    (>20 MiB or >100 pages, rejected before/while opening so a hostile
+    PDF cannot OOM fitz) and typed parse failures from ``fitz.open``
+    (``fitz.FileDataError`` — corrupt/non-PDF bytes; its subclass
+    ``EmptyFileError`` covers empty streams). Unknown/transient errors
+    still propagate so the task retries.
 
     Args:
         data: Raw PDF bytes.
 
     Returns:
-        Extracted text, or ``None`` when the PDF holds no text.
+        Extracted text, or ``None`` when the PDF holds no text, is
+        oversized, or cannot be parsed.
 
     Raises:
         ImportError: If PyMuPDF is not installed.
-        PayloadTooLargeError: If the input exceeds 20 MiB or 100 pages —
-            rejected before/while opening so a hostile PDF cannot OOM fitz.
-        Exception: If the PDF is corrupt or unreadable (retryable).
+        Exception: On unknown/unexpected parse failures (retryable).
     """
-    from core.exceptions import PayloadTooLargeError
-
     if len(data) > _PDF_MAX_BYTES:
-        raise PayloadTooLargeError(
-            f"PDF of {len(data)} bytes exceeds limit of {_PDF_MAX_BYTES} bytes"
+        logger.warning(
+            "extract_blob_text.pdf_too_large",
+            size_bytes=len(data),
+            max_bytes=_PDF_MAX_BYTES,
         )
+        return None
     try:
         import fitz  # PyMuPDF — optional dependency
     except ImportError:
         logger.warning("extract_blob_text.pymupdf_not_available")
         raise
 
-    doc = fitz.open(stream=data, filetype="pdf")
+    try:
+        doc = fitz.open(stream=data, filetype="pdf")
+    except fitz.FileDataError as exc:
+        # Narrow scope: only PyMuPDF's typed parse error at open is a
+        # permanent content failure — plain RuntimeError still propagates.
+        logger.warning(
+            "extract_blob_text.pdf_undecodable",
+            error_type=type(exc).__name__,
+        )
+        return None
     try:
         page_count = doc.page_count
         if isinstance(page_count, int) and page_count > _PDF_MAX_PAGES:
-            raise PayloadTooLargeError(
-                f"PDF of {page_count} pages exceeds limit of {_PDF_MAX_PAGES}"
+            logger.warning(
+                "extract_blob_text.pdf_too_large",
+                page_count=page_count,
+                max_pages=_PDF_MAX_PAGES,
             )
+            return None
         text_parts: list[str] = []
         for page in doc:
             text_parts.append(page.get_text())
@@ -106,18 +124,23 @@ def _extract_pdf(data: bytes) -> str | None:
 def _extract_docx(data: bytes) -> str | None:
     """Extract text from a DOCX file using python-docx.
 
-    Only a missing library is reported here — decode failures propagate
-    so the task retries instead of marking the blob done with no text.
+    ``zipfile.BadZipFile`` (corrupt/non-ZIP bytes) and ``KeyError``
+    (valid ZIP whose OPC parts — e.g. ``[Content_Types].xml`` — are
+    missing/wrong) from ``Document()`` are typed permanent parse
+    failures and return ``None``. The catch is scoped to the
+    ``Document()`` call only; unknown/transient errors elsewhere
+    still propagate so the task retries.
 
     Args:
         data: Raw DOCX bytes.
 
     Returns:
-        Extracted text, or ``None`` when the document holds no text.
+        Extracted text, or ``None`` when the document holds no text
+        or cannot be parsed as a ZIP/OPC package.
 
     Raises:
         ImportError: If python-docx is not installed.
-        Exception: If the DOCX is corrupt or unreadable (retryable).
+        Exception: On unknown/unexpected parse failures (retryable).
     """
     try:
         from docx import Document  # python-docx — optional dependency
@@ -125,14 +148,28 @@ def _extract_docx(data: bytes) -> str | None:
         logger.warning("extract_blob_text.docx_not_available")
         raise
 
-    doc = Document(io.BytesIO(data))
+    try:
+        doc = Document(io.BytesIO(data))
+    except (zipfile.BadZipFile, KeyError) as exc:
+        # BadZipFile: not a ZIP at all. KeyError: ZIP package lookup for
+        # a required OPC part (e.g. [Content_Types].xml) misses inside
+        # Document() — both permanent content failures, not retryable.
+        logger.warning(
+            "extract_blob_text.docx_undecodable",
+            error_type=type(exc).__name__,
+        )
+        return None
     text_parts = [p.text for p in doc.paragraphs if p.text.strip()]
     result = "\n".join(text_parts).strip()
     return result if result else None
 
 
 def _extract_text_plain(data: bytes) -> str | None:
-    """Decode raw bytes as UTF-8 text (lossy — never raises).
+    """Decode raw bytes as text via BOM sniffing (lossy — never raises).
+
+    UTF-32 BOMs are checked before UTF-16 because ``BOM_UTF32_LE``
+    starts with the ``BOM_UTF16_LE`` bytes. Without a BOM, fall back
+    to UTF-8. All decodes use ``errors="replace"``.
 
     Args:
         data: Raw bytes.
@@ -140,7 +177,15 @@ def _extract_text_plain(data: bytes) -> str | None:
     Returns:
         Decoded text, or ``None`` when the payload holds no text.
     """
-    text_content = data.decode("utf-8", errors="replace").strip()
+    if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        encoding = "utf-32"
+    elif data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    elif data.startswith(codecs.BOM_UTF8):
+        encoding = "utf-8-sig"
+    else:
+        encoding = "utf-8"
+    text_content = data.decode(encoding, errors="replace").strip()
     return text_content if text_content else None
 
 
@@ -155,16 +200,20 @@ async def _extract_image_ocr(data: bytes) -> str | None:
         data: Raw image bytes (PNG, JPEG, WebP, TIFF, BMP, etc.).
 
     Returns:
-        Extracted text, or ``None`` when the image holds no text.
+        Extracted text, or ``None`` when the image holds no text or
+        the bytes are not a decodable image (``UnidentifiedImageError``
+        — a permanent content failure, not retryable).
 
     Raises:
         ImportError: If OCR dependencies are not installed.
-        Exception: If OCR processing fails (retryable).
+        Exception: If OCR processing fails for any other reason
+            (tesseract missing/failing, etc. — retryable).
     """
     try:
         import pytesseract  # noqa: F401 — availability gate; real import runs in _ocr_sync
         from PIL import (
             Image,  # noqa: F401 — availability gate; real import runs in _ocr_sync
+            UnidentifiedImageError,
         )
     except ImportError:
         logger.warning(
@@ -173,7 +222,14 @@ async def _extract_image_ocr(data: bytes) -> str | None:
         )
         raise
 
-    text = await asyncio.to_thread(_ocr_sync, data)
+    try:
+        text = await asyncio.to_thread(_ocr_sync, data)
+    except UnidentifiedImageError as exc:
+        logger.warning(
+            "extract_blob_text.image_undecodable",
+            error_type=type(exc).__name__,
+        )
+        return None
     result = text.strip()
     return result if result else None
 
@@ -210,13 +266,15 @@ async def _dispatch_extraction(mime_type: str, data: bytes) -> str | None:
 
     Returns:
         Extracted text, or ``None`` for a genuine no-text outcome (an
-        unsupported MIME type or an empty payload). The caller leaves the
-        enrichment bit unset and stores nothing for ``None`` — it is not
-        an error, but the work is not marked complete either.
+        unsupported MIME type, an empty payload, or a permanent
+        content failure handled by an extractor — undecodable
+        image/PDF/DOCX bytes or an oversized PDF). The caller leaves
+        the enrichment bit unset and stores nothing for ``None`` — it
+        is not an error, but the work is not marked complete either.
 
     Raises:
-        Exception: Propagates extractor failures (corrupt input, missing
-            libraries, magic-detection errors) so the caller retries
+        Exception: Propagates unknown/transient extractor failures and
+            missing libraries (``ImportError``) so the caller retries
             instead of marking success.
     """
     if mime_type in _GENERIC_MIMES:
@@ -422,6 +480,18 @@ async def extract_blob_text(
         Exception: On corrupt input or download failure — re-raised
             after retry exhaustion.
     """
+    # Bind identity fields as contextvars (not just on the bound logger
+    # below) so module-logger warnings from the extractor helpers —
+    # which run via _dispatch_extraction below — carry blob_id & co.
+    # Requires merge_contextvars in the processor chain, which the
+    # worker's setup_logging() provides (services/worker/worker.py).
+    structlog.contextvars.bind_contextvars(
+        blob_id=blob_id,
+        user_id=user_id,
+        episode_id=episode_id,
+        file_name=file_name,
+        mime_type=mime_type,
+    )
     if trace_id:
         structlog.contextvars.bind_contextvars(trace_id=trace_id)
 
@@ -521,17 +591,31 @@ async def extract_blob_text(
                 raise
 
             # ── Extract text based on MIME type ─────────────────────────
-            # Raises on corrupt input or missing libs (retryable) — the
-            # bit below is NOT set and nothing commits on that path.
-            # Dispatch returns None only for a genuine no-text outcome
-            # (unsupported MIME or empty payload).
+            # Permanent content failures (undecodable or oversized
+            # input) return None from the extractors — the no-text
+            # path below. Unknown/transient failures and missing libs
+            # raise (retryable / fail-fast) — the bit below is NOT set
+            # and nothing commits on that path.
             extracted_text = await _dispatch_extraction(mime_type, data)
+
+            # ── NUL guard (central) ─────────────────────────────────────
+            # Postgres TEXT rejects \x00 — strip before redaction/store.
+            # Also strip whitespace exposed at the edges by NUL removal
+            # (extractors already strip, so internal spaces are kept):
+            # NUL/whitespace-only text becomes "" and falls into the
+            # no-text path instead of being stored as e.g. " ".
+            if extracted_text and "\x00" in extracted_text:
+                log.warning(
+                    "extract_blob_text.nul_bytes_stripped",
+                    nul_count=extracted_text.count("\x00"),
+                )
+                extracted_text = extracted_text.replace("\x00", "").strip()
 
             # ── PII redaction (fail-closed) — only when there is text ──
             # Raises PIIUnavailableError when the policy cannot be fetched
             # or redaction fails — update_extracted_text, the enrichment
             # bit, and the commit are all skipped and @with_retry retries.
-            if extracted_text is not None:
+            if extracted_text:
                 extracted_text = await _redact_extracted_text(
                     extracted_text,
                     user_id=user_id,

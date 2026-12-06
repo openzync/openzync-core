@@ -78,8 +78,9 @@ class EntityRepository:
                 "Graph backend is not configured for this user."
             )
 
-        # Check if entity with this name already exists (for logging only)
-        existing = await self.get_entity_by_name(user_id, project_id, name)
+        # Exact-name pre-check (the backends' MERGE key): drives the
+        # created/existing/updated classification below.
+        existing = await self._get_exact_entity(user_id, project_id, name)
         action = "created"
         changed_fields: list[str] = []
 
@@ -103,6 +104,10 @@ class EntityRepository:
                 entity_type=entity_type,
                 summary=summary,
             )
+            # Surface the pre-upsert classification (created / existing /
+            # updated) on the returned node so callers can tell a newly
+            # created entity from an updated one without a second lookup.
+            entity["action"] = action
             logger.info(
                 "entity_repository.entity_upserted",
                 extra={
@@ -133,6 +138,74 @@ class EntityRepository:
             raise GraphBackendUnavailableError(
                 "Entity repository operation failed: upsert_entity."
             ) from exc
+
+    async def _get_exact_entity(
+        self,
+        user_id: UUID,
+        project_id: UUID,
+        name: str,
+    ) -> dict | None:
+        """Find an entity by exact normalized name — the backends' MERGE key.
+
+        Both graph backends upsert on ``name.lower().strip()`` only (type
+        is an attribute, upgraded Custom→specific on match; SurrealDB
+        ``create_entity`` / FalkorDB ``MERGE (n:Entity {name})``), so the
+        created/existing decision must key on that exact normalized name.
+        The fuzzy substring match in :meth:`get_entity_by_name` would
+        call a brand-new "Alice" node "existing" because "Alice Johnson"
+        matched, and would miss that the backend is about to CREATE.
+        Type is deliberately not part of the match: a same-name node with
+        a different type is the node the backend will update, and the
+        caller's changed-fields diff flags the type upgrade.
+
+        Residual: recall is still BM25 top-10 search, and the check races
+        concurrent writers — a node the search misses (or a rival run
+        creating between check and upsert) reads as "created".
+
+        Args:
+            user_id: Tenant scope.
+            project_id: Project scope.
+            name: Entity name to match exactly (normalized here).
+
+        Returns:
+            The entity dict on an exact normalized-name match, else ``None``.
+
+        Raises:
+            GraphBackendUnavailableError: If the backend search fails.
+        """
+        if self._backend is None:
+            raise GraphBackendUnavailableError(
+                "Graph backend is not configured for this user."
+            )
+
+        try:
+            results = await self._backend.search_entities(
+                user_id=user_id,
+                project_id=project_id,
+                query=name,
+                limit=10,
+            )
+        except Exception as exc:
+            logger.error(
+                "entity_repository.get_exact_entity_failed",
+                extra={
+                    "user_id": str(user_id),
+                    "project_id": str(project_id),
+                    "entity_name": name,
+                },
+                exc_info=True,
+            )
+            raise GraphBackendUnavailableError(
+                "Entity repository operation failed: get_exact_entity."
+            ) from exc
+        normalized = name.strip().lower()
+        for result in results:
+            if (
+                isinstance(result, dict)
+                and str(result.get("name") or "").strip().lower() == normalized
+            ):
+                return result
+        return None
 
     async def get_entity_by_name(
         self,
@@ -247,6 +320,30 @@ class EntityRepository:
 
         # Create relationship
         try:
+            # Both backends MERGE edges by (source, type, target) and
+            # return the EXISTING edge id on re-mention, so callers cannot
+            # distinguish created-vs-existing from the result alone.
+            # Pre-check the subject's outgoing edges for this predicate
+            # and flag additions on the returned dict (additive key —
+            # existing keys/None contract unchanged). Residual: two
+            # concurrent runs can both pass the check (no cross-run lock),
+            # and >200 same-predicate edges overflow the single page.
+            edges_page = await self._backend.list_entity_edges(
+                user_id=user_id,
+                project_id=project_id,
+                entity_id=UUID(subject_node["id"]),
+                predicate=predicate,
+                limit=200,
+            )
+            edge_items = (
+                edges_page.get("items") if isinstance(edges_page, dict) else []
+            )
+            edge_existed = isinstance(edge_items, list) and any(
+                isinstance(edge, dict)
+                and str(edge.get("source_id") or "") == str(subject_node["id"])
+                and str(edge.get("target_id") or "") == str(object_node["id"])
+                for edge in edge_items
+            )
             relationship = await self._backend.create_relationship(
                 user_id=user_id,
                 project_id=project_id,
@@ -254,6 +351,7 @@ class EntityRepository:
                 target_id=UUID(object_node["id"]),
                 relationship_type=predicate,
             )
+            relationship["created"] = not edge_existed
             logger.info(
                 "entity_repository.relationship_created",
                 extra={
