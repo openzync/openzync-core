@@ -60,12 +60,10 @@ class TestGraphStatsTotals:
 
         async with isolated_app.state.db_session_factory() as db:
             service = GraphStatsService(db, backend)  # type: ignore[arg-type]
-            total, recent = await service.entity_totals(
-                user_id, [project_a, project_b]
-            )
+            pairs = [(user_id, project_a), (user_id, project_b)]
+            total, recent = await service.entity_totals(pairs)
             per_day = await service.entity_counts_per_day(
-                user_id,
-                [project_a, project_b],
+                pairs,
                 start=now - timedelta(days=7),
                 end_exclusive=now + timedelta(days=1),
             )

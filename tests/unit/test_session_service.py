@@ -603,3 +603,43 @@ class TestSessionService:
             self.ORG_ID, self.PROJECT_ID, []
         ) == set()
         mock_repo.get_episodes_with_llm_rows.assert_not_awaited()
+
+    # ── _observation_count (backend-backed; replaces deleted
+    # SessionRepository.get_observation_count tests) ──────────────────────
+
+    @pytest.mark.asyncio
+    async def test_observation_count_no_resolver_returns_zero(self) -> None:
+        """No graph resolver configured → 0 (the only fail-soft case)."""
+        service, _ = self._make_service()
+        service._graph_resolver = None
+
+        assert await service._observation_count(self.ORG_ID, self.PROJECT_ID) == 0
+
+    @pytest.mark.asyncio
+    async def test_observation_count_sums_backend_pages(self) -> None:
+        """Backend cursor pagination is walked and page sizes summed."""
+        service, _ = self._make_service()
+        backend = AsyncMock()
+        backend.get_observations = AsyncMock(
+            side_effect=[
+                {"items": [{}, {}], "has_more": True, "next_cursor": "c2"},
+                {"items": [{}], "has_more": False, "next_cursor": None},
+            ]
+        )
+        service._graph_resolver = AsyncMock(return_value=backend)
+
+        count = await service._observation_count(self.ORG_ID, self.PROJECT_ID)
+
+        assert count == 3
+        assert backend.get_observations.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_observation_count_backend_error_propagates(self) -> None:
+        """A get_observations failure propagates — never swallowed to 0."""
+        service, _ = self._make_service()
+        backend = AsyncMock()
+        backend.get_observations = AsyncMock(side_effect=RuntimeError("graph down"))
+        service._graph_resolver = AsyncMock(return_value=backend)
+
+        with pytest.raises(RuntimeError, match="graph down"):
+            await service._observation_count(self.ORG_ID, self.PROJECT_ID)

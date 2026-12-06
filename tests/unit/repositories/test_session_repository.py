@@ -443,36 +443,6 @@ class TestSessionRepository:
             "pending_enrichment_count": 0,
         }
 
-    # ── get_observation_count ──────────────────────────────────────────────────
-
-    async def test_get_observation_count(
-        self, repo: SessionRepository, mock_db: AsyncMock
-    ) -> None:
-        """get_observation_count returns the count."""
-        mock_result = MagicMock()
-        mock_result.scalar.return_value = 42
-        mock_db.execute.return_value = mock_result
-
-        count = await repo.get_observation_count(
-            user_id=self.ORG_ID, project_id=self.PROJECT_ID
-        )
-
-        assert count == 42
-
-    async def test_get_observation_count_zero(
-        self, repo: SessionRepository, mock_db: AsyncMock
-    ) -> None:
-        """get_observation_count returns 0 when no observations."""
-        mock_result = MagicMock()
-        mock_result.scalar.return_value = 0
-        mock_db.execute.return_value = mock_result
-
-        count = await repo.get_observation_count(
-            user_id=self.ORG_ID, project_id=self.PROJECT_ID
-        )
-
-        assert count == 0
-
     # ── batch_get_stats ────────────────────────────────────────────────────────
 
     async def test_batch_get_stats(

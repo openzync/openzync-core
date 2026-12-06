@@ -906,17 +906,9 @@ class TestFormFlexibleSupersession:
         user_id: UUID,
         project_id: UUID = PROJECT_ID,
     ) -> None:
-        async with AsyncSession(engine) as db:
-            await db.execute(
-                sa_text(
-                    "INSERT INTO graph_entities "
-                    "(id, user_id, project_id, name, entity_type) "
-                    "VALUES (:eid, :uid, :pid, :name, 'person') "
-                    "ON CONFLICT (id) DO NOTHING"
-                ),
-                {"eid": entity_id, "uid": user_id, "pid": project_id, "name": name},
-            )
-            await db.commit()
+        # Entities live in the graph backend now (PG graph_entities dropped):
+        # facts carry entity UUID identity only, so no PG row is seeded.
+        return None
 
     def _entity_triple(
         self, subj_entity: UUID, obj_entity: UUID, content: str
@@ -979,11 +971,10 @@ class TestFormFlexibleSupersession:
         """Entity precedence — two entity-linked facts with identical SPO
         TEXT but different UUIDs are distinct entities: no supersession.
 
-        ``uq_graph_entities_org_name`` forbids two canonical entities named
-        alike in one org, so the fixture creates the two entities under
-        different canonical names while both FACTS record identical surface
-        text — exactly the disambiguation case the entity match protects
-        (distinct same-named entities must never supersede each other).
+        The fixture uses distinct entity UUIDs (under different canonical
+        names) while both FACTS record identical surface text — exactly the
+        disambiguation case the entity match protects (distinct same-named
+        entities must never supersede each other).
         """
         user_id = _new_uuid()
         rob_a, rob_b = _new_uuid(), _new_uuid()
