@@ -89,7 +89,7 @@ def validate_llm_config(cfg: LLMConfig) -> None:
         names = ", ".join(display.get(f, f) for f in missing)
         raise LLMConfigurationError(
             f"{provider_name} backend requires {names} in per-user "
-            "configuration.  Set it via PATCH /admin/platform-config."
+            "configuration.  Set it via PATCH /v1/me/config."
         )
 
 

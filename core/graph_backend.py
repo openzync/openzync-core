@@ -171,7 +171,7 @@ class GraphBackendDispatcher:
                 f"Unknown graph backend: '{backend_name}'. "
                 f"Available backends: {list(self._registry.keys())}. "
                 f"Set graph_backend in the platform configuration "
-                f"via PATCH /admin/platform-config."
+                f"via PATCH /v1/me/config."
             )
 
         # Backend-specific kwargs — each backend receives only the

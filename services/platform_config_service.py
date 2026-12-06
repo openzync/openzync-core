@@ -1,14 +1,10 @@
-"""Platform config service — CRUD backed by the DB.
+"""Platform config service — reads backed by the DB.
 
-This service orchestrates the config update flow:
-1. Validate the update payload.
-2. Delegate to ``core.platform_config`` for the DB update + cache invalidation.
-3. Return the stored config.
+Writes go through ``PATCH /v1/me/config`` (``UserConfigService``).
 
 Wire-up in router::
 
     config = await platform_config_service.get_config(user_id)
-    result = await platform_config_service.update_config(user_id, payload)
 """
 
 from __future__ import annotations
@@ -19,13 +15,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.platform_config import get_platform_config
-from core.platform_config import (
-    update_platform_config as core_update_platform_config,
-)
-from schemas.platform_config import (
-    PlatformConfigBase,
-    UpdatePlatformConfigRequest,
-)
+from schemas.platform_config import PlatformConfigBase
 
 
 class PlatformConfigService:
@@ -52,29 +42,6 @@ class PlatformConfigService:
         """
         return await get_platform_config(
             user_id,
-            redis=self._redis,
-            db=self._db,
-        )
-
-    async def update_config(
-        self, user_id: UUID, payload: UpdatePlatformConfigRequest
-    ) -> PlatformConfigBase:
-        """Partially update an user's configuration.
-
-        Only the fields explicitly set in *payload* are updated.  Fields
-        set to ``None`` are removed from the stored config.  The cache is
-        invalidated after the update.
-
-        Args:
-            user_id: The owner user UUID.
-            payload: The fields to update.
-
-        Returns:
-            The freshly stored config after the update.
-        """
-        return await core_update_platform_config(
-            user_id,
-            update_data=payload,
             redis=self._redis,
             db=self._db,
         )

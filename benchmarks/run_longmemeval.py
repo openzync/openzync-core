@@ -498,10 +498,10 @@ async def _ensure_project(
     return project_id, True
 
 
-async def _set_org_graph_backend(
+async def _set_user_graph_backend(
     client: httpx.AsyncClient, token: str, graph_backend: str = "falkordb"
 ) -> dict[str, Any]:
-    """Update the org-level graph backend configuration.
+    """Update the user's graph backend configuration via ``PATCH /v1/me/config``.
 
     Used to toggle between full pipeline and baseline (no graph) modes.
 
@@ -511,13 +511,13 @@ async def _set_org_graph_backend(
         graph_backend: ``"falkordb"`` (full) or ``"none"`` (baseline).
 
     Returns:
-        The updated org config response.
+        The updated user config response.
     """
     resp = await _request_with_retry(
         client,
         "PATCH",
-        "/admin/platform-config",
-        json={"graph_backend": graph_backend},
+        "/v1/me/config",
+        json={"config": {"graph_backend": graph_backend}},
         headers=_auth_header(token),
     )
     return resp.json()
@@ -1081,8 +1081,8 @@ async def run_benchmark(
     baseline_checkpoint: Checkpoint | None = None
     if cfg.baseline:
         logger.info("Running baseline mode — disabling graph backend...")
-        # Switch org config to disable graph backend
-        await _set_org_graph_backend(api_client, token, graph_backend="none")
+        # Switch user config to disable graph backend
+        await _set_user_graph_backend(api_client, token, graph_backend="none")
         try:
             # Separate manifest (label "baseline") so the two runs never
             # cross-resume — the fingerprint includes the label.
@@ -1118,7 +1118,7 @@ async def run_benchmark(
             )
         finally:
             # Restore graph backend
-            await _set_org_graph_backend(api_client, token, graph_backend="falkordb")
+            await _set_user_graph_backend(api_client, token, graph_backend="falkordb")
 
     # ── Compute metrics and output ─────────────────────────────────────────
     metrics_full = compute_accuracy(results_full)

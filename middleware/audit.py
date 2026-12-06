@@ -124,8 +124,9 @@ EXEMPT_PATHS: frozenset = frozenset({
 # - ``routers/admin_webhooks.py`` POST "/v1/admin/webhooks" → create (and any
 #   future rotate route added there) returns the raw webhook signing secret —
 #   shown exactly once to the caller.
-# - ``routers/admin_platform_config.py`` PATCH "/admin/platform-config"
-#   → responses echo the stored config, which may include unmasked LLM keys.
+# - ``routers/me.py`` PATCH "/v1/me/config"
+#   → responses echo the stored override + effective config, which may
+#   include unmasked LLM keys.
 # - ``routers/auth.py`` POST "/v1/auth/invites/accept" → returns the JWT
 #   access + refresh pair.  The magic-link flow is unauthenticated, so the
 #   audit middleware cannot derive user_id from request state — the tokens
@@ -138,7 +139,7 @@ EXEMPT_PATHS: frozenset = frozenset({
 # response (org name, invitee email/name) contains no secrets.
 WEBHOOK_SECRET_RESPONSE_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/v1/admin/webhooks"),
-    ("PATCH", "/admin/platform-config"),
+    ("PATCH", "/v1/me/config"),
     ("POST", "/v1/auth/invites/accept"),
 })
 

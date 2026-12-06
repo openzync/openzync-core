@@ -49,7 +49,7 @@ class CacheService:
             raise ValueError(
                 "default_ttl is required. "
                 "Set context_cache_ttl in the platform configuration "
-                "via PATCH /admin/platform-config."
+                "via PATCH /v1/me/config."
             )
         self._redis = redis
         self._default_ttl: int = default_ttl

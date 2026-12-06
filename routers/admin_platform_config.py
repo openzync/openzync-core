@@ -27,7 +27,6 @@ from core.redis import get_redis_or_none
 from dependencies.auth import require_permission
 from dependencies.db import get_db
 from schemas.platform_config import (
-    PlatformConfigBase,
     PlatformConfigResponse,
     TestPlatformConfigRequest,
     TestPlatformConfigResponse,
@@ -124,7 +123,7 @@ async def get_platform_config_defaults() -> UpdatePlatformConfigRequest:
 
     These are **not** the stored config — they are starter values for the
     onboarding form.  The user reviews and adjusts them before saving via
-    ``PATCH /admin/platform-config``.
+    ``PATCH /v1/me/config``.
     Empty-string secrets are intentional (frontend treats "" as unset —
     the user MUST fill them in; never persist the placeholder).
 
@@ -166,35 +165,6 @@ async def get_platform_config(
     """
     stored = await service.get_config(UUID(user_id))
     return PlatformConfigResponse(stored=stored)
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# PATCH — Partial update
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-@router.patch(
-    "",
-    response_model=PlatformConfigBase,
-)
-@audit_action("config.update", "config", "Configuration updated")
-async def update_platform_config(
-    body: UpdatePlatformConfigRequest,
-    _user_id: str = Depends(require_permission("configuration:write")),
-    service: PlatformConfigService = Depends(_get_config_service),
-) -> PlatformConfigBase:
-    """Partially update the user's configuration.
-
-    Only fields explicitly provided in the request body are updated.
-    Set a field to ``null`` to remove it from the stored config (it
-    will be returned as ``null`` on subsequent reads).  Exception:
-    ``graph_backend`` ``null`` persists as disabled (stored ``None``)
-    rather than removing the key.
-
-    Requires an API key with ``admin:write`` scope or a JWT dashboard
-    session.
-    """
-    return await service.update_config(UUID(_user_id), body)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

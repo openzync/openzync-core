@@ -2,7 +2,8 @@
 
 ⚠️ BREAKING: ``GET/PATCH /admin/system/config`` are removed (dead surface —
 every key 422'd / returned ``{}``; no prod caller). Use
-``GET/PATCH /admin/system/registration`` and ``GET/PATCH /admin/platform-config``.
+``GET/PATCH /admin/system/registration`` and ``GET /admin/platform-config``
+(writes via ``PATCH /v1/me/config``).
 
 Every endpoint requires an explicit permission grant (JWT dashboard
 session): ``configuration:read``/``configuration:write`` for
@@ -20,8 +21,8 @@ org): ``GET /admin/system/orgs``, ``POST .../approve``,
 ``POST .../reject`` are gone.
 ⚠️ BREAKING: cross-user ``GET/PATCH /admin/system/orgs/{user_id}/config``
 are removed — per-user config is self-serve via
-``GET/PATCH /admin/platform-config`` (single-platform mode made the
-cross-user variants meaningless).
+``GET /admin/platform-config`` / ``PATCH /v1/me/config`` (single-platform
+mode made the cross-user variants meaningless).
 
 Endpoints:
     GET    /admin/system/registration                  — instance registration mode

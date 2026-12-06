@@ -13,9 +13,10 @@ Resolution order:
 There is **no** env-var fallback — if a field is not set in the DB it is
 returned as ``None`` and the caller decides what to do.
 
-On config update the cache is invalidated inline; invalidation failures are
-logged at ERROR and abort the save (503) — the flush-only DB write rolls
-back via the request transaction, so stale config is never a successful save.
+Writes go through ``PATCH /v1/me/config``, which invalidates the cache
+inline; invalidation failures abort the save (503) — the flush-only DB
+write rolls back via the request transaction, so stale config is never a
+successful save.
 """
 
 from __future__ import annotations
@@ -29,14 +30,10 @@ import structlog
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.exceptions import ServiceUnavailableError
 from core.exceptions import (
     ValidationError as PlatformConfigValidationError,
 )
-from schemas.platform_config import (
-    PlatformConfigBase,
-    UpdatePlatformConfigRequest,
-)
+from schemas.platform_config import PlatformConfigBase
 
 logger = logging.getLogger(__name__)
 
@@ -107,33 +104,10 @@ def _with_graph_default(raw: dict[str, Any]) -> PlatformConfigBase:
             message=(
                 "Stored platform config failed validation in field(s): "
                 f"{', '.join(fields) or 'unknown'}. "
-                "Fix via PATCH /admin/platform-config."
+                "Fix via PATCH /v1/me/config."
             ),
             detail={"fields": fields},
         ) from None
-
-
-def _require_surreal_configured(graph_backend: str | None) -> None:
-    """Reject selecting the surrealdb backend when SurrealDB is unconfigured.
-
-    Presence check only — no dial-out, no probe.
-
-    Args:
-        graph_backend: The merged ``graph_backend`` value (stored + candidate).
-
-    Raises:
-        PlatformConfigValidationError: If ``graph_backend == "surrealdb"``
-            while ``OZ_SURREALDB_URL`` is unset/empty.
-    """
-    if graph_backend != "surrealdb":
-        return
-    from core.config import get_settings  # noqa: PLC0415 — lazy, avoids import cycle
-
-    if not get_settings().SURREALDB_URL:
-        logger.warning("platform_config.surrealdb_unconfigured_rejected")
-        raise PlatformConfigValidationError(
-            message="graph_backend 'surrealdb' requires OZ_SURREALDB_URL to be set",
-        )
 
 
 async def get_platform_config(
@@ -229,104 +203,3 @@ async def get_platform_config(
 
     return platform_config
 
-
-async def update_platform_config(
-    user_id: UUID,
-    update_data: UpdatePlatformConfigRequest | dict[str, Any],
-    redis: redis.asyncio.Redis | None = None,
-    db: AsyncSession | None = None,
-) -> PlatformConfigBase:
-    """Update stored user config in the DB, invalidate cache, return fresh config.
-
-    Performs a one-level-deep merge: provided keys replace existing stored
-    values; nested dicts (e.g. ``enrichment``) merge key-by-key instead of
-    replacing wholesale.  Keys set to ``None`` are removed from the stored
-    config (returning ``None`` on next read) — including nested keys, so
-    ``{"enrichment": {"facts": None}}`` resets just the ``facts`` toggle
-    (restoring its default ``True``) without touching sibling toggles.
-    Exception: ``graph_backend`` is exempt — an explicit ``None`` persists
-    as ``None`` in the stored JSONB (graph disabled) instead of popping
-    the key (which would re-default to ``"falkordb"`` on read).
-
-    The DB (``users.config_override``) is the sole authoritative store —
-    there is no dual-write.
-
-    Args:
-        user_id: The user UUID.
-        update_data: Fields to update.  Can be a :class:`UpdatePlatformConfigRequest`
-            or a plain dict.
-        redis: An optional async Redis client (for cache invalidation).
-        db: Async DB session for the read/write.  Required.
-
-    Returns:
-        The freshly stored config after the update.
-
-    Raises:
-        ServiceUnavailableError: If Redis cache invalidation fails — the
-            save is aborted and the flush-only write rolls back via the
-            request-scoped transaction.
-    """
-    if isinstance(update_data, UpdatePlatformConfigRequest):
-        update_dict = update_data.model_dump(exclude_unset=True)
-    else:
-        update_dict = update_data
-
-    if db is None:
-        raise RuntimeError("update_platform_config requires a DB session")
-    from repositories.user_repository import UserRepository  # noqa: PLC0415 — lazy, avoids import cycle
-
-    repo = UserRepository(db)
-
-    # 1. Read existing config from DB
-    existing = dict(await repo.get_config_override(user_id))
-
-    # 2. Merge: provided keys override; None values remove the key.
-    # Nested dicts merge one level deep so a partial ``enrichment``
-    # patch (or a nested ``None`` reset) never wipes sibling keys.
-    for key, value in update_dict.items():
-        if value is None:
-            if key == "graph_backend":
-                existing[key] = None
-            else:
-                existing.pop(key, None)
-        elif isinstance(value, dict) and isinstance(existing.get(key), dict):
-            nested = dict(existing[key])
-            for nested_key, nested_value in value.items():
-                if nested_value is None:
-                    nested.pop(nested_key, None)
-                else:
-                    nested[nested_key] = nested_value
-            existing[key] = nested
-        else:
-            existing[key] = value
-
-    # Reject a merged surrealdb backend when SurrealDB is unconfigured —
-    # evaluated on the merged value so PATCH-other-fields while surrealdb
-    # is stored and PUT replace are covered too. Switching away from
-    # surrealdb is always allowed.
-    _require_surreal_configured(existing.get("graph_backend"))
-
-    # 3. Write to DB (authoritative store)
-    await repo.set_config_override(user_id, existing)
-
-    # 4. Invalidate Redis cache
-    if redis is not None:
-        cache_key = f"{CACHE_KEY_PREFIX}:{user_id}"
-        try:
-            await redis.delete(cache_key)
-        except Exception as exc:
-            logger.error(
-                "platform_config.cache_invalidation_failed",
-                extra={"user_id": str(user_id), "request_id": _request_id()},
-                exc_info=True,
-            )
-            raise ServiceUnavailableError(
-                message=(
-                    "Config cache invalidation failed; save rolled back. "
-                    "Retry when Redis is available."
-                ),
-                detail={"user_id": str(user_id)},
-            ) from exc
-
-    # 5. Re-read from DB (cache is cold — forces fresh read)
-    return await get_platform_config(user_id, redis=redis, db=db, skip_cache=True)

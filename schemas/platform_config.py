@@ -431,7 +431,7 @@ class PlatformConfigBase(BaseModel):
         if self.llm_backend is None:
             raise LLMConfigurationError(
                 "No LLM backend configured.  Set llm_backend via "
-                "PATCH /admin/platform-config."
+                "PATCH /v1/me/config."
             )
         return LLMConfig(
             provider=LLMProvider(self.llm_backend),
@@ -453,8 +453,9 @@ class PlatformConfigBase(BaseModel):
 
 
 class UpdatePlatformConfigRequest(BaseModel):
-    """Request body for ``PATCH /admin/platform-config``.
+    """Defaults payload returned by ``GET /admin/platform-config/defaults``.
 
+    A payload of this shape is saved via ``PATCH /v1/me/config``.
     Same shape as ``PlatformConfigBase`` — every field is optional, only provided
     fields are updated.  Set a field to ``null`` to remove it (the caller
     will receive ``None`` for that field on the next read) — except
