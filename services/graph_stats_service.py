@@ -1,8 +1,7 @@
 """Backend-backed graph aggregates for admin observability endpoints.
 
-Replaces direct reads of the PostgreSQL graph stub tables
-(``graph_entities`` / ``graph_observations`` / ``graph_relationships`` —
-never written by the FalkorDB/SurrealDB paths) with counts derived from
+Replaces direct reads of the former PostgreSQL graph stub tables
+(never written by the FalkorDB/SurrealDB paths) with counts derived from
 the platform-configured graph backend (``get_all_entities``,
 ``get_all_relationships``, paginated ``get_observations``) plus Python-side
 aggregation.  Only aggregate numbers leave this service — entity rows are

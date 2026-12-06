@@ -21,12 +21,12 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.exceptions import ExternalServiceError
-from models.graph_observation import ObservationType
 from services.observations.descriptions import DescriptionMixin
 from services.observations.detectors import DetectionMixin
 from domain.value_objects.observation_patterns import (
     BehavioralPattern,
     CoOccurrencePattern,
+    ObservationType,
     TemporalGapPattern,
 )
 from services.observations.patterns import (

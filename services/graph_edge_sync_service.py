@@ -3,9 +3,8 @@
 Phase 2 closes the superseded fact's range (``valid_to = now``); Phase 3
 synchronises that transition into the graph backends so edges stay
 temporally correct.  Edges are triple-keyed ``(source_id, target_id,
-relationship_type)`` on ``graph_relationships`` with a partial unique
-index ``WHERE invalid_at IS NULL`` — at most ONE active edge per triple,
-merged across facts.
+relationship_type)`` in the graph backend — at most ONE active edge
+per triple, merged across facts.
 
 The expire set is computed per the D1 supersession rule (architect ADR):
 

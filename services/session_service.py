@@ -191,7 +191,11 @@ class SessionService:
             raise NotFoundError(f"Session {session_id} not found")
 
         stats = await self._repo.get_stats(session_id)
-        observation_count = await self._repo.get_observation_count(user_id, project_id) if project_id else 0
+        observation_count = (
+            await self._observation_count(user_id, project_id)
+            if project_id
+            else 0
+        )
 
         return SessionResponse.model_validate(
             session_to_dict(
@@ -457,6 +461,60 @@ class SessionService:
                 },
             )
             return None
+
+    async def _observation_count(self, user_id: UUID, project_id: UUID) -> int:
+        """Count backend observations for a project by cursor pagination.
+
+        Args:
+            user_id: The user UUID for tenant isolation.
+            project_id: The project UUID for graph scoping.
+
+        Returns:
+            Total observation count, or ``0`` when no backend resolves
+            (resolver unset, graph disabled, or backend unavailable —
+            logged loudly; the only fail-soft case here).
+
+        Raises:
+            Exception: Any ``get_observations`` backend failure
+                propagates to the caller — never swallowed.
+        """
+        backend = await self._resolve_graph_backend(user_id, project_id)
+        if backend is None:
+            logger.warning(
+                "session.observation_count.backend_unresolved",
+                extra={
+                    "user_id": str(user_id),
+                    "project_id": str(project_id),
+                },
+            )
+            return 0
+        # ⚠️ shortcut: fetch-all-to-count per session detail; upgrade
+        # when the backend gains a count method.
+        total = 0
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+        while True:
+            page = await backend.get_observations(
+                user_id, project_id, limit=200, cursor=cursor,
+            )
+            total += len(page.get("items") or [])
+            if not page.get("has_more"):
+                break
+            next_cursor = page.get("next_cursor")
+            if next_cursor is None or next_cursor in seen_cursors:
+                logger.warning(
+                    "session.observation_count.pagination_stalled",
+                    extra={
+                        "user_id": str(user_id),
+                        "project_id": str(project_id),
+                        "cursor": str(cursor),
+                        "next_cursor": str(next_cursor),
+                    },
+                )
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return total
 
     async def _has_no_entity_links(
         self,

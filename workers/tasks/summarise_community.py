@@ -94,7 +94,7 @@ async def summarise_community(ctx: dict, user_id: str | None = None) -> dict:
                 await rls.set_bypass_rls(db, True)
                 # Discover eligible users via the Organization table — each
                 # user's resolved backend answers authoritatively for entity
-                # counts via get_all_entities().  Direct GraphEntity ORM
+                # counts via get_all_entities().  Direct PG graph-ORM
                 # queries are incorrect for non-Postgres backends.
                 result = await db.execute(select(Organization.id))
                 all_user_ids = [r[0] for r in result.all()]

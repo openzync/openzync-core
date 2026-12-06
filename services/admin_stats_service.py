@@ -38,8 +38,8 @@ class AdminStatsService:
     ) -> OrgStatsResponse:
         """Return windowed aggregate counts for the platform.
 
-        Observations are backend-backed (the PG ``graph_observations``
-        stub is never written on FalkorDB/SurrealDB paths) and counted
+        Observations are backend-backed (the former PG stub table is
+        never written on FalkorDB/SurrealDB paths) and counted
         within the same window as the other metrics; every other count
         comes from Postgres. The graph fan-out reads each project
         under its owner's ID (owner-correct pairs), so site-wide and

@@ -3,7 +3,7 @@
 Runs as a low-priority ARQ worker task triggered after
 ``link_entities_to_episode`` (bit 3) completes.  Detects co-occurrence,
 temporal, and behavioral patterns across all project graph data, generates
-natural-language descriptions, and persists them to ``graph_observations``.
+natural-language descriptions, and upserts them via the graph backend.
 
 Bitmask:
     Checks ``episodes.enrichment_status`` bit 6 before running (idempotent).
@@ -57,8 +57,8 @@ async def compute_observations(
     """Run graph-topology observations pass for a project.
 
     Triggered after ``link_entities_to_episode`` sets bit 3.  Performs
-    a full project scan of graph topology data and persists observations
-    to ``graph_observations``.
+    a full project scan of graph topology data and upserts observations
+    via the graph backend.
 
     Pipeline:
         1. Set RLS context (``app.user_id``) for user-scoped DB work.

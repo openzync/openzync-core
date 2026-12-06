@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 from uuid import UUID
 
 
@@ -17,7 +18,7 @@ class CoOccurrencePattern:
         entity_b_name: Name of the second entity.
         co_count: Number of episodes where both entities appear.
         total_episodes: Total number of episodes in the project.
-        relationship_ids: UUIDs of graph_relationships connecting
+        relationship_ids: UUIDs of backend relationships connecting
             these two entities (if any).
     """
 
@@ -78,3 +79,29 @@ class BehavioralPattern:
     frequent_predicates: dict[str, int]  # predicate → count
     total_facts: int
     description_hint: str
+
+
+class ObservationType(StrEnum):
+    """Canonical observation types for graph-topology analysis.
+
+    Adding a new type:
+        1. Add a new member here.
+        2. Add a detection method in ``ObservationService``.
+        3. Add a branch in ``_build_template_description()``.
+    """
+
+    CO_OCCURRENCE = "co_occurrence"
+    """Two entities co-appear in episodes above a frequency threshold."""
+
+    TEMPORAL_PATTERN = "temporal_pattern"
+    """An entity's appearances follow a notable temporal cadence
+    (periodic, widening gaps, burst, etc.)."""
+
+    BEHAVIORAL_PATTERN = "behavioral_pattern"
+    """An entity's facts or relationships show a consistent behavior
+    pattern (e.g., always asks about pricing before churning)."""
+
+    # Future types (uncomment when implemented):
+    # COMMUNITY_BELONGS_TO = "community_belongs_to"
+    # ANOMALY = "anomaly"
+    # CENTRALITY = "centrality"
