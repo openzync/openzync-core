@@ -112,6 +112,10 @@ async def reconcile_graph_edges(ctx: dict[str, Any]) -> str:
         # session, so it survives a commit instead of silently vanishing.
         await rls.set_bypass_rls(db, True)
         projects = await ProjectRepository(db).list_all(include_archived=True)
+        # Materialize plain tuples now: the per-project rollback handlers
+        # expire attached ORM instances, and lazy-loading them in async
+        # context on the next iteration would raise MissingGreenlet.
+        project_pairs = [(p.user_id, p.id) for p in projects]
 
         # ⚠️ scalability: the scan below is unbounded (every project, every
         # backend edge); RECONCILE_BATCH_SIZE caps enqueues only — a tick
@@ -120,12 +124,10 @@ async def reconcile_graph_edges(ctx: dict[str, Any]) -> str:
         backend_cache: dict[UUID, Any] = {}
         failed_owners: set[UUID] = set()
 
-        for project in projects:
+        for owner_id, project_id in project_pairs:
             if enqueued >= RECONCILE_BATCH_SIZE:
                 truncated = True
                 break
-            owner_id: UUID = project.user_id
-            project_id: UUID = project.id
 
             if owner_id in failed_owners:
                 continue
@@ -145,6 +147,12 @@ async def reconcile_graph_edges(ctx: dict[str, Any]) -> str:
                             "error": str(exc),
                         },
                     )
+                    # Resolution queries user config on the shared session;
+                    # a DB failure there poisons it for the rest of the
+                    # tick.  Roll back, then re-apply the bypass (SET LOCAL
+                    # is discarded by the rollback).
+                    await db.rollback()
+                    await rls.set_bypass_rls(db, True)
                     continue
             backend = backend_cache[owner_id]
             if backend is None:
@@ -184,6 +192,13 @@ async def reconcile_graph_edges(ctx: dict[str, Any]) -> str:
                         "error": str(exc),
                     },
                 )
+                # The facts query runs on the shared session; a DB failure
+                # poisons it for the rest of the tick.  Roll back and
+                # re-apply the bypass (SET LOCAL is discarded by the
+                # rollback).  Safe even for backend-only faults: this
+                # session stages no writes (enqueues go to Redis).
+                await db.rollback()
+                await rls.set_bypass_rls(db, True)
                 continue
 
             for rel in rels:
