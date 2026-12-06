@@ -87,8 +87,7 @@ class ProjectMembershipService:
 
         Raises:
             ValidationError: Empty email, bad role, already a member
-                (any status), deactivated account, or ``approval``
-                registration mode.
+                (any status), or deactivated account.
             ConflictError: Invite already pending for this email or project
                 membership, or a concurrent add won the race.
             AuthorizationError: ``invite_only`` registration mode.
@@ -165,17 +164,6 @@ class ProjectMembershipService:
                     ),
                     detail={
                         "code": "registration_invite_only",
-                        "email": mask_email(normalized),
-                    },
-                )
-            case "approval":
-                raise ValidationError(
-                    message=(
-                        f"User {normalized} must register and wait for "
-                        "approval before joining projects."
-                    ),
-                    detail={
-                        "code": "registration_approval_required",
                         "email": mask_email(normalized),
                     },
                 )

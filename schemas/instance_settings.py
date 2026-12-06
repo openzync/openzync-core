@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-RegistrationMode = Literal["open", "invite_only", "approval"]
+RegistrationMode = Literal["open", "invite_only"]
 """Allowed registration modes for the platform."""
 
 GraphBackendName = Literal["falkordb", "surrealdb", "none"]

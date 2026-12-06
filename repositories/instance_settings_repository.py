@@ -67,7 +67,7 @@ class InstanceSettingsRepository:
         mixin — mode logic lives here, never inline in callers.
 
         Returns:
-            One of ``open``, ``invite_only``, ``approval``.
+            One of ``open``, ``invite_only``.
         """
         row = await self.get()
         return row.registration_mode or "invite_only"

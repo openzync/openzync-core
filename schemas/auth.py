@@ -6,7 +6,6 @@ All auth schemas are request/response models — never stored or logged directly
 
 from __future__ import annotations
 
-from typing import Literal
 from uuid import UUID
 
 from pydantic import (
@@ -77,28 +76,6 @@ class SignupResponse(BaseModel):
     )
 
 
-class PendingOrgResponse(BaseModel):
-    """Signup response when the account enters the approval queue.
-
-    Returned instead of :class:`SignupResponse` when the platform
-    ``registration_mode`` is ``approval``: the user is created inactive
-    and an admin activates them later — no OTP is sent.
-    """
-
-    status: Literal["pending"] = Field(
-        default="pending",
-        description="Always ``pending`` — distinguishes this from SignupResponse.",
-    )
-    message: str = Field(
-        ...,
-        description="Human-readable confirmation message.",
-        examples=[
-            "Your account is pending approval. "
-            "You will receive an email when it is approved."
-        ],
-    )
-
-
 class ChangePasswordRequest(BaseModel):
     """Request body for ``POST /v1/auth/change-password``.
 
@@ -129,7 +106,7 @@ class RegistrationStatusResponse(BaseModel):
 
     registration_mode: RegistrationMode = Field(
         ...,
-        description="Platform registration mode: open, invite_only, approval.",
+        description="Platform registration mode: open, invite_only.",
     )
 
 

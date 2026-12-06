@@ -35,7 +35,7 @@ class InstanceSettingsService:
         """Update the platform registration mode.
 
         Args:
-            registration_mode: New mode (``open``/``invite_only``/``approval``,
+            registration_mode: New mode (``open``/``invite_only``,
                 validated at the schema boundary).
 
         Returns:
