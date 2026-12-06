@@ -119,7 +119,8 @@ class AuditLogService:
             actor_type: Exact-match filter on actor type.
             resource_type: Exact-match filter on resource type.
             resource_id: Exact-match filter on resource ID.
-            status_code: Filter by HTTP status code.
+            status_code: Filter by HTTP status code (single digit =
+                whole class, e.g. 2→2xx; otherwise exact).
             exclude_prefix: Comma-separated action prefixes to exclude.
             created_after: ISO 8601 — include entries after this.
             created_before: ISO 8601 — include entries before this.

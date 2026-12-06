@@ -139,7 +139,8 @@ class AuditLogRepository:
             actor_type: Exact-match filter on actor_type.
             resource_type: Exact-match filter on resource_type.
             resource_id: Exact-match filter on resource_id.
-            status_code: Exact-match filter on details->>status_code.
+            status_code: Filter on details->>status_code (single digit =
+                whole class, e.g. 2→2xx; otherwise exact).
             exclude_prefix: Comma-separated action prefixes to exclude.
             created_after: ISO 8601 timestamp (e.g. ``2026-07-31T10:00:00Z``)
                 — include entries after this.
@@ -177,7 +178,14 @@ class AuditLogRepository:
         if resource_id is not None:
             conditions.append(AuditLog.resource_id == resource_id)
         if status_code is not None:
-            conditions.append(AuditLog.details["status_code"].as_integer() == status_code)
+            if 0 <= status_code <= 9:
+                code = AuditLog.details["status_code"].as_integer()
+                conditions.append(code >= status_code * 100)
+                conditions.append(code < status_code * 100 + 100)
+            else:
+                conditions.append(
+                    AuditLog.details["status_code"].as_integer() == status_code
+                )
         if exclude_prefix:
             prefixes = [p.strip() for p in exclude_prefix.split(",") if p.strip()]
             if prefixes:

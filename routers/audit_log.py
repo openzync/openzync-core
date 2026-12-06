@@ -50,7 +50,13 @@ async def list_audit_logs(
     actor_type: str | None = Query(None, description="Filter by actor type (user, api_key, system)"),
     resource_type: str | None = Query(None, description="Filter by resource type"),
     resource_id: str | None = Query(None, description="Filter by resource ID"),
-    status_code: int | None = Query(None, description="Filter by HTTP status code"),
+    status_code: int | None = Query(
+        None,
+        description=(
+            "Filter by HTTP status code (single digit = whole class, "
+            "e.g. 2→2xx; otherwise exact)"
+        ),
+    ),
     exclude_prefix: str | None = Query(
         None,
         description="Comma-separated action prefixes to exclude (e.g. 'http.,auth.')",
