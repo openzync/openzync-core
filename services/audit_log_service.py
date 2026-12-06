@@ -147,10 +147,12 @@ class AuditLogService:
         )
 
     async def list_distinct_actions(self, user_id: UUID | None) -> list[str]:
-        """Return distinct action names for the user, sorted A–Z.
+        """Return distinct action names, sorted A–Z.
 
-        Same org scoping as :meth:`query_logs` — a concrete UUID
-        restricts to that user, ``None`` is platform-wide.
+        ``user_id=None`` means *platform-wide* — the caller's own
+        isolation decides what is visible (an RLS-bypass session sees
+        every row, including user-less rows); a concrete UUID restricts
+        to that user. Same scoping as :meth:`query_logs`.
 
         Args:
             user_id: Filter by user, or ``None`` for platform-wide.

@@ -201,6 +201,11 @@ class UserRepository:
         ``users`` SELECT policy only admits the caller's own row, which
         would hide every inviter except a self-invite.
 
+        ⚠️ Callers must not rely on an outer bypass surviving this call
+        (e.g. for DB work afterwards): the nested bypass resets
+        ``app.bypass_rls`` to ``'false'`` on exit, silently clearing it
+        (same nesting hazard as in services/invite_service.py).
+
         Args:
             user_id: The internal user UUID.
 

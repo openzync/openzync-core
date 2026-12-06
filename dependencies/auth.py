@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from core.rbac import (
+    PROJECT_PERMISSIONS,
     get_effective_permissions,
     get_must_change_password,
 )
@@ -155,8 +156,10 @@ async def _check_permission(
     Dispatches on ``request.state.auth_type``:
 
     - **API key**: the key's permission list
-      (``request.state.api_key_permissions``) must contain the required
-      permission.
+      (``request.state.api_key_permissions``), intersected with
+      ``PROJECT_PERMISSIONS``, must contain the required permission — a
+      key can never satisfy a non-project permission, even if a stale
+      or hand-edited key row carries one.
     - **JWT (dashboard user)**: the user must carry the permission in
       their explicit ``permissions`` column (Redis-cached for 60 s,
       fail-closed to deny — role is label-only).  Ownership of the
@@ -181,6 +184,14 @@ async def _check_permission(
         key_permissions: list[str] = getattr(
             request.state, "api_key_permissions", []
         )
+        # Enforce the project-only vocabulary at check time, not only at
+        # mint time: a hand-edited/legacy row (or stale cache entry)
+        # carrying e.g. platform:manage must never satisfy a non-project
+        # permission. Decision point is here — shared by
+        # require_permission / require_permission_or_self / direct callers.
+        key_permissions = [
+            p for p in key_permissions if p in PROJECT_PERMISSIONS
+        ]
         if required_permission not in key_permissions:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

@@ -157,6 +157,9 @@ class AuditLogRepository:
         # rows (no user) that a tenant must never see.  A tenant
         # admin reading the audit trail must not learn another tenant's
         # authentication attempts, their client IPs or their request ids.
+        # Exception: ``platform:manage`` handlers intentionally bypass RLS
+        # and pass ``user_id=None`` for sitewide reads — that gate, not
+        # this filter, is what authorizes seeing those rows.
         base = select(AuditLog)
         count_base = select(func.count(AuditLog.id))
 
