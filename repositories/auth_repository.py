@@ -119,7 +119,7 @@ class AuthRepository:
         Args:
             email: Email address (used as external_id too).
             password_hash: bcrypt hash of the password.  ``None`` for a
-                pending user (approval flow — no credential yet).
+                pending user (no credential yet).
             name: Optional display name.
             role: Role string (``'admin'`` or ``'member'``).
             must_change_password: Whether the user must set a new password
@@ -128,7 +128,7 @@ class AuthRepository:
                 to the model default (empty array — wildcard via role).
                 The service layer seeds role-appropriate defaults.
             is_active: ``False`` creates the row inactive atomically
-                (approval flow — no live-then-deactivate window).
+                (no live-then-deactivate window).
 
         Returns:
             The newly created User.

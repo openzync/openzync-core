@@ -25,7 +25,6 @@ from schemas.auth import (
     ChangePasswordRequest,
     DashboardUserResponse,
     LoginResponse,
-    PendingOrgResponse,
     SignupResponse,
     TokenResponse,
 )
@@ -706,35 +705,6 @@ def _raise_401():
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
 
 
-# ── Signup — pending-approval path ───────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_signup_pending_approval_201() -> None:
-    """Org-approval signup → 201 with flat {status, message}, no email key."""
-    app, mocks = _create_app()
-    mocks["auth_service"].signup.return_value = PendingOrgResponse(
-        status="pending",
-        message="Your organization is pending approval.",
-    )
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/auth/signup",
-            json={
-                "email": "admin@acme.com",
-                "password": "secure-p@ssword-123",
-            },
-        )
-
-    assert resp.status_code == 201
-    assert resp.json() == {
-        "status": "pending",
-        "message": "Your organization is pending approval.",
-    }
-
-
 @pytest.mark.asyncio
 async def test_signup_reserved_system_name_422() -> None:
     """Organization name 'SYSTEM' → 422 with the loud reserved-name detail."""
@@ -814,14 +784,14 @@ async def test_registration_status_200_flat_defaults() -> None:
 
 
 @pytest.mark.asyncio
-async def test_registration_status_200_flat_approvals() -> None:
-    """Approval mode → flat body mirrors the stored mode."""
+async def test_registration_status_200_flat_invite_only() -> None:
+    """Invite-only mode → flat body mirrors the stored mode."""
     app, mocks = _create_app()
-    mocks["setup_service"].get_registration_mode.return_value = "approval"
+    mocks["setup_service"].get_registration_mode.return_value = "invite_only"
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.get("/v1/auth/registration-status")
 
     assert resp.status_code == 200
-    assert resp.json() == {"registration_mode": "approval"}
+    assert resp.json() == {"registration_mode": "invite_only"}

@@ -13,8 +13,8 @@ validation (``extra="forbid"``) and a response can never leak them.
 
 ⚠️ BREAKING: ``org_creation_policy`` / ``approval_scope`` are removed.
 Single platform org — registration is governed by
-``instance_settings.registration_mode`` (``open`` / ``invite_only`` /
-``approval``), not by config policy keys.
+``instance_settings.registration_mode`` (``open`` / ``invite_only``),
+not by config policy keys.
 
 ⚠️ BREAKING: ``llm_*`` / ``reranker_*`` / ``graph_*`` /
 ``context_cache_ttl`` were removed from platform defaults (user-level

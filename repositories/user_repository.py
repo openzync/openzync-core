@@ -75,6 +75,7 @@ class UserRepository:
         password_hash: str | None = None,
         invite_token_hash: str | None = None,
         permissions: list[str] | None = None,
+        invited_by_id: UUID | None = None,
     ) -> User:
         """Insert a new user.
 
@@ -92,6 +93,9 @@ class UserRepository:
             permissions: Explicit permission strings.  ``None`` falls back
                 to the model default (empty array — wildcard via role).
                 The service layer seeds role-appropriate defaults.
+            invited_by_id: UUID of the inviting user.  Set only by the
+                invite flow; ``None`` (self-registered / root / admin-CRUD
+                creation) leaves the column NULL.
 
         Returns:
             The newly created User ORM instance (with generated id and
@@ -110,6 +114,7 @@ class UserRepository:
             password_hash=password_hash,
             invite_token_hash=invite_token_hash,
             permissions=permissions,
+            invited_by_id=invited_by_id,
         )
         self._db.add(user)
         await self._db.flush()
@@ -184,6 +189,29 @@ class UserRepository:
             )
         )
         return result.scalar_one_or_none()
+
+    async def get_by_id(self, user_id: UUID) -> User | None:
+        """Look up a user by primary key, regardless of active/deleted state.
+
+        Used to resolve a user's inviter for display attribution on the
+        (already authorization-gated) user-detail read: an inactive or
+        soft-deleted inviter must still resolve, so — unlike
+        ``AuthRepository.get_user_by_id`` — this does not filter on
+        ``is_active``/``is_deleted``.  Runs under an RLS bypass because the
+        ``users`` SELECT policy only admits the caller's own row, which
+        would hide every inviter except a self-invite.
+
+        Args:
+            user_id: The internal user UUID.
+
+        Returns:
+            The User if a row with this UUID exists, or ``None``.
+        """
+        async with rls.rls_bypass(self._db):
+            result = await self._db.execute(
+                select(User).where(User.id == user_id)
+            )
+            return result.scalar_one_or_none()
 
     async def get_platform_root(self) -> User | None:
         """Look up the platform root user, bypassing RLS.

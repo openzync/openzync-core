@@ -189,8 +189,11 @@ class InviteService:
            row back — nothing orphaned.
 
         Args:
-            admin_user_id: UUID of the inviting admin (for the email's
-                "invited you" attribution).
+            admin_user_id: UUID of the user sending the invite — recorded
+                as the invitee's ``invited_by_id`` and used for the
+                email's "invited you" attribution.  Both callers pass the
+                actual inviter: the admin-invites router passes the JWT
+                admin, and project membership passes the adding member.
             payload: Invitee email + name.
 
         Returns:
@@ -248,6 +251,7 @@ class InviteService:
                 permissions=list(MEMBER_DEFAULT_PERMISSIONS),
                 password_hash=None,
                 invite_token_hash=token_hash,
+                invited_by_id=admin_user_id,
             )
         logger.info(
             "invite.created",

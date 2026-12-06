@@ -280,66 +280,6 @@ class TestAuthService:
 
         mock_repo.create_dashboard_user.assert_not_awaited()
 
-    @pytest.mark.asyncio
-    async def test_signup_approval_creates_pending_member(
-        self,
-        service: AuthService,
-        mock_repo: AsyncMock,
-        mock_otp: AsyncMock,
-        mock_settings_repo: AsyncMock,
-    ) -> None:
-        """approval mode → inactive member + PendingOrgResponse, no OTP.
-
-        Asserts the pending-path contract: member created inactive
-        (atomic — never a live-then-deactivate window), no OTP sent.
-        """
-        from schemas.auth import PendingOrgResponse
-
-        mock_settings_repo.get_registration_mode.return_value = "approval"
-        mock_repo.find_user_by_email.return_value = None
-        mock_repo.create_dashboard_user.return_value = self._make_mock_user()
-
-        payload = SignupRequest(
-            email="admin@acme.com",
-            password="StrongPass1",  # noqa: S106 — test fixture
-        )
-        result = await service.signup(payload)
-
-        assert isinstance(result, PendingOrgResponse)
-        assert result.status == "pending"
-
-        mock_repo.create_dashboard_user.assert_awaited_once()
-        create_kwargs = mock_repo.create_dashboard_user.call_args.kwargs
-        assert create_kwargs["role"] == "member"
-        assert create_kwargs["is_active"] is False
-        # No OTP for pending accounts.
-        mock_otp.generate_and_send.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_signup_approval_duplicate_email_returns_generic_success(
-        self,
-        service: AuthService,
-        mock_repo: AsyncMock,
-        mock_settings_repo: AsyncMock,
-    ) -> None:
-        """Concurrent duplicate in the approval path (IntegrityError) →
-        generic success + rollback — no 409, no account enumeration."""
-        mock_settings_repo.get_registration_mode.return_value = "approval"
-        mock_repo.find_user_by_email.return_value = None
-        mock_repo.create_dashboard_user.side_effect = IntegrityError(
-            "mock", "mock", "mock"
-        )
-
-        payload = SignupRequest(
-            email="admin@acme.com",
-            password="StrongPass1",  # noqa: S106 — test fixture
-        )
-        result = await service.signup(payload)
-
-        assert "Verification code sent" in result.message
-        mock_repo.rollback.assert_awaited_once()
-
-
     # ═══════════════════════════════════════════════════════════════════════
     # change_password()
     # ═══════════════════════════════════════════════════════════════════════

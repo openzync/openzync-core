@@ -205,6 +205,7 @@ class UserService:
             "is_active": user.is_active,
             "is_deleted": user.is_deleted,
             "is_pending_invite": user.invite_token_hash is not None,
+            "invited_by_id": user.invited_by_id,
             "created_at": user.created_at,
             "updated_at": user.updated_at,
         }
@@ -238,6 +239,13 @@ class UserService:
         response.message_count = stats["message_count"]
         response.fact_count = stats["fact_count"]
         response.session_count = stats["session_count"]
+        if user.invited_by_id is not None:
+            # Missing inviter row (hard-deleted) leaves the names None;
+            # the invited_by_id itself is already on the response.
+            inviter = await self._repo.get_by_id(user.invited_by_id)
+            if inviter is not None:
+                response.invited_by_name = inviter.name
+                response.invited_by_email = inviter.email
         return response
 
     # ── Update ──────────────────────────────────────────────────────────────

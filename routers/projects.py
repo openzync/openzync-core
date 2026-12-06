@@ -331,7 +331,7 @@ async def add_member(
     creates a ``pending`` membership (201) the invitee must approve via
     ``POST .../members/approve``. Unknown emails follow the platform
     registration mode: ``open`` creates a pending invite, ``invite_only``
-    rejects with 403, ``approval`` rejects with 422.
+    rejects with 403.
 
     Requires owner role.
     """

@@ -2,7 +2,7 @@
 
 Covers the ``add_by_email`` branches with mocked repositories (no database):
 active user joins, duplicate membership, pending invite, registration-mode
-gates (``open`` / ``invite_only`` / ``approval``), and email normalization.
+gates (``open`` / ``invite_only``), and email normalization.
 HTTP status mapping (422/409/403/201, old-shape 422) is covered at the
 router layer in ``tests/unit/routers/test_projects.py``.
 """
@@ -198,29 +198,6 @@ class TestAddByEmail:
             )
 
         assert exc_info.value.detail["code"] == "registration_invite_only"
-        mock_invite.invite_user.assert_not_awaited()
-        mock_repo.add_member.assert_not_awaited()
-
-    # ── Unknown email: approval rejects ──────────────────────────────────────
-
-    @pytest.mark.asyncio
-    async def test_add_unknown_email_approval_raises_validation(self) -> None:
-        """Unknown email under ``approval`` raises ValidationError (HTTP 422)."""
-        service, mock_repo, mock_user_repo, mock_settings_repo, mock_invite = (
-            self._make_service()
-        )
-        mock_user_repo.find_user_by_email.return_value = None
-        mock_settings_repo.get_registration_mode.return_value = "approval"
-
-        with pytest.raises(ValidationError) as exc_info:
-            await service.add_by_email(
-                project_id=self.PROJECT_ID,
-                email="new@example.com",
-                role="member",
-                invited_by=self.INVITED_BY,
-            )
-
-        assert exc_info.value.detail["code"] == "registration_approval_required"
         mock_invite.invite_user.assert_not_awaited()
         mock_repo.add_member.assert_not_awaited()
 

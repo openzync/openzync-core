@@ -135,7 +135,7 @@ async def update_instance_registration(
     """Update the platform registration mode.
 
     Args:
-        body: New registration mode (``open``/``invite_only``/``approval``).
+        body: New registration mode (``open``/``invite_only``).
         _user_id: Admin user UUID (admin-gated).
         service: Instance settings service (RLS-bypass singleton-row write).
 

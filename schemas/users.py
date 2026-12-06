@@ -188,6 +188,9 @@ class UserResponse(BaseModel):
         created_at: User creation timestamp (UTC).
         updated_at: Last update timestamp (UTC).
         is_deleted: Soft-delete flag. ``True`` during the 30-day GDPR grace period.
+        invited_by_id: UUID of the user who invited this user via the
+            invite flow, or ``None`` for self-registered / root /
+            pre-existing users.
     """
 
     id: UUID = Field(..., description="Internal OpenZync user UUID.")
@@ -226,6 +229,13 @@ class UserResponse(BaseModel):
             "until the invite is accepted."
         ),
     )
+    invited_by_id: UUID | None = Field(
+        default=None,
+        description=(
+            "UUID of the user who invited this user via the invite flow. "
+            "Null for self-registered, root, and pre-existing users."
+        ),
+    )
 
     @field_validator("permissions")
     @classmethod
@@ -246,6 +256,12 @@ class UserResponseWithStats(UserResponse):
         message_count: Total number of ingested messages (episodes).
         fact_count: Total number of extracted facts for this user.
         session_count: Total number of sessions (including closed).
+        invited_by_name: Display name of the inviting user, resolved on
+            the detail read.  ``None`` when there is no inviter, the
+            inviter row is gone, or the inviter has no name.
+        invited_by_email: Email of the inviting user, resolved on the
+            detail read.  ``None`` under the same conditions as
+            ``invited_by_name``.
     """
 
     message_count: int = Field(
@@ -259,6 +275,20 @@ class UserResponseWithStats(UserResponse):
     session_count: int = Field(
         default=0,
         description="Total number of sessions (including closed).",
+    )
+    invited_by_name: str | None = Field(
+        default=None,
+        description=(
+            "Display name of the inviting user (detail read only). Null "
+            "when there is no inviter or the inviter row no longer exists."
+        ),
+    )
+    invited_by_email: str | None = Field(
+        default=None,
+        description=(
+            "Email of the inviting user (detail read only). Null when "
+            "there is no inviter or the inviter row no longer exists."
+        ),
     )
 
 

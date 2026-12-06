@@ -52,7 +52,6 @@ from schemas.auth import (
     MfaEnableRequest,
     MfaVerifyRequest,
     LogoutResponse,
-    PendingOrgResponse,
     RefreshRequest,
     RegistrationStatusResponse,
     SetupRequest,
@@ -159,7 +158,7 @@ def _clear_refresh_cookie(response: Response) -> None:
     summary="Public registration status",
     description=(
         "Returns the platform registration mode so the frontend can decide "
-        "between signup, invite-only, and approval states. "
+        "between signup and invite-only states. "
         "PUBLIC ENDPOINT — no auth required."
     ),
 )
@@ -227,7 +226,7 @@ async def setup_platform_root(
 
 @router.post(
     "/signup",
-    response_model=SignupResponse | PendingOrgResponse | TokenResponse,
+    response_model=SignupResponse | TokenResponse,
     status_code=201,
     summary="Create dashboard user in the platform org",
     description=(
@@ -235,9 +234,7 @@ async def setup_platform_root(
         "identified by email and password.  A verification code is sent "
         "to the user's email.  The user must call "
         "``POST /v1/auth/verify-email`` with the code to complete signup "
-        "and receive JWT tokens.  Under the ``approval`` registration "
-        "mode the response carries ``status='pending'`` instead, and under "
-        "``invite_only`` signup returns 403."
+        "and receive JWT tokens.  Under ``invite_only`` signup returns 403."
     ),
 )
 @audit_action("auth.signup", "user", "User signed up")
@@ -248,7 +245,7 @@ async def signup(
     service: AuthService = Depends(get_auth_service),  # noqa: B008
     throttle: AuthThrottle = Depends(get_auth_throttle),  # noqa: B008
     invites: InviteService = Depends(get_invite_service),  # noqa: B008
-) -> SignupResponse | PendingOrgResponse | TokenResponse:
+) -> SignupResponse | TokenResponse:
     """Sign up a dashboard user in the platform org.
 
     Args:
@@ -260,9 +257,8 @@ async def signup(
         invites: Injected invite service (invite-token path only).
 
     Returns:
-        Confirmation message (tokens via verify-email), a
-        pending-approval response under the ``approval`` mode — or a JWT
-        pair immediately when ``invite_token`` claims an admin invite.
+        Confirmation message (tokens via verify-email), or a JWT pair
+        immediately when ``invite_token`` claims an admin invite.
     """
     await throttle.check_signup_attempt(_client_ip(request))
     if payload.invite_token:

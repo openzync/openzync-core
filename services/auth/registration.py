@@ -6,8 +6,6 @@ platform org — no org is ever created here.  Registration is governed by
 
 - ``open`` → the user is created live (role ``member``) and sent an OTP.
 - ``invite_only`` → 403 (the user must arrive via an admin invite).
-- ``approval`` → the user is created inactive (``is_active=False``) and
-  the response is ``status='pending'`` — an admin activates them later.
 """
 
 from __future__ import annotations
@@ -21,11 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from core.rbac import MEMBER_DEFAULT_PERMISSIONS
 from core.rls import set_user_context
 from repositories.instance_settings_repository import InstanceSettingsRepository
-from schemas.auth import (
-    PendingOrgResponse,
-    SignupRequest,
-    SignupResponse,
-)
+from schemas.auth import SignupRequest, SignupResponse
 from utils.pii import mask_email
 
 logger = logging.getLogger(__name__)
@@ -54,15 +48,13 @@ class RegistrationMixin:
         router, setup, signup, and join all read one code path.
 
         Returns:
-            One of ``open``, ``invite_only``, ``approval``.
+            One of ``open``, ``invite_only``.
         """
         return await self._settings().get_registration_mode()
 
     # ── Signup ──────────────────────────────────────────────────────────────
 
-    async def signup(
-        self, payload: SignupRequest
-    ) -> SignupResponse | PendingOrgResponse:
+    async def signup(self, payload: SignupRequest) -> SignupResponse:
         """Create a dashboard user in the singleton platform org.
 
         The response is identical whether or not the email is already
@@ -73,9 +65,7 @@ class RegistrationMixin:
             payload: Signup request with email and password only.
 
         Returns:
-            A ``SignupResponse`` with a confirmation message (``open``
-            mode), or a ``PendingOrgResponse`` when the platform requires
-            approval.
+            A ``SignupResponse`` with a confirmation message.
 
         Raises:
             AuthorizationError: If registration is ``invite_only`` or the
@@ -87,7 +77,7 @@ class RegistrationMixin:
         mode = await self._registration_mode()
         if mode == "invite_only":
             raise AuthorizationError("Registration is invite-only")
-        if mode not in ("open", "approval"):
+        if mode != "open":
             raise AuthorizationError("Registration is disabled")
 
         # Validate password strength
@@ -122,9 +112,7 @@ class RegistrationMixin:
                 name=payload.email.split("@")[0],
                 role="member",
                 permissions=list(MEMBER_DEFAULT_PERMISSIONS),
-                # Approval gate is atomic: inactive at creation, never a
-                # live-then-deactivate window where the user could log in.
-                is_active=mode != "approval",
+                is_active=True,
             )
             await set_user_context(self._repo.session, created.id)
         except IntegrityError:
@@ -137,14 +125,6 @@ class RegistrationMixin:
             )
             await self._repo.rollback()
             return self._signup_success_response(payload.email)
-
-        if mode == "approval":
-            return PendingOrgResponse(
-                message=(
-                    "Your account is pending approval. "
-                    "You will receive an email when it is approved."
-                ),
-            )
 
         await self._otp_service.generate_and_send(
             email=payload.email,

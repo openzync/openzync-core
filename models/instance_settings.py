@@ -25,7 +25,7 @@ class InstanceSettings(Base):
 
     Attributes:
         id: Fixed primary key (``1``) — enforces single-row semantics.
-        registration_mode: One of ``open``, ``invite_only``, ``approval``.
+        registration_mode: One of ``open``, ``invite_only``.
             ⚠️ BREAKING: the old ``disabled`` / ``enabled_with_org_code`` /
             ``enabled_self_serve_org_creation`` values are removed.
         initialized: Whether the instance setup wizard has completed.
@@ -72,7 +72,7 @@ class InstanceSettings(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "registration_mode IN ('open', 'invite_only', 'approval')",
+            "registration_mode IN ('open', 'invite_only')",
             name="ck_instance_settings_registration_mode",
         ),
     )

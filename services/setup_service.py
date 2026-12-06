@@ -57,7 +57,7 @@ class SetupService:
         router stays a pure HTTP adapter.
 
         Returns:
-            One of ``open``, ``invite_only``, ``approval``.
+            One of ``open``, ``invite_only``.
         """
         return await self._settings().get_registration_mode()
 
