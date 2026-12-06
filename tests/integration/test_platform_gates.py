@@ -8,8 +8,13 @@ Frozen contract (observed live behavior):
   (writes closed — a granted non-admin still 403s).
 - ``GET /admin/platform-config`` requires ``configuration:read``
   (member default) — holder and plain member both 200 (UI-only tab gating).
-- API keys carrying ``platform:manage`` pass ``require_permission`` on
-  audit + users-list (key-permission short-circuit in ``_check_permission``).
+- API keys never satisfy ``platform:manage`` at the gate — stored key
+  permissions are intersected with ``PROJECT_PERMISSIONS`` in
+  ``_check_permission``, so even a key row carrying ``platform:manage``
+  is denied (403); keys remain project-scoped credentials.
+  BREAKING: supersedes B5 — a key carrying ``platform:manage``
+  previously passed audit/users-list gates; it now 403s. Legitimately
+  minted keys (project-only by construction) are unaffected.
 
 Real Postgres + Redis via testcontainers; real HTTP via ASGITransport.
 Permission grants go through superadmin PATCH + ``invalidate_permissions``
@@ -66,9 +71,7 @@ async def _set_permissions(
     transport = asgi_transport(isolated_app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         c.headers["Authorization"] = f"Bearer {await superadmin_jwt(isolated_app)}"
-        resp = await c.patch(
-            f"/v1/users/{user_id}", json={"permissions": permissions}
-        )
+        resp = await c.patch(f"/v1/users/{user_id}", json={"permissions": permissions})
     assert resp.status_code == 200, f"grant failed: {resp.text}"
     await invalidate_permissions(isolated_app.state.redis, user_id)
 
@@ -111,9 +114,7 @@ class TestAuditGates:
             resp = await isolated_admin_client.get(path)
             assert resp.status_code == 200, f"{path}: {resp.text}"
 
-    async def test_members_read_without_grant_403(
-        self, isolated_app: Any
-    ) -> None:
+    async def test_members_read_without_grant_403(self, isolated_app: Any) -> None:
         """``members:read`` alone no longer opens audit (pins BREAKING)."""
         _, jwt = await _make_member(
             isolated_app,
@@ -126,9 +127,7 @@ class TestAuditGates:
     async def test_anon_401(self, isolated_app: Any) -> None:
         """No auth → 401 on the audit list."""
         transport = asgi_transport(isolated_app)
-        async with AsyncClient(
-            transport=transport, base_url="http://test"
-        ) as client:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get("/v1/admin/audit-logs")
         assert resp.status_code == 401
 
@@ -162,9 +161,7 @@ class TestUsersListGates:
     async def test_anon_401(self, isolated_app: Any) -> None:
         """No auth → 401 on the user list."""
         transport = asgi_transport(isolated_app)
-        async with AsyncClient(
-            transport=transport, base_url="http://test"
-        ) as client:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get("/v1/users")
         assert resp.status_code == 401
 
@@ -181,9 +178,7 @@ class TestUsersListGates:
         )
         granted = await isolated_admin_client.get("/v1/users")
         assert granted.status_code == 200, granted.text
-        await _set_permissions(
-            isolated_app, user_id, list(MEMBER_DEFAULT_PERMISSIONS)
-        )
+        await _set_permissions(isolated_app, user_id, list(MEMBER_DEFAULT_PERMISSIONS))
         revoked = await isolated_admin_client.get("/v1/users")
         assert revoked.status_code == 403, revoked.text
 
@@ -224,11 +219,12 @@ class TestPlatformConfigReadGates:
 
 @pytest.mark.unit
 class TestApiKeyPlatformManage:
-    """An API key carrying ``platform:manage`` passes ``require_permission``.
+    """An API key carrying ``platform:manage`` is denied at the gate.
 
-    Both audit-list and users-list use the same gate string, so the
-    key-permission short-circuit in ``_check_permission`` covers both —
-    asserted here without DB/HTTP, at the gate boundary.
+    Stored key permissions are intersected with ``PROJECT_PERMISSIONS``
+    in ``_check_permission`` (short-circuit removed), so even a key row
+    carrying ``platform:manage`` 403s on both audit-list and users-list
+    gates — asserted here without DB/HTTP, at the gate boundary.
     """
 
     @staticmethod
@@ -249,20 +245,23 @@ class TestApiKeyPlatformManage:
         return request
 
     @pytest.mark.asyncio
-    async def test_key_with_grant_passes(self) -> None:
-        """Key with the grant clears the audit/users-list gate."""
+    async def test_key_with_grant_denied_403(self) -> None:
+        """Key with a stored ``platform:manage`` grant is still denied.
+
+        The ``PROJECT_PERMISSIONS`` intersection strips it at the gate.
+        """
         request = self._api_key_request(["project:read", "platform:manage"])
-        # No raise == pass (covers GET audit-logs and GET /v1/users).
-        await _check_permission(
-            request, AsyncMock(), "platform:manage"
-        )
+        with pytest.raises(HTTPException) as exc_info:
+            await _check_permission(request, AsyncMock(), "platform:manage")
+        assert exc_info.value.status_code == 403
+        detail_text = str(exc_info.value.detail)
+        assert "'platform:manage'" in detail_text
+        assert "Available permissions: ['project:read']" in detail_text
 
     @pytest.mark.asyncio
     async def test_key_without_grant_403(self) -> None:
         """Key without the grant is denied with 403."""
         request = self._api_key_request(["project:read"])
         with pytest.raises(HTTPException) as exc_info:
-            await _check_permission(
-                request, AsyncMock(), "platform:manage"
-            )
+            await _check_permission(request, AsyncMock(), "platform:manage")
         assert exc_info.value.status_code == 403

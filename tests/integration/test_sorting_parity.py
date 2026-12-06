@@ -1016,6 +1016,232 @@ class TestAuditLogsParity:
         bad = await isolated_admin_client.get(base, params={"sort_by": "bogus"})
         assert bad.status_code == 422
 
+    @pytest.mark.asyncio
+    async def test_sitewide_includes_all_owners_actions_and_actor_name(
+        self,
+        isolated_app: Any,
+        isolated_admin_client: AsyncClient,
+        isolated_org_and_key: dict[str, Any],
+    ) -> None:
+        """Sitewide parity under real RLS + HTTP (dictated item 2).
+
+        Seeds one audit row per owner kind — the platform manager
+        (``platform:manage`` holder), a second user, and a user-less
+        (``user_id=None``) row — then asserts the sitewide read sees all
+        three: count parity on the list, the second/NULL-only actions on
+        the actions endpoint, and the second user's actor name resolved
+        over HTTP (bypass covers display-name resolution, not the
+        sliced-ID fallback).
+        """
+        from core.rbac import invalidate_permissions
+        from core.rls import rls_bypass
+        from repositories.audit_log_repository import AuditLogRepository
+        from repositories.auth_repository import AuthRepository
+        from repositories.user_repository import UserRepository
+
+        admin_id = isolated_org_and_key["user_id"]
+        async with isolated_app.state.db_session_factory() as db:
+            user = await AuthRepository(db).get_user_by_id(admin_id)
+            assert user is not None
+            user.permissions = sorted(set(user.permissions or []) | {"platform:manage"})
+            await db.commit()
+        await invalidate_permissions(isolated_app.state.redis, admin_id)
+
+        second_name = "Parity Second Actor"
+        async with isolated_app.state.db_session_factory() as db:
+            second_user = await UserRepository(db).create(
+                external_id="parity-audit-second-user",
+                name=second_name,
+                role="member",
+                permissions=[],
+            )
+            await db.commit()
+            second_id = second_user.id
+
+        seeded_ids: set[str] = set()
+        async with isolated_app.state.db_session_factory() as db:
+            repo = AuditLogRepository(db)
+            admin_entry = await repo.create(
+                user_id=admin_id,
+                actor_id=str(admin_id),
+                actor_type="user",
+                action="parity.sitewide.admin",
+                resource_type="parity-audit-sitewide",
+                resource_id=None,
+                details={},
+                ip_address=None,
+            )
+            seeded_ids.add(str(admin_entry.id))
+            second_entry = await repo.create(
+                user_id=second_id,
+                actor_id=str(second_id),
+                actor_type="user",
+                action="parity.sitewide.second",
+                resource_type="parity-audit-sitewide",
+                resource_id=None,
+                details={},
+                ip_address=None,
+            )
+            seeded_ids.add(str(second_entry.id))
+
+        # A user-less row admits no tenant-scoped policy — the writer
+        # must run under the RLS bypass (see AuditLogRepository.create).
+        async with isolated_app.state.db_session_factory() as db:
+            repo = AuditLogRepository(db)
+            async with rls_bypass(db):
+                null_entry = await repo.create(
+                    user_id=None,
+                    actor_id="parity-null-actor",
+                    actor_type="system",
+                    action="parity.sitewide.null",
+                    resource_type="parity-audit-sitewide",
+                    resource_id=None,
+                    details={},
+                    ip_address=None,
+                )
+            seeded_ids.add(str(null_entry.id))
+
+        base = "/v1/admin/audit-logs"
+        filt = {"resource_type": "parity-audit-sitewide", "limit": 50}
+        listed = await isolated_admin_client.get(base, params=filt)
+        assert listed.status_code == 200, listed.text
+        body = listed.json()
+        # (a) Count parity: rows from all three owners, full seeded count.
+        assert body["total"] == 3
+        assert len(body["items"]) == 3
+        assert {i["id"] for i in body["items"]} == seeded_ids
+        assert {i["action"] for i in body["items"]} == {
+            "parity.sitewide.admin",
+            "parity.sitewide.second",
+            "parity.sitewide.null",
+        }
+
+        # (b) Actions parity: second-user-only and NULL-only actions appear.
+        actions = await isolated_admin_client.get(f"{base}/actions")
+        assert actions.status_code == 200, actions.text
+        assert "parity.sitewide.second" in actions.json()
+        assert "parity.sitewide.null" in actions.json()
+
+        # (c) Second user's actor name resolves over HTTP (no sliced-ID).
+        second_item = next(
+            i for i in body["items"] if i["action"] == "parity.sitewide.second"
+        )
+        assert second_item["actor_display_name"] == second_name
+        assert second_item["actor_display_name"] != str(second_id)[:8]
+
+    @pytest.mark.asyncio
+    async def test_status_code_class_filters(
+        self,
+        isolated_app: Any,
+        isolated_admin_client: AsyncClient,
+        isolated_org_and_key: dict[str, Any],
+    ) -> None:
+        """Single-digit status_code filters by class; full codes stay exact."""
+        from core.rbac import invalidate_permissions
+        from repositories.audit_log_repository import AuditLogRepository
+        from repositories.auth_repository import AuthRepository
+
+        admin_id = isolated_org_and_key["user_id"]
+        async with isolated_app.state.db_session_factory() as db:
+            user = await AuthRepository(db).get_user_by_id(admin_id)
+            assert user is not None
+            user.permissions = sorted(set(user.permissions or []) | {"platform:manage"})
+            await db.commit()
+        await invalidate_permissions(isolated_app.state.redis, admin_id)
+
+        async with isolated_app.state.db_session_factory() as db:
+            repo = AuditLogRepository(db)
+            for code in (200, 201, 404, 500):
+                await repo.create(
+                    user_id=admin_id,
+                    actor_id=str(admin_id),
+                    actor_type="user",
+                    action=f"parity.status.{code}",
+                    resource_type="parity-status-class",
+                    resource_id=None,
+                    details={"status_code": code},
+                    ip_address=None,
+                )
+
+        base = "/v1/admin/audit-logs"
+        cases = (
+            (2, {200, 201}),
+            (200, {200}),
+            (4, {404}),
+            (5, {500}),
+        )
+        for status_code, expected_codes in cases:
+            resp = await isolated_admin_client.get(
+                base,
+                params={
+                    "resource_type": "parity-status-class",
+                    "status_code": status_code,
+                    "limit": 50,
+                },
+            )
+            assert resp.status_code == 200, (status_code, resp.text)
+            body = resp.json()
+            assert body["total"] == len(expected_codes), status_code
+            assert len(body["items"]) == len(expected_codes), status_code
+            assert {i["status_code"] for i in body["items"]} == expected_codes
+            if status_code == 2:
+                assert all(
+                    200 <= i["status_code"] < 300 for i in body["items"]
+                )
+
+    @pytest.mark.asyncio
+    async def test_status_code_malformed_cast_fails_loudly(
+        self,
+        isolated_app: Any,
+        isolated_admin_client: AsyncClient,
+        isolated_org_and_key: dict[str, Any],
+    ) -> None:
+        """A malformed stored status_code fails the CAST listing loudly.
+
+        Pinned current behavior (observed by running it): PostgreSQL
+        rejects the CAST of ``"not-a-number"`` and SQLAlchemy's
+        ``DBAPIError`` propagates unhandled through the ASGI test
+        client (the app logs a 500 before re-raising) — never a silent
+        skip or an empty result.
+        """
+        from core.rbac import invalidate_permissions
+        from repositories.audit_log_repository import AuditLogRepository
+        from repositories.auth_repository import AuthRepository
+        from sqlalchemy.exc import DBAPIError
+
+        admin_id = isolated_org_and_key["user_id"]
+        async with isolated_app.state.db_session_factory() as db:
+            user = await AuthRepository(db).get_user_by_id(admin_id)
+            assert user is not None
+            user.permissions = sorted(set(user.permissions or []) | {"platform:manage"})
+            await db.commit()
+        await invalidate_permissions(isolated_app.state.redis, admin_id)
+
+        async with isolated_app.state.db_session_factory() as db:
+            repo = AuditLogRepository(db)
+            await repo.create(
+                user_id=admin_id,
+                actor_id=str(admin_id),
+                actor_type="user",
+                action="parity.status.malformed",
+                resource_type="parity-status-malformed",
+                resource_id=None,
+                details={"status_code": "not-a-number"},
+                ip_address=None,
+            )
+
+        with pytest.raises(
+            DBAPIError, match='invalid input syntax for type integer: "not-a-number"'
+        ):
+            await isolated_admin_client.get(
+                "/v1/admin/audit-logs",
+                params={
+                    "resource_type": "parity-status-malformed",
+                    "status_code": 2,
+                    "limit": 50,
+                },
+            )
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # API keys — default created_at/desc, no pagination

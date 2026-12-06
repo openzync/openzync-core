@@ -4,9 +4,13 @@ Provides:
     GET /v1/admin/audit-logs — Paginated, filterable audit log listing.
     GET /v1/admin/audit-logs/actions — Distinct action names for filter dropdowns.
 
-All endpoints require a JWT dashboard session with the ``admin`` role:
-the log is user-scoped (IPs, actor IDs, resource IDs, and — with response-body
-capture enabled — response bodies that may contain secrets).
+All endpoints require a JWT dashboard session with ``platform:manage``:
+the log is deliberately platform-wide for holders — ALL rows, including
+``user_id IS NULL`` (system/anonymous/failed-login) — not user-scoped.
+Do not narrow it back to the caller: that hid every other tenant's (and
+every user-less) row. The wide scope is the point; payloads may contain
+IPs, actor/resource IDs, and — with response-body capture enabled —
+response bodies that may contain secrets, which is why the gate stays.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.rls import rls_bypass
 from dependencies.auth import require_permission
 from dependencies.db import get_db
 from schemas.audit_log import AuditLogListResponse, AuditLogResponse
@@ -31,20 +36,27 @@ router = APIRouter(
     response_model=AuditLogListResponse,
     summary="List audit log entries",
     description=(
-        "Returns paginated audit log entries for the authenticated "
-        "user scope.  Supports filtering by action, actor, resource, "
-        "status code, and date range."
+        "Returns paginated audit log entries sitewide, for "
+        "``platform:manage`` holders only — all rows including "
+        "``user_id IS NULL``.  Supports filtering by action, actor, "
+        "resource, status code, and date range."
     ),
 )
 async def list_audit_logs(
     db: AsyncSession = Depends(get_db),
-    user_id: str = Depends(require_permission("platform:manage")),
+    _user_id: str = Depends(require_permission("platform:manage")),
     action: str | None = Query(None, description="Filter by action (exact match)"),
     actor_id: str | None = Query(None, description="Filter by actor ID"),
     actor_type: str | None = Query(None, description="Filter by actor type (user, api_key, system)"),
     resource_type: str | None = Query(None, description="Filter by resource type"),
     resource_id: str | None = Query(None, description="Filter by resource ID"),
-    status_code: int | None = Query(None, description="Filter by HTTP status code"),
+    status_code: int | None = Query(
+        None,
+        description=(
+            "Filter by HTTP status code (single digit = whole class, "
+            "e.g. 2→2xx; otherwise exact)"
+        ),
+    ),
     exclude_prefix: str | None = Query(
         None,
         description="Comma-separated action prefixes to exclude (e.g. 'http.,auth.')",
@@ -63,11 +75,14 @@ async def list_audit_logs(
     """Get paginated audit log entries for the admin dashboard.
 
     Permission-gated (``require_permission("platform:manage")``): only
-    platform managers may view the user-scoped audit trail.
+    platform managers may view the audit trail, and the read is
+    deliberately platform-wide — ALL rows, including ``user_id IS NULL``
+    (system/anonymous/failed-login) — not scoped to the caller. The
+    gate authorizes; the returned ID is not used for scoping.
 
     Args:
         db: Database session.
-        user_id: Authenticated user ID (admin-gated).
+        _user_id: Authenticated user ID (admin-gated; unused for scoping).
         action: Optional action filter.
         actor_id: Optional actor filter.
         actor_type: Optional actor type filter.
@@ -85,28 +100,33 @@ async def list_audit_logs(
     Returns:
         Paginated list of audit log entries with total count.
     """
-    from uuid import UUID
-
     service = AuditLogService(db)
-    entries, total = await service.query_logs(
-        user_id=UUID(user_id),
-        action=action,
-        actor_id=actor_id,
-        actor_type=actor_type,
-        resource_type=resource_type,
-        resource_id=resource_id,
-        status_code=status_code,
-        exclude_prefix=exclude_prefix,
-        created_after=created_after,
-        created_before=created_before,
-        limit=limit,
-        offset=offset,
-        sort=SortSpec(sort_by=sort_by, sort_dir=sort_dir),
-    )
+    # Platform-wide read: the tenant-bound session must bypass RLS or
+    # NULL-user / foreign rows stay hidden. Both calls share one bypass
+    # (nesting would reset the GUC on inner exit) — name resolution
+    # included, or foreign actors degrade to sliced-ID labels. Likewise
+    # a commit() or set_tenant_context() inside the block would silently
+    # drop the raw set_config bypass — fail-closed: rows hidden, not leaked.
+    async with rls_bypass(db):
+        entries, total = await service.query_logs(
+            user_id=None,
+            action=action,
+            actor_id=actor_id,
+            actor_type=actor_type,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            status_code=status_code,
+            exclude_prefix=exclude_prefix,
+            created_after=created_after,
+            created_before=created_before,
+            limit=limit,
+            offset=offset,
+            sort=SortSpec(sort_by=sort_by, sort_dir=sort_dir),
+        )
 
-    # One batch for the page — missing users/keys fall back per row,
-    # never failing the list.
-    display_names = await service.resolve_actor_display_names(entries)
+        # One batch for the page — missing users/keys fall back per row,
+        # never failing the list.
+        display_names = await service.resolve_actor_display_names(entries)
 
     items = [
         AuditLogResponse(
@@ -142,27 +162,29 @@ async def list_audit_logs(
     response_model=list[str],
     summary="List distinct audit log actions",
     description=(
-        "Returns distinct audit log action names for the authenticated "
-        "user scope, sorted alphabetically — for filter dropdowns."
+        "Returns distinct audit log action names sitewide, for "
+        "``platform:manage`` holders only (all rows incl. "
+        "``user_id IS NULL``), sorted alphabetically — for filter dropdowns."
     ),
 )
 async def list_audit_log_actions(
     db: AsyncSession = Depends(get_db),
-    user_id: str = Depends(require_permission("platform:manage")),
+    _user_id: str = Depends(require_permission("platform:manage")),
 ) -> list[str]:
     """Get distinct audit log action names for the admin dashboard.
 
     Permission-gated (``require_permission("platform:manage")``): same
-    user scope as the list endpoint.
+    deliberately platform-wide scope as the list endpoint — ALL rows,
+    including ``user_id IS NULL`` — not scoped to the caller. The gate
+    authorizes; the returned ID is not used for scoping.
 
     Args:
         db: Database session.
-        user_id: Authenticated user ID (admin-gated).
+        _user_id: Authenticated user ID (admin-gated; unused for scoping).
 
     Returns:
         Alphabetically sorted distinct action names.
     """
-    from uuid import UUID
-
     service = AuditLogService(db)
-    return await service.list_distinct_actions(user_id=UUID(user_id))
+    async with rls_bypass(db):
+        return await service.list_distinct_actions(user_id=None)

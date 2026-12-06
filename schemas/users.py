@@ -257,11 +257,11 @@ class UserResponseWithStats(UserResponse):
         fact_count: Total number of extracted facts for this user.
         session_count: Total number of sessions (including closed).
         invited_by_name: Display name of the inviting user, resolved on
-            the detail read.  ``None`` when there is no inviter, the
-            inviter row is gone, or the inviter has no name.
+            the detail read.  ``None`` when the inviter row is missing
+            or has no name.
         invited_by_email: Email of the inviting user, resolved on the
-            detail read.  ``None`` under the same conditions as
-            ``invited_by_name``.
+            detail read.  Independently of ``invited_by_name``:
+            ``None`` when the inviter row is missing or has no email.
     """
 
     message_count: int = Field(

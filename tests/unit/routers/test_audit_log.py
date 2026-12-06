@@ -92,6 +92,9 @@ def mock_audit_service() -> AsyncMock:
     """Patch AuditLogService so the router gets a mock instance."""
     with patch("routers.audit_log.AuditLogService") as mock_cls:
         instance = mock_cls.return_value
+        # The router wraps reads in rls_bypass(db) — its set_config
+        # statements must be awaitable, like a real AsyncSession.execute.
+        instance._db = AsyncMock()
         instance.query_logs = AsyncMock()
         instance.resolve_actor_display_names = AsyncMock(return_value={})
         yield instance
@@ -140,7 +143,7 @@ class TestListAuditLogs:
 
         mock_audit_service.query_logs.assert_awaited_once()
         call_kwargs = mock_audit_service.query_logs.await_args.kwargs
-        assert call_kwargs["user_id"] == USER_ID
+        assert call_kwargs["user_id"] is None
         assert call_kwargs["limit"] == 50
         assert call_kwargs["offset"] == 0
 
@@ -269,3 +272,23 @@ class TestListAuditLogs:
         assert item["status_code"] is None
         assert item["method"] is None
         assert item["path"] is None
+
+
+class TestListAuditLogActions:
+    """GET /v1/admin/audit-logs/actions — distinct action names (sitewide)."""
+
+    async def test_passes_none_user_id(
+        self, client: AsyncClient, mock_audit_service: AsyncMock
+    ) -> None:
+        """Should call the service platform-wide (user_id=None)."""
+        mock_audit_service.list_distinct_actions = AsyncMock(
+            return_value=["session.create"]
+        )
+        response = await client.get("/v1/admin/audit-logs/actions")
+        assert response.status_code == 200
+        assert response.json() == ["session.create"]
+        mock_audit_service.list_distinct_actions.assert_awaited_once()
+        assert (
+            mock_audit_service.list_distinct_actions.await_args.kwargs["user_id"]
+            is None
+        )
