@@ -160,22 +160,30 @@ async def worker_ctx(
     store the PATCH route writes) — no HTTP, so the rate limiter and
     audit middleware stay out of the path.  ``fake_llm`` stubs the chat.
     """
-    from core.platform_config import update_platform_config
+    from repositories.user_repository import UserRepository
     from services.worker.worker_settings import init_worker_settings
 
     init_worker_settings()
     factory = isolated_app.state.db_session_factory
+    user_id = isolated_org_and_key["user_id"]
     async with factory() as db:
-        await update_platform_config(
-            isolated_org_and_key["user_id"],
-            update_data={
+        repo = UserRepository(db)
+        existing = await repo.get_config_override(user_id)
+        await repo.set_config_override(
+            user_id,
+            {
+                **existing,
                 "llm_backend": "ollama",
                 "llm_base_url": "http://localhost:11434",
             },
-            redis=isolated_app.state.redis,
-            db=db,
         )
         await db.commit()
+    redis = getattr(isolated_app.state, "redis", None)
+    if redis is not None:
+        try:
+            await redis.delete(f"platform_config:{user_id}")
+        except Exception:  # noqa: BLE001 — fixture setup only (mirrors old fn)
+            pass
     return fake_arq_ctx
 
 

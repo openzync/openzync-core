@@ -8,7 +8,8 @@ Covers:
 - Empty override → all-None config (graph_backend defaults to falkordb)
 - No DB on a cache miss → RuntimeError
 - Poisoned stored config → ValidationError (field names only, never values)
-- ``update_platform_config`` — shallow merge, None removal, cache invalidation
+- ``UserConfigService.update_override`` — deep merge, None removal,
+  cache invalidation (re-homed from the deleted ``update_platform_config``)
 
 The DB layer (``UserRepository``) is faked in-memory — these are unit
 tests (no I/O).  Redis is an ``AsyncMock``.
@@ -23,13 +24,14 @@ from uuid import UUID
 import pytest
 
 from core.exceptions import ValidationError as PlatformConfigValidationError
+from core.dict_merge import deep_merge
 from core.platform_config import (
     CACHE_KEY_PREFIX,
     PLATFORM_CONFIG_CACHE_TTL,
     get_platform_config,
-    update_platform_config,
 )
-from schemas.platform_config import PlatformConfigBase, UpdatePlatformConfigRequest
+from schemas.platform_config import PlatformConfigBase
+from services.user_config_service import UserConfigService
 
 USER_ID = UUID("00000000-0000-0000-0000-000000000001")
 CACHE_KEY = f"{CACHE_KEY_PREFIX}:{USER_ID}"
@@ -56,6 +58,7 @@ def _patch_repo(monkeypatch: pytest.MonkeyPatch, store: dict | None = None) -> N
     class _FakeRepo:
         def __init__(self, db: Any) -> None:
             self._db = db
+            self.session = db
 
         async def get_config_override(self, user_id: UUID) -> dict[str, Any]:
             return dict(backing.get(user_id, {}))
@@ -66,8 +69,43 @@ def _patch_repo(monkeypatch: pytest.MonkeyPatch, store: dict | None = None) -> N
             backing[user_id] = dict(config)
             return dict(config)
 
+        async def merge_config_override(
+            self, user_id: UUID, patch: dict[str, Any]
+        ) -> dict[str, Any]:
+            # Mirrors UserRepository.merge_config_override semantics.
+            existing = dict(backing.get(user_id, {}))
+            overlay = {k: v for k, v in patch.items() if v is not None}
+            removed = {k for k, v in patch.items() if v is None}
+            merged = deep_merge(existing, overlay)
+            for key in removed:
+                merged.pop(key, None)
+            for key, value in overlay.items():
+                if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                    for nested_key, nested_value in value.items():
+                        if nested_value is None:
+                            merged[key].pop(nested_key, None)
+            backing[user_id] = merged
+            return dict(merged)
+
     monkeypatch.setattr(
         "repositories.user_repository.UserRepository", _FakeRepo
+    )
+
+
+def _make_update_service(
+    mock_redis: AsyncMock,
+    mock_db: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> UserConfigService:
+    """Build ``UserConfigService`` over the faked ``UserRepository``."""
+    _patch_repo(monkeypatch)
+    from repositories.user_repository import UserRepository
+
+    return UserConfigService(
+        user_repo=UserRepository(mock_db),
+        redis=mock_redis,
+        auth_repo=AsyncMock(),
+        db=mock_db,
     )
 
 
@@ -289,210 +327,56 @@ class TestGetPlatformConfig:
 
 
 @pytest.mark.unit
-class TestUpdatePlatformConfig:
-    """Updating org config — write to DB, invalidate cache, re-read."""
+class TestUpdateOverride:
+    """Merge semantics re-homed to ``UserConfigService.update_override``."""
 
     @pytest.mark.asyncio
-    async def test_updates_single_field(
+    async def test_partial_update_preserves_existing_fields(
         self,
         mock_redis: AsyncMock,
         mock_db: AsyncMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Updating a single field persists it and invalidates cache."""
-        _STORE[USER_ID] = {"llm_backend": "openai", "llm_api_key": "sk-test"}
-        _patch_repo(monkeypatch)
-        update = UpdatePlatformConfigRequest(llm_backend="anthropic", llm_api_key="sk-test")
-
-        config = await update_platform_config(
-            USER_ID,
-            update,
-            redis=mock_redis,
-            db=mock_db,
-        )
-
-        assert config.llm_backend == "anthropic"
-        assert _STORE[USER_ID]["llm_backend"] == "anthropic"
-        mock_redis.delete.assert_awaited_once_with(CACHE_KEY)
-
-    @pytest.mark.asyncio
-    async def test_updates_multiple_fields(
-        self,
-        mock_redis: AsyncMock,
-        mock_db: AsyncMock,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Multiple fields can be updated in one call."""
-        _STORE[USER_ID] = {"llm_backend": "openai", "llm_model": "gpt-4", "llm_api_key": "sk-test"}
-        _patch_repo(monkeypatch)
-        update = UpdatePlatformConfigRequest(llm_backend="anthropic", llm_model="claude-3-5-sonnet", llm_api_key="sk-test")
-
-        config = await update_platform_config(
-            USER_ID,
-            update,
-            redis=mock_redis,
-            db=mock_db,
-        )
-
-        assert config.llm_backend == "anthropic"
-        assert config.llm_model == "claude-3-5-sonnet"
-
-    @pytest.mark.asyncio
-    async def test_none_value_removes_field(
-        self,
-        mock_redis: AsyncMock,
-        mock_db: AsyncMock,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Setting a field to ``None`` removes it from the stored config."""
-        _STORE[USER_ID] = {"llm_backend": "openai", "llm_model": "gpt-4", "llm_api_key": "sk-test"}
-        _patch_repo(monkeypatch)
-        update = UpdatePlatformConfigRequest(llm_backend=None)
-
-        config = await update_platform_config(
-            USER_ID,
-            update,
-            redis=mock_redis,
-            db=mock_db,
-        )
-
-        assert config.llm_backend is None  # removed
-        assert config.llm_model == "gpt-4"  # preserved
-        assert "llm_backend" not in _STORE[USER_ID]
-
-    @pytest.mark.asyncio
-    async def test_shallow_merge_preserves_existing_fields(
-        self,
-        mock_redis: AsyncMock,
-        mock_db: AsyncMock,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Updating one field preserves others that weren't touched."""
+        """Partial dict patch preserves untouched fields; cache invalidated."""
         _STORE[USER_ID] = {
             "llm_backend": "openai",
             "llm_model": "gpt-4",
             "llm_api_key": "sk-test",
             "llm_temperature": 0.7,
         }
-        _patch_repo(monkeypatch)
-        update = UpdatePlatformConfigRequest(llm_temperature=0.9)
+        service = _make_update_service(mock_redis, mock_db, monkeypatch)
 
-        config = await update_platform_config(
-            USER_ID,
-            update,
-            redis=mock_redis,
-            db=mock_db,
-        )
+        result = await service.update_override(USER_ID, {"llm_temperature": 0.9})
 
-        assert config.llm_temperature == 0.9
+        assert result["llm_temperature"] == 0.9
+        assert result["llm_backend"] == "openai"
         assert _STORE[USER_ID]["llm_backend"] == "openai"
+        assert _STORE[USER_ID]["llm_temperature"] == 0.9
+        mock_redis.delete.assert_awaited_once_with(CACHE_KEY)
 
     @pytest.mark.asyncio
-    async def test_accepts_dict_instead_of_schema(
+    async def test_accepts_dict_input(
         self,
         mock_redis: AsyncMock,
         mock_db: AsyncMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """``update_platform_config`` accepts a plain dict."""
+        """``update_override`` accepts a plain dict patch."""
         _STORE[USER_ID] = {"llm_backend": "openai", "llm_api_key": "sk-test"}
-        _patch_repo(monkeypatch)
+        service = _make_update_service(mock_redis, mock_db, monkeypatch)
 
-        config = await update_platform_config(
+        result = await service.update_override(
             USER_ID,
-            {"llm_backend": "azure", "llm_base_url": "https://test.openai.azure.com", "llm_api_key": "sk-test", "azure_deployment": "test-deployment"},
-            redis=mock_redis,
-            db=mock_db,
+            {
+                "llm_backend": "azure",
+                "llm_base_url": "https://test.openai.azure.com",
+                "llm_api_key": "sk-test",
+                "azure_deployment": "test-deployment",
+            },
         )
 
-        assert config.llm_backend == "azure"
-
-    @pytest.mark.asyncio
-    async def test_cache_invalidation_failure_logged(
-        self,
-        mock_redis: AsyncMock,
-        mock_db: AsyncMock,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A cache invalidation failure is logged but does not fail the update."""
-        _STORE[USER_ID] = {"llm_backend": "openai", "llm_api_key": "sk-test"}
-        _patch_repo(monkeypatch)
-        mock_redis.delete.side_effect = ConnectionError("Redis delete failed")
-
-        config = await update_platform_config(
-            USER_ID,
-            UpdatePlatformConfigRequest(llm_backend="anthropic", llm_api_key="sk-test"),
-            redis=mock_redis,
-            db=mock_db,
-        )
-
-        assert config.llm_backend == "anthropic"
-
-    @pytest.mark.asyncio
-    async def test_no_redis_skips_cache_invalidation(
-        self,
-        mock_db: AsyncMock,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """When ``redis`` is ``None``, cache invalidation is skipped."""
-        _STORE[USER_ID] = {"llm_backend": "openai", "llm_api_key": "sk-test"}
-        _patch_repo(monkeypatch)
-
-        config = await update_platform_config(
-            USER_ID,
-            UpdatePlatformConfigRequest(llm_backend="anthropic", llm_api_key="sk-test"),
-            redis=None,
-            db=mock_db,
-        )
-
-        assert config.llm_backend == "anthropic"
-
-    @pytest.mark.asyncio
-    async def test_no_db_raises(
-        self,
-        mock_redis: AsyncMock,
-    ) -> None:
-        """Updating without a DB session raises ``RuntimeError``."""
-        with pytest.raises(RuntimeError, match="requires a DB session"):
-            await update_platform_config(
-                USER_ID,
-                {"llm_backend": "ollama"},
-                redis=mock_redis,
-                db=None,
-            )
-
-    @pytest.mark.asyncio
-    async def test_absent_keys_preserved_not_deleted(
-        self,
-        mock_redis: AsyncMock,
-        mock_db: AsyncMock,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Keys omitted from the payload keep their stored values.
-
-        Omitting a key is not deletion: absent keys never enter the
-        stored payload, so unrelated keys survive the update.
-        """
-        _STORE[USER_ID] = {
-            "llm_backend": "openai",
-            "llm_model": "gpt-4",
-            "llm_api_key": "sk-test",
-        }
-        _patch_repo(monkeypatch)
-
-        await update_platform_config(
-            USER_ID,
-            UpdatePlatformConfigRequest(llm_temperature=0.9),
-            redis=mock_redis,
-            db=mock_db,
-        )
-
-        assert _STORE[USER_ID] == {
-            "llm_backend": "openai",
-            "llm_model": "gpt-4",
-            "llm_api_key": "sk-test",
-            "llm_temperature": 0.9,
-        }
+        assert result["llm_backend"] == "azure"
+        assert _STORE[USER_ID]["llm_backend"] == "azure"
 
 
 @pytest.mark.unit
@@ -512,8 +396,7 @@ class TestEnrichmentNullReset:
 
     Top-level ``{"enrichment": null}`` removes the whole key; nested
     ``{"enrichment": {"<toggle>": null}}`` resets just that toggle
-    (restoring its default ``True``) without touching siblings; unknown
-    nested keys are a 422.
+    (restoring its default ``True``) without touching siblings.
     """
 
     @pytest.mark.asyncio
@@ -525,16 +408,11 @@ class TestEnrichmentNullReset:
     ) -> None:
         """G(27): ``{"enrichment": null}`` drops the stored override."""
         _STORE[USER_ID] = {"enrichment": {"facts": False}}
-        _patch_repo(monkeypatch)
+        service = _make_update_service(mock_redis, mock_db, monkeypatch)
 
-        config = await update_platform_config(
-            USER_ID,
-            UpdatePlatformConfigRequest(enrichment=None),
-            redis=mock_redis,
-            db=mock_db,
-        )
+        result = await service.update_override(USER_ID, {"enrichment": None})
 
-        assert config.enrichment is None
+        assert "enrichment" not in result
         assert "enrichment" not in _STORE[USER_ID]
 
     @pytest.mark.asyncio
@@ -546,21 +424,11 @@ class TestEnrichmentNullReset:
     ) -> None:
         """G(28): ``{"enrichment": {"facts": null}}`` resets facts only."""
         _STORE[USER_ID] = {"enrichment": {"facts": False, "entities": False}}
-        _patch_repo(monkeypatch)
+        service = _make_update_service(mock_redis, mock_db, monkeypatch)
 
-        config = await update_platform_config(
-            USER_ID,
-            UpdatePlatformConfigRequest(enrichment={"facts": None}),
-            redis=mock_redis,
-            db=mock_db,
+        result = await service.update_override(
+            USER_ID, {"enrichment": {"facts": None}}
         )
 
-        assert config.enrichment == {"entities": False}
+        assert result["enrichment"] == {"entities": False}
         assert _STORE[USER_ID]["enrichment"] == {"entities": False}
-
-    def test_unknown_nested_key_422(self) -> None:
-        """G(29): ``{"enrichment": {"bogus": ...}}`` fails validation."""
-        from pydantic import ValidationError as PydanticValidationError
-
-        with pytest.raises(PydanticValidationError, match="Unknown enrichment keys"):
-            UpdatePlatformConfigRequest(enrichment={"bogus": True})  # type: ignore[dict-item]

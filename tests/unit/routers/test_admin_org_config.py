@@ -1,6 +1,7 @@
 """Unit tests for the admin org config router.
 
-Tests ``/admin/platform-config`` CRUD endpoints and the ``/defaults`` endpoint.
+Tests ``/admin/platform-config`` read endpoints and the ``/defaults`` endpoint.
+Writes go via ``PATCH /v1/me/config`` (covered elsewhere).
 """
 
 from __future__ import annotations
@@ -32,8 +33,7 @@ USER_ID = UUID("00000000-0000-0000-0000-000000000002")
 def _mock_org_admin_role(monkeypatch) -> None:
     """Grant the configuration permissions for every test in this file.
 
-    GET is gated by ``require_permission("configuration:read")`` and
-    PATCH/PUT by ``require_permission("configuration:write")``; both JWT
+    GET is gated by ``require_permission("configuration:read")``; both JWT
     paths funnel into ``core.rbac.get_effective_permissions`` via
     ``dependencies.auth._check_permission``.  Patching the permission
     lookup keeps the JWT/db/redis dependency chain intact while mocking
@@ -147,80 +147,7 @@ async def test_get_platform_config_success() -> None:
     mock_service.get_config.assert_awaited_once_with(USER_ID)
 
 
-# ── PATCH "" ────────────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_update_platform_config_success() -> None:
-    """PATCH /admin/platform-config returns 200 with updated config."""
-    app, _ = _create_app()
-    transport = ASGITransport(app=app)
-
-    mock_service = AsyncMock(spec=PlatformConfigService)
-    mock_service.update_config.return_value = PlatformConfigBase(
-        llm_backend="openai",
-        llm_model="gpt-4",
-        llm_api_key="sk-test",
-    )
-
-    app.dependency_overrides[_get_config_service] = lambda: mock_service
-
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.patch(
-            "/admin/platform-config",
-            json={"llm_backend": "openai", "llm_model": "gpt-4", "llm_api_key": "sk-test"},
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["llm_backend"] == "openai"
-    assert body["llm_model"] == "gpt-4"
-    mock_service.update_config.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_update_platform_config_partial() -> None:
-    """PATCH /admin/platform-config with partial fields works."""
-    app, _ = _create_app()
-    transport = ASGITransport(app=app)
-
-    mock_service = AsyncMock(spec=PlatformConfigService)
-    mock_service.update_config.return_value = PlatformConfigBase(
-        llm_backend="openai",
-        llm_api_key="sk-test",
-    )
-
-    app.dependency_overrides[_get_config_service] = lambda: mock_service
-
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.patch(
-            "/admin/platform-config",
-            json={"llm_backend": "openai", "llm_api_key": "sk-test"},
-        )
-
-    assert resp.status_code == 200
-    assert resp.json()["llm_backend"] == "openai"
-
-
-@pytest.mark.asyncio
-async def test_update_platform_config_422_invalid_field() -> None:
-    """PATCH /admin/platform-config returns 422 for invalid field values."""
-    app, _ = _create_app()
-    transport = ASGITransport(app=app)
-
-    mock_service = AsyncMock(spec=PlatformConfigService)
-    app.dependency_overrides[_get_config_service] = lambda: mock_service
-
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.patch(
-            "/admin/platform-config",
-            json={"llm_temperature": 99.0},  # Out of 0.0–2.0 range
-        )
-
-    assert resp.status_code == 422
-
-
-# ── 401 / 403 auth ─────────────────────────────────────────────────────────────
+# ── 401 auth ───────────────────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
@@ -238,41 +165,6 @@ async def test_get_config_401_unauthenticated() -> None:
         resp = await client.get("/admin/platform-config")
 
     assert resp.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_patch_config_requires_scope() -> None:
-    """PATCH /admin/platform-config returns 403 without configuration:write."""
-    app = FastAPI()
-    # require_permission("configuration:write") resolves get_db even for API
-    # keys — the dependency is resolved eagerly by FastAPI before the
-    # permission check runs.
-    from dependencies.db import get_db
-
-    app.dependency_overrides[get_db] = lambda: AsyncMock(spec=AsyncSession)
-
-    @app.middleware("http")
-    async def _mock_auth(request, call_next):
-        request.state.user_id = str(USER_ID)
-        request.state.user_id = str(USER_ID)
-        request.state.auth_type = "api_key"
-        request.state.api_key_permissions = ["project:read"]  # No configuration:write
-        response = await call_next(request)
-        return response
-
-    app.dependency_overrides[get_user_id] = lambda: str(USER_ID)
-    # require_permission("configuration:write") will check the key's
-    # permission list and find only ["project:read"] → 403.
-    app.include_router(router)
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.patch(
-            "/admin/platform-config",
-            json={"llm_backend": "openai"},
-        )
-
-    assert resp.status_code == 403
 
 
 def _raise_401():

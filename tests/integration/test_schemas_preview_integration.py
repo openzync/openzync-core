@@ -133,13 +133,28 @@ def _unique_name(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex[:8]}"
 
 
-async def _ensure_ollama_backend(admin_client: AsyncClient) -> None:
-    """Plant unified ollama creds via the real PATCH so ``to_llm_config()`` resolves."""
-    resp = await admin_client.patch(
-        "/admin/platform-config",
-        json={"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"},
-    )
-    assert resp.status_code == 200, resp.text
+async def _ensure_ollama_backend(app: Any, user_id: Any) -> None:
+    """Plant unified ollama creds on the user override so ``to_llm_config()`` resolves."""
+    from repositories.user_repository import UserRepository
+
+    async with app.state.db_session_factory() as db:
+        repo = UserRepository(db)
+        existing = await repo.get_config_override(user_id)
+        await repo.set_config_override(
+            user_id,
+            {
+                **existing,
+                "llm_backend": "ollama",
+                "llm_base_url": "http://localhost:11434",
+            },
+        )
+        await db.commit()
+    redis = getattr(app.state, "redis", None)
+    if redis is not None:
+        try:
+            await redis.delete(f"platform_config:{user_id}")
+        except Exception:  # noqa: BLE001 — seeding only, mirror old fn
+            pass
 
 
 class TestSchemaTemplates:
@@ -172,10 +187,16 @@ class TestSchemaPreview:
     @pytest.mark.asyncio
     @pytest.mark.integration
     async def test_preview_happy_path_writes_zero_rows(
-        self, isolated_app: Any, admin_client: AsyncClient, stub_llm: dict
+        self,
+        isolated_app: Any,
+        isolated_org_and_key: dict,
+        admin_client: AsyncClient,
+        stub_llm: dict,
     ) -> None:
         """200 + data + no errors, and zero rows in both tables."""
-        await _ensure_ollama_backend(admin_client)
+        await _ensure_ollama_backend(
+            isolated_app, isolated_org_and_key["user_id"]
+        )
         assert stub_llm["content"] == '{"total": 42}'
         before_schemas = await _table_count(isolated_app, "extraction_schemas")
         before_extractions = await _table_count(isolated_app, "structured_extractions")
@@ -198,10 +219,12 @@ class TestSchemaPreview:
     @pytest.mark.asyncio
     @pytest.mark.integration
     async def test_preview_invalid_schema_returns_path_qualified_422(
-        self, admin_client: AsyncClient
+        self, isolated_app: Any, isolated_org_and_key: dict, admin_client: AsyncClient
     ) -> None:
         """Bogus property type → 422 naming ``properties.x.type``."""
-        await _ensure_ollama_backend(admin_client)
+        await _ensure_ollama_backend(
+            isolated_app, isolated_org_and_key["user_id"]
+        )
         response = await admin_client.post(
             "/v1/admin/schemas/preview",
             json={
@@ -218,10 +241,16 @@ class TestSchemaPreview:
     @pytest.mark.asyncio
     @pytest.mark.integration
     async def test_preview_unparseable_output_is_loud(
-        self, admin_client: AsyncClient, stub_llm: dict
+        self,
+        isolated_app: Any,
+        isolated_org_and_key: dict,
+        admin_client: AsyncClient,
+        stub_llm: dict,
     ) -> None:
         """Garbage LLM output → 200 with empty data + non-empty errors."""
-        await _ensure_ollama_backend(admin_client)
+        await _ensure_ollama_backend(
+            isolated_app, isolated_org_and_key["user_id"]
+        )
         stub_llm["content"] = "not json at all, no braces here"
         response = await admin_client.post(
             "/v1/admin/schemas/preview",

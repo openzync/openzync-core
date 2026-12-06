@@ -338,9 +338,19 @@ async def _usage_tokens(engine: Any, org_id: UUID) -> list[int]:
     return list(rows)
 
 
-async def _patch_org(admin_client: AsyncClient, payload: dict[str, Any]) -> None:
-    resp = await admin_client.patch("/admin/platform-config", json=payload)
-    assert resp.status_code == 200, resp.text
+async def _seed_org_config(
+    app: Any, user_id: UUID, payload: dict[str, Any]
+) -> None:
+    """Seed the user override via ``UserConfigService.update_override``."""
+    from repositories.user_repository import UserRepository
+    from services.user_config_service import UserConfigService
+
+    async with app.state.db_session_factory() as db:
+        service = UserConfigService(
+            user_repo=UserRepository(db), redis=app.state.redis, db=db
+        )
+        await service.update_override(user_id, payload)
+        await db.commit()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -363,8 +373,8 @@ class TestAllOnIngest:
         and every episode emits an ``llm_usage`` row with prompt tokens."""
         org_id: UUID = isolated_org_and_key["user_id"]
         project_id: UUID = isolated_org_and_key["project_id"]
-        await _patch_org(
-            isolated_admin_client,
+        await _seed_org_config(
+            isolated_app, org_id,
             {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"},
         )
 
@@ -428,8 +438,8 @@ class TestFactsOffUsesFewerTokens:
         project_id: UUID = isolated_org_and_key["project_id"]
 
         # Unified ollama creds so the worker's ``to_llm_config()`` resolves.
-        await _patch_org(
-            isolated_admin_client,
+        await _seed_org_config(
+            isolated_app, org_id,
             {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"},
         )
 
@@ -555,8 +565,8 @@ class TestStoredSuppressedRequestOverrides:
 
         # Stored facts=False (invalidation off too — it requires facts),
         # plus unified ollama creds so the worker's ``to_llm_config()`` resolves.
-        await _patch_org(
-            isolated_admin_client,
+        await _seed_org_config(
+            isolated_app, org_id,
             {
                 "llm_backend": "ollama",
                 "llm_base_url": "http://localhost:11434",
@@ -642,8 +652,8 @@ class TestNullResetRestoresDefaults:
         org_id: UUID = isolated_org_and_key["user_id"]
         project_id: UUID = isolated_org_and_key["project_id"]
 
-        await _patch_org(
-            isolated_admin_client,
+        await _seed_org_config(
+            isolated_app, org_id,
             {
                 "llm_backend": "ollama",
                 "llm_base_url": "http://localhost:11434",
@@ -655,8 +665,8 @@ class TestNullResetRestoresDefaults:
         ]
         assert stored["enrichment"]["facts"] is False
 
-        await _patch_org(
-            isolated_admin_client,
+        await _seed_org_config(
+            isolated_app, org_id,
             {"enrichment": {"facts": None, "llm_invalidation": None}},
         )
         stored = (await isolated_admin_client.get("/admin/platform-config")).json()[
@@ -706,8 +716,10 @@ class TestEmbeddingHybrid422:
         retrieval would silently lose its vector leg."""
         project_id: UUID = isolated_org_and_key["project_id"]
 
-        await _patch_org(
-            isolated_admin_client, {"graph_search_type": "hybrid"}
+        await _seed_org_config(
+            isolated_app,
+            isolated_org_and_key["user_id"],
+            {"graph_search_type": "hybrid"},
         )
         await _create_session(isolated_auth_client, project_id, "emb-hybrid")
 
@@ -741,8 +753,8 @@ class TestClassificationOff:
         land and the episode reads fully enriched (bit mark-skipped)."""
         org_id: UUID = isolated_org_and_key["user_id"]
         project_id: UUID = isolated_org_and_key["project_id"]
-        await _patch_org(
-            isolated_admin_client,
+        await _seed_org_config(
+            isolated_app, org_id,
             {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"},
         )
 

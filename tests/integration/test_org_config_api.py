@@ -5,12 +5,10 @@ Tests depend on testcontainers (PostgreSQL + Redis) bootstrapped in
 
 .. note::
 
-    The bootstrap ``POST /admin/organizations`` generates an API key with
-    scopes ``['read', 'write', 'admin']`` — **not** ``['admin:write']``.
-    Since ``require_permission("configuration:write")`` uses exact-string matching, the
-    PATCH endpoint (guarded by ``configuration:write``) will **not** work with
-    the bootstrap key.  That path is exercised indirectly via the core
-    resolution functions in ``TestResolutionEndToEnd``.
+    ``PATCH /admin/platform-config`` was deleted; writes go via
+    ``PATCH /v1/me/config`` (``UserConfigService.update_override``),
+    exercised indirectly via the core resolution functions in
+    ``TestResolutionEndToEnd``.
 """
 
 from __future__ import annotations
@@ -20,8 +18,10 @@ from typing import Any
 import pytest
 from httpx import AsyncClient
 
-from core.platform_config import get_platform_config, update_platform_config
-from schemas.platform_config import PlatformConfigBase, UpdatePlatformConfigRequest
+from core.platform_config import get_platform_config
+from repositories.user_repository import UserRepository
+from schemas.platform_config import PlatformConfigBase
+from services.user_config_service import UserConfigService
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
@@ -83,44 +83,6 @@ class TestGetOrgConfig:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# PATCH /admin/platform-config — scope-gated tests
-# ═══════════════════════════════════════════════════════════════════════════════
-# The bootstrap API key has scopes ['read', 'write', 'admin'] (not
-# 'admin:write'), so PATCH/PUT return 403.  The happy path for config
-# updates is tested via core functions in TestResolutionEndToEnd.
-
-
-class TestPatchOrgConfig:
-    """Validate that PATCH enforces scope requirements.
-
-    .. note::
-
-        The bootstrap API key has scopes ``['read', 'write', 'admin']``,
-        not ``'admin:write'``, so the scope check raises **403** before
-        any input validation (422) can occur.  Invalid-value tests are
-        covered by unit tests instead.
-    """
-
-    async def test_requires_auth(self, async_client: AsyncClient) -> None:
-        """PATCH without auth should return 401."""
-        resp = await async_client.patch(
-            "/admin/platform-config",
-            json={"llm_backend": "anthropic"},
-        )
-        assert resp.status_code == 401
-
-    async def test_requires_admin_write_scope(
-        self, auth_client: AsyncClient
-    ) -> None:
-        """PATCH with read/write key (no admin:write) should return 403."""
-        resp = await auth_client.patch(
-            "/admin/platform-config",
-            json={"llm_backend": "anthropic"},
-        )
-        assert resp.status_code == 403
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
 # Redis cache invalidation
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -166,10 +128,14 @@ class TestCacheInvalidation:
         cached_before = await redis.get(cache_key)
         assert cached_before is not None, "Cache should have been warmed"
 
-        # Update via core function against the real DB row.
-        update = UpdatePlatformConfigRequest(llm_backend="anthropic", llm_api_key="sk-test")
+        # Update via service against the real DB row (the /v1/me/config path).
         async with app.state.db_session_factory() as db:
-            await update_platform_config(user_id, update, redis=redis, db=db)
+            service = UserConfigService(
+                user_repo=UserRepository(db), redis=redis, db=db
+            )
+            await service.update_override(
+                user_id, {"llm_backend": "anthropic", "llm_api_key": "sk-test"}
+            )
             await db.commit()
 
         # Cache should be invalidated
@@ -215,17 +181,23 @@ class TestResolutionEndToEnd:
         """After a DB update, stored config should reflect the override."""
         user_id = org_and_key["user_id"]
 
-        update = UpdatePlatformConfigRequest(
-            llm_backend="anthropic",
-            llm_model="claude-3-5-sonnet",
-            llm_api_key="sk-test",
-            context_cache_ttl=120,
-        )
         async with app.state.db_session_factory() as db:
-            config = await update_platform_config(
-                user_id, update, redis=app.state.redis, db=db
+            service = UserConfigService(
+                user_repo=UserRepository(db), redis=app.state.redis, db=db
+            )
+            await service.update_override(
+                user_id,
+                {
+                    "llm_backend": "anthropic",
+                    "llm_model": "claude-3-5-sonnet",
+                    "llm_api_key": "sk-test",
+                    "context_cache_ttl": 120,
+                },
             )
             await db.commit()
+            config = await get_platform_config(
+                user_id, redis=app.state.redis, db=db
+            )
         assert config.llm_backend == "anthropic"
         assert config.llm_model == "claude-3-5-sonnet"
         assert config.context_cache_ttl == 120
