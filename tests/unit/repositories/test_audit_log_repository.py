@@ -306,3 +306,45 @@ class TestAuditLogRepository:
         where = self._where_clause(list_stmt)
         assert "audit_logs.user_id" in where
         assert "audit_logs.action" in where
+
+    # ── status_code filter ─────────────────────────────────────────────────────
+
+    async def test_list_filter_by_status_code_single_digit_is_range(
+        self, repo: AuditLogRepository, mock_db: AsyncMock
+    ) -> None:
+        """Single-digit status_code compiles to the whole hundred-class range."""
+        mock_list_result = MagicMock()
+        mock_list_result.scalars.return_value.all.return_value = []
+        mock_count_result = MagicMock()
+        mock_count_result.scalar.return_value = 0
+        mock_db.execute.side_effect = [mock_count_result, mock_list_result]
+
+        await repo.list(user_id=self.ORG_ID, status_code=2)
+
+        statements = [call.args[0] for call in mock_db.execute.await_args_list]
+        assert len(statements) == 2
+        for stmt in statements:
+            where = self._where_clause(stmt)
+            assert "audit_logs.details['status_code'] >= 200" in where
+            assert "audit_logs.details['status_code'] < 300" in where
+            assert "audit_logs.details['status_code'] = 2" not in where
+
+    async def test_list_filter_by_status_code_full_code_is_exact(
+        self, repo: AuditLogRepository, mock_db: AsyncMock
+    ) -> None:
+        """Full status_code remains exact equality, not a class range."""
+        mock_list_result = MagicMock()
+        mock_list_result.scalars.return_value.all.return_value = []
+        mock_count_result = MagicMock()
+        mock_count_result.scalar.return_value = 0
+        mock_db.execute.side_effect = [mock_count_result, mock_list_result]
+
+        await repo.list(user_id=self.ORG_ID, status_code=200)
+
+        statements = [call.args[0] for call in mock_db.execute.await_args_list]
+        assert len(statements) == 2
+        for stmt in statements:
+            where = self._where_clause(stmt)
+            assert "audit_logs.details['status_code'] = 200" in where
+            assert "audit_logs.details['status_code'] >= 200" not in where
+            assert "audit_logs.details['status_code'] < 300" not in where

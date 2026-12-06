@@ -206,6 +206,34 @@ class TestRequirePermission:
         assert exc.value.status_code == 403
 
     @pytest.mark.asyncio
+    async def test_api_key_hand_edited_platform_manage_is_denied_403(self) -> None:
+        """Hand-edited key row carrying platform:manage → 403 (intersection)."""
+        from dependencies.auth import require_permission
+
+        checker = require_permission("platform:manage")
+        request = MagicMock(spec=Request)
+        request.state.auth_type = "api_key"
+        request.state.api_key_permissions = ["platform:manage", "project:read"]
+
+        with pytest.raises(HTTPException) as exc:
+            await checker(request, self.ORG_ID_STR)
+        assert exc.value.status_code == 403
+        assert "platform:manage" in exc.value.detail["detail"]
+
+    @pytest.mark.asyncio
+    async def test_api_key_with_stored_platform_manage_passes_project_read(self) -> None:
+        """Same hand-edited key still passes a legitimate project:read check."""
+        from dependencies.auth import require_permission
+
+        checker = require_permission("project:read")
+        request = MagicMock(spec=Request)
+        request.state.auth_type = "api_key"
+        request.state.api_key_permissions = ["platform:manage", "project:read"]
+
+        result = await checker(request, self.ORG_ID_STR)
+        assert result == self.ORG_ID_STR
+
+    @pytest.mark.asyncio
     async def test_auth_type_none_without_user_id_raises_401(self) -> None:
         """auth_type unset → JWT branch → missing user_id → 401."""
         from dependencies.auth import require_permission
