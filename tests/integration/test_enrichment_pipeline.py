@@ -1,7 +1,7 @@
 """Integration test for enrichment worker pipeline (G1.2 + G1.3).
 
 Verifies that after message ingestion the ARQ worker pipeline completes:
-    - G1.2: Entity extraction worker completes within 30s, entity nodes visible
+    - G1.2: Entity extraction worker completes within 30s
     - G1.3: Episodes have ``embedding`` populated (non-NULL) after worker
 
 Strategy:
@@ -12,8 +12,7 @@ Strategy:
     4. Ingest a 10-turn conversation via ``POST /memory``.
     5. Poll the ``episodes`` table until ``enrichment_status`` indicates
        entity extraction (bit 0) and embedding (bit 1) are complete.
-    6. Assert entity nodes exist in the graph backend.
-    7. Assert episodes have non-NULL ``embedding`` values.
+    6. Assert episodes have non-NULL ``embedding`` values.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ from uuid import UUID
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.episode import Episode
@@ -257,29 +256,6 @@ class TestEnrichmentPipeline:
             f"Episode statuses: {statuses}"
         )
 
-    async def _check_graph_entities(self, engine: Any, user_id: UUID) -> list[dict]:
-        """Query the graph backend for entities belonging to this user.
-
-        Args:
-            engine: SQLAlchemy async engine.
-            user_id: The user UUID to check entities for.
-
-        Returns:
-            List of entity dicts from the graph.
-        """
-        async with AsyncSession(engine) as db:
-            result = await db.execute(
-                text(
-                    "SELECT id, name, type FROM graph_entities "
-                    "WHERE user_id = :user_id "
-                    "AND is_deleted = false "
-                    "ORDER BY created_at ASC"
-                ),
-                {"user_id": user_id},
-            )
-            rows = result.all()
-            return [{"id": str(r[0]), "name": r[1], "type": r[2]} for r in rows]
-
     # ── Tests ──────────────────────────────────────────────────────────────
 
     async def test_enrichment_pipeline(
@@ -294,7 +270,6 @@ class TestEnrichmentPipeline:
         - ARQ worker picks up and processes enrichment tasks
         - Episode enrichment_status bits are set for entities + embedding
         - Episode embedding column is non-NULL
-        - Graph entity nodes are created
         """
         auth_client, user_id, redis_host, redis_port = pipeline_auth_client
 
@@ -353,13 +328,6 @@ class TestEnrichmentPipeline:
                     f"Episode {ep['id']} missing EMBEDDING bit "
                     f"(status={ep['enrichment_status']})"
                 )
-
-            # G1.2: Entity nodes must be visible in the graph
-            entities = await self._check_graph_entities(engine, UUID(user_id))
-            assert len(entities) > 0, (
-                "G1.2 FAIL: No graph entities found after enrichment pipeline. "
-                "Expected at least one entity node."
-            )
 
         finally:
             # ── Step 5: Clean up worker ────────────────────────────────

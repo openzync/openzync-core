@@ -10,8 +10,6 @@ from models.episode_blob import EpisodeBlob
 from models.extraction_schema import ExtractionSchema
 from models.fact import Fact
 from models.fact_invalidation_event import FactInvalidationEvent
-from models.graph_entity import GraphEntity
-from models.graph_observation import GraphObservation, ObservationType
 from models.llm_usage import LLMUsage
 from models.organization import Organization
 from models.project import Project
@@ -38,9 +36,6 @@ __all__: list[str] = [
     "EpisodeBlob",
     "Fact",
     "FactInvalidationEvent",
-    "GraphEntity",
-    "GraphObservation",
-    "ObservationType",
     "StructuredExtraction",
     "DialogClassification",
     "ExtractionSchema",

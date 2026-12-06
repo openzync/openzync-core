@@ -25,7 +25,6 @@ from core.sorting import SortSpec, resolve_order_by
 from models.dialog_classification import DialogClassification
 from models.episode import Episode
 from models.fact import Fact
-from models.graph_observation import GraphObservation
 from models.project import Project
 from models.project_member import ProjectMember
 from models.session import Session
@@ -687,28 +686,6 @@ class SessionRepository:
             "last_message_at": row.last_message_at,
             "pending_enrichment_count": row.pending_enrichment_count or 0,
         }
-
-    async def get_observation_count(
-        self, user_id: UUID, project_id: UUID
-    ) -> int:
-        """Return the total number of observations for a project.
-
-        Observations are computed by the ``compute_observations`` worker
-        and are project-wide (not session-scoped).
-
-        Args:
-            user_id: The user UUID for tenant isolation.
-            project_id: The project UUID.
-
-        Returns:
-            Total observation count (0 if none or table is empty).
-        """
-        stmt = select(func.count()).select_from(GraphObservation).where(
-            GraphObservation.user_id == user_id,
-            GraphObservation.project_id == project_id,
-        )
-        result = await self._db.execute(stmt)
-        return result.scalar() or 0
 
     async def batch_get_stats(
         self, session_ids: list[UUID], user_id: UUID

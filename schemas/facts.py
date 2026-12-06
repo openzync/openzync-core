@@ -132,13 +132,15 @@ class FactResponse(BaseModel):
         confidence: Extraction confidence score (0.0–1.0).
         source_episode_id: Optional FK to the source episode.
         subject_type: Entity type of the subject (``"literal"`` or
-            ``"entity"`` when resolved to ``graph_entities``).
+            ``"entity"`` when resolved to a graph-backend entity).
         object_type: Entity type of the object (``"literal"`` or
-            ``"entity"`` when resolved to ``graph_entities``).
-        subject_entity_id: FK to ``graph_entities`` if the subject was
-            resolved during extraction.
-        object_entity_id: FK to ``graph_entities`` if the object was
-            resolved during extraction.
+            ``"entity"`` when resolved to a graph-backend entity).
+        subject_entity_id: Plain UUID reference (no DB FK) to the
+            graph-backend entity if the subject was resolved during
+            extraction.
+        object_entity_id: Plain UUID reference (no DB FK) to the
+            graph-backend entity if the object was resolved during
+            extraction.
         valid_from: Temporal validity start (UTC). Facts are effective
             from this instant onward; superseding facts set it to the
             supersession time.
@@ -172,11 +174,17 @@ class FactResponse(BaseModel):
     )
     subject_entity_id: UUID | None = Field(
         default=None,
-        description="FK to graph_entities if the subject was resolved to an entity.",
+        description=(
+            "Plain UUID reference (no DB FK) to the graph-backend "
+            "entity if the subject was resolved to an entity."
+        ),
     )
     object_entity_id: UUID | None = Field(
         default=None,
-        description="FK to graph_entities if the object was resolved to an entity.",
+        description=(
+            "Plain UUID reference (no DB FK) to the graph-backend "
+            "entity if the object was resolved to an entity."
+        ),
     )
     valid_from: datetime | None = Field(
         None, description="Temporal validity start (UTC)."

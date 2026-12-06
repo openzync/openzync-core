@@ -193,7 +193,7 @@ async def _find_eligible_users(db: AsyncSession) -> list[uuid.UUID]:
 
     Returns ALL users — per-user backend resolution and entity-count
     filtering happens in ``_process_user`` / ``_process_project`` via
-    ``backend.get_all_entities()``.  Direct ``GraphEntity`` ORM queries
+    ``backend.get_all_entities()``.  Direct PG graph-ORM queries
     are incorrect for non-Postgres backends and silently return zero
     results when entities live in SurrealDB or FalkorDB.
 

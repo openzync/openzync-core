@@ -169,8 +169,9 @@ async def test_health_exact_live_contract() -> None:
 async def test_readiness_exact_live_contract() -> None:
     """GET /ready returns the exact live payload when all deps are healthy.
 
-    Live: ``200 {"status":"ok","checks":{...},"degraded":{},"pending_edge_sync":null}``
-    plus the additive informational ``graphs`` field (FalkorDB configured +
+    Live: ``200 {"status":"ok","checks":{...},"degraded":{}}`` (no
+    ``pending_edge_sync`` field) plus the additive informational
+    ``graphs`` field (FalkorDB configured +
     reachability, SurrealDB configured + reachability-or-null) — it never
     affects the status code.  With no ``OZ_SURREALDB_URL`` in this suite,
     SurrealDB reports ``configured: False, reachable: None`` with zero
@@ -193,7 +194,6 @@ async def test_readiness_exact_live_contract() -> None:
         "checks": {"database": True, "redis": True, "embeddings": True},
         "degraded": {},
         "needs_setup": False,
-        "pending_edge_sync": None,
         "graphs": {
             "falkordb": {"configured": True, "reachable": False},
             "surrealdb": {"configured": False, "reachable": None},

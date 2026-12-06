@@ -29,8 +29,8 @@ class ObservationResponse(BaseModel):
             enum values (e.g. ``co_occurrence``, ``temporal_pattern``).
         content: Natural-language description of the observation.
         supporting_fact_ids: UUIDs of ``facts`` rows that support this observation.
-        supporting_relationship_ids: UUIDs of ``graph_relationships`` rows
-            that support this observation.
+        supporting_relationship_ids: UUIDs of backend relationships
+            (graph store; no PG table) that support this observation.
         confidence: How confident the system is in this observation (0.0–1.0).
         valid_from: Start of this observation's temporal validity.
         valid_to: End of this observation's temporal validity (NULL = open).

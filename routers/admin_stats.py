@@ -129,7 +129,7 @@ async def get_platform_stats(
     )
     async with ctx:
         return await service.get_platform_stats(
-            effective, start, end_exclusive, project_id, sitewide=sitewide
+            request, effective, start, end_exclusive, project_id, sitewide=sitewide
         )
 
 

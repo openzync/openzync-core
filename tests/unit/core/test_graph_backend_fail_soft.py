@@ -46,6 +46,9 @@ def _patched_graph_stats(*, module_path: str):
         inst.resolve_project_ids = AsyncMock(return_value=[])
         inst.entity_totals = AsyncMock(return_value=(0, 0))
         inst.entity_counts_per_day = AsyncMock(return_value={})
+        inst.observation_counts_per_day = AsyncMock(return_value={})
+        inst.relationship_counts_per_day = AsyncMock(return_value={})
+        inst.relationship_total = AsyncMock(return_value=0)
         yield cls
 
 
@@ -193,9 +196,7 @@ async def test_stats_service_calls_shared_resolver() -> None:
         sessions_per_day=AsyncMock(return_value=[]),
         facts_per_day=AsyncMock(return_value=[]),
         extractions_per_day=AsyncMock(return_value=[]),
-        observations_per_day=AsyncMock(return_value=[]),
         classifications_per_day=AsyncMock(return_value=[]),
-        edges_per_day=AsyncMock(return_value=[]),
     )
     with (
         pytest.MonkeyPatch().context() as mp,

@@ -116,10 +116,10 @@ class FactRepository:
             confidence: Extraction confidence (0.0–1.0).
             source_episode_id: Optional FK back to the source episode.
             valid_from: Temporal validity start (defaults to now).
-            subject_entity_id: Optional FK to ``graph_entities`` for the
-                resolved subject entity.
-            object_entity_id: Optional FK to ``graph_entities`` for the
-                resolved object entity.
+            subject_entity_id: Optional plain UUID reference to the
+                backend entity for the resolved subject entity.
+            object_entity_id: Optional plain UUID reference to the
+                backend entity for the resolved object entity.
             subject_type: Entity type for the subject (``"literal"`` or
                 ``"entity"`` when resolved).
             object_type: Entity type for the object (``"literal"`` or

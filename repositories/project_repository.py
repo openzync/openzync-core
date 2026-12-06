@@ -44,9 +44,8 @@ def archived_project_ids() -> Select[tuple[UUID]]:
         Episode.project_id.not_in(archived_project_ids())
 
     Every table carrying enrichment state (``episodes``, ``facts``,
-    ``dialog_classifications``, ``structured_extractions``, ``sessions``,
-    ``graph_observations``) has a ``NOT NULL``, indexed ``project_id``, so no
-    join is required.
+    ``dialog_classifications``, ``structured_extractions``, ``sessions``)
+    has a ``NOT NULL``, indexed ``project_id``, so no join is required.
 
     Only use this on **progress** aggregates — work done or work left. Archived
     is a terminal state, so counting archived rows as "still pending" is what

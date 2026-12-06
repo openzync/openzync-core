@@ -14,21 +14,21 @@ unchanged. ``services/observation_service.py`` re-exports it.
 
 from __future__ import annotations
 
-import structlog
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.exceptions import ExternalServiceError
-from models.graph_observation import ObservationType
-from services.observations.descriptions import DescriptionMixin
-from services.observations.detectors import DetectionMixin
 from domain.value_objects.observation_patterns import (
     BehavioralPattern,
     CoOccurrencePattern,
+    ObservationType,
     TemporalGapPattern,
 )
+from services.observations.descriptions import DescriptionMixin
+from services.observations.detectors import DetectionMixin
 from services.observations.patterns import (
     _DEFAULT_CO_CONFIDENCE_CAP,
     _DEFAULT_MIN_APPEARANCES_FOR_TEMPORAL,

@@ -1,11 +1,12 @@
 """Admin stats orchestration — service layer only, no SQL.
 
 Shapes repository rows into dashboard responses and resolves the
-graph backend (fail-soft to zeros) for node counts.
+graph backend (fail-soft to zeros) for node/observation/edge counts.
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from uuid import UUID
 
@@ -28,6 +29,7 @@ class AdminStatsService:
 
     async def get_platform_stats(
         self,
+        request: Request,
         user_id: UUID,
         start: datetime,
         end_exclusive: datetime | None,
@@ -36,8 +38,17 @@ class AdminStatsService:
     ) -> OrgStatsResponse:
         """Return windowed aggregate counts for the platform.
 
+        Observations are backend-backed (the former PG stub table is
+        never written on FalkorDB/SurrealDB paths) and counted
+        within the same window as the other metrics; every other count
+        comes from Postgres. The graph fan-out reads each project
+        under its owner's ID (owner-correct pairs), so site-wide and
+        ``?user_id=`` reads count other users' projects correctly.
+
         Args:
-            user_id: Authenticated user ID.
+            request: FastAPI request (graph backend dispatcher + pools,
+                app-state Redis for user-config resolution).
+            user_id: Authenticated user ID (effective scope).
             start: Window start (inclusive).
             end_exclusive: Window end (exclusive), or ``None`` for open-ended.
             project_id: Optional project scope.
@@ -47,6 +58,27 @@ class AdminStatsService:
         Returns:
             OrgStatsResponse with windowed aggregate counts.
         """
+        from core.platform_config import get_platform_config as _get_platform_config
+
+        redis = get_redis_or_none(request)
+        user_config = await _get_platform_config(
+            user_id, redis=redis, db=self._db
+        )
+        backend = await resolve_graph_backend_fail_soft(
+            request, user_config, user_id, self._db, "admin_stats"
+        )
+        stats = GraphStatsService(self._db, backend)
+        project_pairs = await stats.resolve_project_ids(
+            user_id,
+            project_id,
+            include_archived=True,
+            sitewide=sitewide,
+        )
+        obs_per_day = await stats.observation_counts_per_day(
+            project_pairs, start, end_exclusive
+        )
+        total_observations = sum(obs_per_day.values())
+
         repo = self._repo
         if sitewide:
             return OrgStatsResponse(
@@ -63,16 +95,13 @@ class AdminStatsService:
                 total_extractions=await repo.count_extractions_sitewide(
                     start, end_exclusive, project_id
                 ),
-                total_observations=await repo.count_observations_sitewide(
-                    start, end_exclusive, project_id
-                ),
+                total_observations=total_observations,
                 total_classifications=await repo.count_classifications_sitewide(
                     start, end_exclusive, project_id
                 ),
             )
         return OrgStatsResponse(
             user_id=user_id,
-
             total_episodes=await self._repo.count_episodes(
                 user_id, start, end_exclusive, project_id
             ),
@@ -85,9 +114,7 @@ class AdminStatsService:
             total_extractions=await self._repo.count_extractions(
                 user_id, start, end_exclusive, project_id
             ),
-            total_observations=await self._repo.count_observations(
-                user_id, start, end_exclusive, project_id
-            ),
+            total_observations=total_observations,
             total_classifications=await self._repo.count_classifications(
                 user_id, start, end_exclusive, project_id
             ),
@@ -116,8 +143,8 @@ class AdminStatsService:
             project_id: Optional project scope.
             sitewide: When ``True`` aggregate across all users (the caller
                 runs under an RLS bypass — the project fan-out below then
-                sees every project; graph counts stay best-effort on the
-                holder's backend).
+                sees every project, each read under its owner's ID;
+                graph counts stay best-effort on the holder's backend).
 
         Returns:
             List of daily usage data points, newest first.
@@ -177,12 +204,6 @@ class AdminStatsService:
                 "extraction_count",
             )
             _merge(
-                await self._repo.observations_sitewide_per_day(
-                    start, end_exclusive, project_id
-                ),
-                "observation_count",
-            )
-            _merge(
                 await self._repo.classifications_sitewide_per_day(
                     start, end_exclusive, project_id
                 ),
@@ -190,15 +211,21 @@ class AdminStatsService:
             )
         else:
             _merge(
-                await self._repo.episodes_per_day(user_id, start, end_exclusive, project_id),
+                await self._repo.episodes_per_day(
+                    user_id, start, end_exclusive, project_id
+                ),
                 "episode_count",
             )
             _merge(
-                await self._repo.sessions_per_day(user_id, start, end_exclusive, project_id),
+                await self._repo.sessions_per_day(
+                    user_id, start, end_exclusive, project_id
+                ),
                 "session_count",
             )
             _merge(
-                await self._repo.facts_per_day(user_id, start, end_exclusive, project_id),
+                await self._repo.facts_per_day(
+                    user_id, start, end_exclusive, project_id
+                ),
                 "fact_count",
             )
             _merge(
@@ -208,44 +235,39 @@ class AdminStatsService:
                 "extraction_count",
             )
             _merge(
-                await self._repo.observations_per_day(
-                    user_id, start, end_exclusive, project_id
-                ),
-                "observation_count",
-            )
-            _merge(
                 await self._repo.classifications_per_day(
                     user_id, start, end_exclusive, project_id
                 ),
                 "classification_count",
             )
 
-        # Daily node counts (graph entities — backend-backed, not the PG stub).
+        # Daily graph counts (entities/observations/relationships —
+        # backend-backed, not the PG stubs; owner-correct project pairs).
         backend = await resolve_graph_backend_fail_soft(
             request, user_config, user_id, self._db, "admin_stats"
         )
         stats = GraphStatsService(self._db, backend)
-        node_project_ids = await stats.resolve_project_ids(
-            user_id, project_id, include_archived=True
+        project_pairs = await stats.resolve_project_ids(
+            user_id,
+            project_id,
+            include_archived=True,
+            sitewide=sitewide,
         )
-        node_per_day = await stats.entity_counts_per_day(
-            user_id, node_project_ids, start, end_exclusive
+        # ⚠️ Full-graph read per project per request (get_all_entities /
+        # get_all_relationships / paginated get_observations, no caching) —
+        # move to backend-side aggregation when active edges/observations
+        # exceed ~1e5 or /stats/usage p95 > 1s.
+        node_per_day, observation_per_day, edge_per_day = await asyncio.gather(
+            stats.entity_counts_per_day(project_pairs, start, end_exclusive),
+            stats.observation_counts_per_day(project_pairs, start, end_exclusive),
+            stats.relationship_counts_per_day(project_pairs, start, end_exclusive),
         )
         for node_day, node_count in node_per_day.items():
             _ensure(node_day)["node_count"] = node_count
-
-        if sitewide:
-            _merge(
-                await self._repo.edges_sitewide_per_day(
-                    start, end_exclusive, project_id
-                ),
-                "edge_count",
-            )
-        else:
-            _merge(
-                await self._repo.edges_per_day(user_id, start, end_exclusive, project_id),
-                "edge_count",
-            )
+        for obs_day, obs_count in observation_per_day.items():
+            _ensure(obs_day)["observation_count"] = obs_count
+        for edge_day, edge_count in edge_per_day.items():
+            _ensure(edge_day)["edge_count"] = edge_count
 
         return [
             UsageStatsResponse(

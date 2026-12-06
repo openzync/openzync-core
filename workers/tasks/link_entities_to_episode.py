@@ -4,8 +4,8 @@ Runs after entity extraction is complete (or alongside it).  Reads the
 extracted entities from the graph backend and records entity–episode
 links with ``backend.link_entity_to_episode`` (FalkorDB ``MENTIONS`` edges
 on ``:Episode`` stub nodes, SurrealDB ``has_entity`` edges).  No
-PostgreSQL join-table writes — the ``graph_episode_entities`` table is
-legacy and no longer on this path.
+PostgreSQL join-table writes — entity–episode links live only in the
+graph backend.
 
 Previously this worker created a Graphiti ``EpisodicNode`` for each
 episode.  That pattern is replaced by backend-native entity–episode

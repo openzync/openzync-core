@@ -10,10 +10,10 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.exceptions import GraphBackendUnavailableError
-from models.graph_observation import ObservationType
 from domain.value_objects.observation_patterns import (
     BehavioralPattern,
     CoOccurrencePattern,
+    ObservationType,
     TemporalGapPattern,
 )
 

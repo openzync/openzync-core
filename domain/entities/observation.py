@@ -9,7 +9,7 @@ from uuid import UUID
 
 @dataclass(frozen=True, slots=True)
 class Observation:
-    """Framework-free observation snapshot mapped from the ORM row at the boundary.
+    """Framework-free observation snapshot mapped from a backend record.
 
     Attributes:
         id: Observation primary key.

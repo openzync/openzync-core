@@ -215,10 +215,13 @@ class TestReconcileGraphEdges:
     async def test_no_stale_edges(
         self, worker_ctx: Any, isolated_org_and_key: dict,  # noqa: ARG002
     ) -> None:
-        """Fresh graph → 'No stale edges found'."""
+        """Fresh graph → counted summary with zero expiries."""
         from workers.tasks.reconcile_graph_edges import reconcile_graph_edges
 
-        assert await reconcile_graph_edges(worker_ctx) == "No stale edges found"
+        assert await reconcile_graph_edges(worker_ctx) == (
+            "Enqueued 0 edge expiries (from 0 scanned, "
+            "0 skipped_empty, 0 skipped_merged, 0 errors)"
+        )
 
     @pytest.mark.asyncio
     async def test_missing_factory_skips(self) -> None:

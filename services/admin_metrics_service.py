@@ -166,17 +166,22 @@ class AdminMetricsService:
             else 0.0,
         )
 
-        # Graph counts (backend-backed, user-scoped fan-out). entities_total is
-        # inventory, so archived projects are included here.
+        # Graph counts (backend-backed, owner-correct project fan-out).
+        # entities_total is inventory, so archived projects are included.
+        # Relationships are currently-active edges from the backend.
         stats = GraphStatsService(self._db, backend)
-        project_ids = await stats.resolve_project_ids(
-            user_id, project_id, include_archived=True
+        project_pairs = await stats.resolve_project_ids(
+            user_id,
+            project_id,
+            include_archived=True,
+            sitewide=sitewide,
         )
-        entities_total, entities_24h = await stats.entity_totals(user_id, project_ids)
+        entities_total, entities_24h = await stats.entity_totals(project_pairs)
+        relationships_total = await stats.relationship_total(project_pairs)
         graph_stats = GraphStats(
             entities_total=entities_total,
             entities_24h=entities_24h,
-            relationships_total=0,  # GraphRelationship model TBD
+            relationships_total=relationships_total,
         )
 
         users_total = await repo.count_users_total(user_id)

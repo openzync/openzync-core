@@ -113,15 +113,18 @@ class DbMetricsQueriesService:
     ) -> dict:
         """Daily entity counts from the graph backend (inventory scope)."""
         # Site-wide scope comes from the bypassed leg session (the project
-        # fan-out below then sees every project); graph reads stay
-        # best-effort on the holder's backend.
-        _ = (limit, sitewide)
+        # fan-out below then sees every project, each read under its
+        # owner's ID); graph reads stay best-effort on the holder's backend.
+        _ = limit
         stats = GraphStatsService(self._db, backend)
         # Inventory: archived projects keep their entities, so they stay in scope.
-        project_ids = await stats.resolve_project_ids(
-            user_id, project_id, include_archived=True
+        project_pairs = await stats.resolve_project_ids(
+            user_id,
+            project_id,
+            include_archived=True,
+            sitewide=sitewide,
         )
-        per_day = await stats.entity_counts_per_day(user_id, project_ids, start, end)
+        per_day = await stats.entity_counts_per_day(project_pairs, start, end)
         # Row shape preserved: [[<midnight-UTC datetime str>, count]], newest first
         # (matches the old date_trunc PG output format).
         rows = [

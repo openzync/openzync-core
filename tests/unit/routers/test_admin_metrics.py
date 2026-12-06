@@ -102,7 +102,7 @@ async def test_get_metrics_summary_success() -> None:
     # ProjectRepository.list() — one project here, so the backend is fanned
     # out over exactly that project.
     db_mock.execute.return_value.scalars.return_value.all.return_value = [
-        SimpleNamespace(id=PROJECT_ID)
+        SimpleNamespace(id=PROJECT_ID, user_id=USER_ID)
     ]
 
     # Graph backend: 100 entities, 5 created within the last 24h.
@@ -118,6 +118,7 @@ async def test_get_metrics_summary_success() -> None:
             for i in range(100)
         ]
     )
+    backend.get_all_relationships = AsyncMock(return_value=[{"id": f"r{i}"} for i in range(7)])
 
     # Mock MetricsService via its dependency factory
     mock_metrics = AsyncMock()
@@ -155,6 +156,7 @@ async def test_get_metrics_summary_success() -> None:
     # Rebased denominator: fully_enriched (35) / enrichable (40), not total (42).
     assert body["episodes"]["fully_enriched_pct"] == 87.5
     assert body["graphs"]["entities_total"] == 100
+    assert body["graphs"]["relationships_total"] == 7
     assert body["users_total"] == 3
     assert body["request_rate"]["2xx"] == 5.0
     mock_metrics.get_summary.assert_awaited_once()

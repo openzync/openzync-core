@@ -103,7 +103,7 @@ class TestGetPlatformStats:
         assert body["total_classifications"] == 12
         service.get_platform_stats.assert_awaited_once()
         call_kwargs = service.get_platform_stats.call_args
-        assert call_kwargs.args[0] == USER_ID
+        assert call_kwargs.args[1] == USER_ID
 
     @pytest.mark.asyncio
     async def test_requires_auth(self) -> None:

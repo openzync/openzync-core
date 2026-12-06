@@ -80,8 +80,8 @@ class GraphService:
 
         When ``episode_id`` is provided, entities are scoped to those
         linked to that episode via the entity-episode link edges written
-        by ``link_entities_to_episode`` (PG ``graph_episode_entities``
-        join table / backend-native ``has_entity``/``MENTIONS`` edge) —
+        by ``link_entities_to_episode`` (backend-native
+        ``has_entity``/``MENTIONS`` edge) —
         one backend call, capped at ``min(limit, 200)``.  When only
         ``session_id`` is provided, episode IDs are resolved from Postgres
         first, then the same single backend call runs.  ``episode_id``
