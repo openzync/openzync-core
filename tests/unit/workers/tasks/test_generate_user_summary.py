@@ -214,6 +214,48 @@ class TestGenerateUserSummary:
                 )
 
     @pytest.mark.asyncio
+    async def test_sandbox_rejects_dunder_template_before_llm(self) -> None:
+        """Dunder template from render_prompt → SecurityError, no LLM/persist.
+
+        Follows ``test_prompt_render_failure`` mocking: ``render_prompt``
+        is stubbed to return the raw dunder template text, so the real
+        ``ImmutableSandboxedEnvironment`` render inside
+        ``generate_user_summary`` performs the rejection — and the LLM
+        backend resolution and summary persistence are never reached.
+        """
+        from jinja2.exceptions import SecurityError
+
+        mock_llm = AsyncMock()
+        mock_llm.chat.return_value = MagicMock(content="A summary.")
+
+        with (
+            patch(
+                "workers.tasks.generate_user_summary.with_retry",
+                lambda **kw: lambda f: f,
+            ),
+            patch(_GRAPH_BACKEND_TARGET, return_value=_GRAPH_BACKEND),
+            patch(
+                "workers.tasks.generate_user_summary.render_prompt",
+                return_value=("{{ ''.__class__.__mro__ }}", {}),
+            ),
+            patch(
+                "core.llm.resolve_backend", return_value=mock_llm
+            ) as mock_resolve_backend,
+            patch("repositories.user_repository.UserRepository") as mock_repo_cls,
+        ):
+            from workers.tasks.generate_user_summary import generate_user_summary
+
+            with pytest.raises(SecurityError):
+                await generate_user_summary(
+                    ctx=self._ctx(self._make_db()),
+                    user_id=_USER_ID,
+                )
+
+            mock_resolve_backend.assert_not_called()
+            mock_llm.chat.assert_not_called()
+            mock_repo_cls.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_persist_failure(self) -> None:
         """DB persist failure propagates."""
         mock_llm = AsyncMock()

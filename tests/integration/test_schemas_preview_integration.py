@@ -32,6 +32,7 @@ Test strategy:
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 
 from tests.integration.conftest import asgi_transport
 
@@ -81,23 +82,28 @@ class _FakeChatResponse:
 
 
 class _FakeChatBackend:
-    """Deterministic LLM backend — returns canned content, no network."""
+    """Deterministic LLM backend — returns canned content, records prompts."""
 
-    def __init__(self, content: str) -> None:
+    def __init__(self, content: str, prompts: list[Any] | None = None) -> None:
         self._content = content
+        self._prompts = prompts
 
     async def chat(self, messages: list[dict], **kwargs: Any) -> _FakeChatResponse:
+        if self._prompts is not None:
+            self._prompts.append(list(messages))
         return _FakeChatResponse(self._content)
 
 
 @pytest.fixture
-def stub_llm(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+def stub_llm(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Stub ``core.llm.resolve_backend`` with canned output.
 
     Returns a mutable holder so each test controls the LLM text.  Default
-    is the smoke happy-path payload (``{"total": 42}``).
+    is the smoke happy-path payload (``{"total": 42}``).  Every chat call's
+    ``messages`` argument is appended to ``state["prompts"]`` so tests can
+    assert what did — or did not — reach the LLM.
     """
-    state = {"content": '{"total": 42}'}
+    state: dict[str, Any] = {"content": '{"total": 42}', "prompts": []}
 
     async def _fake_resolve_backend(
         config: Any = None,
@@ -106,7 +112,7 @@ def stub_llm(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         mode: str | None = None,
         sink: Any = None,
     ) -> _FakeChatBackend:
-        return _FakeChatBackend(state["content"])
+        return _FakeChatBackend(state["content"], state["prompts"])
 
     monkeypatch.setattr("core.llm.resolve_backend", _fake_resolve_backend)
     return state
@@ -151,10 +157,8 @@ async def _ensure_ollama_backend(app: Any, user_id: Any) -> None:
         await db.commit()
     redis = getattr(app.state, "redis", None)
     if redis is not None:
-        try:
+        with contextlib.suppress(Exception):  # seeding only, mirror old fn
             await redis.delete(f"platform_config:{user_id}")
-        except Exception:  # noqa: BLE001 — seeding only, mirror old fn
-            pass
 
 
 class TestSchemaTemplates:
@@ -194,9 +198,7 @@ class TestSchemaPreview:
         stub_llm: dict,
     ) -> None:
         """200 + data + no errors, and zero rows in both tables."""
-        await _ensure_ollama_backend(
-            isolated_app, isolated_org_and_key["user_id"]
-        )
+        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
         assert stub_llm["content"] == '{"total": 42}'
         before_schemas = await _table_count(isolated_app, "extraction_schemas")
         before_extractions = await _table_count(isolated_app, "structured_extractions")
@@ -222,9 +224,7 @@ class TestSchemaPreview:
         self, isolated_app: Any, isolated_org_and_key: dict, admin_client: AsyncClient
     ) -> None:
         """Bogus property type → 422 naming ``properties.x.type``."""
-        await _ensure_ollama_backend(
-            isolated_app, isolated_org_and_key["user_id"]
-        )
+        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
         response = await admin_client.post(
             "/v1/admin/schemas/preview",
             json={
@@ -248,9 +248,7 @@ class TestSchemaPreview:
         stub_llm: dict,
     ) -> None:
         """Garbage LLM output → 200 with empty data + non-empty errors."""
-        await _ensure_ollama_backend(
-            isolated_app, isolated_org_and_key["user_id"]
-        )
+        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
         stub_llm["content"] = "not json at all, no braces here"
         response = await admin_client.post(
             "/v1/admin/schemas/preview",
@@ -375,5 +373,161 @@ class TestSchemaAuthGating:
         response = await anon_client.post(
             "/v1/admin/schemas/preview",
             json={"json_schema": HAPPY_SCHEMA, "sample_text": "Order total $42.00."},
+        )
+        assert response.status_code == 401, f"Expected 401: {response.text}"
+
+
+class TestPreviewTemplateSandbox:
+    """POST /v1/admin/schemas/preview — user prompt_template sandboxing.
+
+    Unsafe ``prompt_template`` expressions are rejected with 422 before
+    the LLM is ever called; benign templates render and extract as
+    before, and a malformed template surfaces as HTTP 500 (the
+    documented 500-not-422 asymmetry of ``build_extraction_prompt``).
+    """
+
+    @staticmethod
+    def _payload(prompt_template: str, json_schema: dict[str, Any]) -> dict[str, Any]:
+        """Preview request body carrying a user-supplied prompt template."""
+        return {
+            "json_schema": json_schema,
+            "sample_text": "Order total $42.00.",
+            "prompt_template": prompt_template,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_dunder_subclasses_payload_blocked_422_before_llm(
+        self,
+        isolated_app: Any,
+        isolated_org_and_key: dict,
+        admin_client: AsyncClient,
+        stub_llm: dict,
+    ) -> None:
+        """Dunder traversal → 422 with sandbox detail; LLM never called."""
+        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        response = await admin_client.post(
+            "/v1/admin/schemas/preview",
+            json=self._payload(
+                "{{ ''.__class__.__mro__[1].__subclasses__() }}",
+                HAPPY_SCHEMA,
+            ),
+        )
+        assert response.status_code == 422, f"Expected 422: {response.text}"
+        assert (
+            response.json()["detail"]
+            == "prompt_template contains unsafe template expressions"
+        )
+        assert stub_llm["prompts"] == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_lipsum_globals_payload_blocked_422_before_llm(
+        self,
+        isolated_app: Any,
+        isolated_org_and_key: dict,
+        admin_client: AsyncClient,
+        stub_llm: dict,
+    ) -> None:
+        """``lipsum.__globals__`` traversal → 422; LLM never called."""
+        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        response = await admin_client.post(
+            "/v1/admin/schemas/preview",
+            json=self._payload(
+                "{{ lipsum.__globals__.os.popen('id').read() }}",
+                HAPPY_SCHEMA,
+            ),
+        )
+        assert response.status_code == 422, f"Expected 422: {response.text}"
+        assert (
+            response.json()["detail"]
+            == "prompt_template contains unsafe template expressions"
+        )
+        assert stub_llm["prompts"] == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_legit_loop_and_tojson_template_extracts(
+        self,
+        isolated_app: Any,
+        isolated_org_and_key: dict,
+        admin_client: AsyncClient,
+        stub_llm: dict,
+    ) -> None:
+        """Legit loop + ``| tojson`` template → 200 with extracted data."""
+        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        response = await admin_client.post(
+            "/v1/admin/schemas/preview",
+            json=self._payload(
+                "{% for s in schemas %}{{ s.name }}:"
+                "{{ s.json_schema | tojson }}{% endfor %}{{ conversation }}",
+                HAPPY_SCHEMA,
+            ),
+        )
+        assert response.status_code == 200, f"Expected 200: {response.text}"
+        assert response.json()["data"] == {"total": 42}
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_arithmetic_template_prompt_contains_49(
+        self,
+        isolated_app: Any,
+        isolated_org_and_key: dict,
+        admin_client: AsyncClient,
+        stub_llm: dict,
+    ) -> None:
+        """``Value {{ 7*7 }}`` template → 200; recorded prompt contains 49."""
+        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        response = await admin_client.post(
+            "/v1/admin/schemas/preview",
+            json=self._payload("Value {{ 7*7 }}", {}),
+        )
+        assert response.status_code == 200, f"Expected 200: {response.text}"
+        assert any(
+            "49" in str(message) for call in stub_llm["prompts"] for message in call
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_malformed_template_returns_500(
+        self,
+        isolated_app: Any,
+        isolated_org_and_key: dict,
+    ) -> None:
+        """Malformed template → HTTP 500 (status only; documented asymmetry).
+
+        A dedicated transport with ``raise_app_exceptions=False`` is used
+        because the shared fixture transport re-raises server exceptions
+        into the test instead of returning the HTTP response — behind a
+        real server the same unhandled error is a plain 500.
+        """
+        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        transport = asgi_transport(isolated_app)
+        no_raise_transport = ASGITransport(
+            app=transport.app, raise_app_exceptions=False
+        )
+        async with AsyncClient(
+            transport=no_raise_transport,
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {isolated_org_and_key['jwt']}"},
+        ) as client:
+            response = await client.post(
+                "/v1/admin/schemas/preview",
+                json=self._payload("{{ ", HAPPY_SCHEMA),
+            )
+        assert response.status_code == 500, f"Expected 500: {response.text}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_anon_dunder_payload_requires_auth(
+        self, anon_client: AsyncClient
+    ) -> None:
+        """Unauthenticated dunder preview → 401 before any rendering."""
+        response = await anon_client.post(
+            "/v1/admin/schemas/preview",
+            json=self._payload(
+                "{{ ''.__class__.__mro__[1].__subclasses__() }}",
+                HAPPY_SCHEMA,
+            ),
         )
         assert response.status_code == 401, f"Expected 401: {response.text}"

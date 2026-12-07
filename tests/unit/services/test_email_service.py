@@ -1,14 +1,18 @@
 """Unit tests for email_service — async SMTP delivery with Jinja2 templates."""
+
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from jinja2.exceptions import SecurityError
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from core.email import EmailConfig
 from core.exceptions import ExternalServiceError
 from services.email_service import (
     EmailService,
+    _env,
     _mask_email,
     render_email_template,
     render_text_template,
@@ -104,7 +108,7 @@ class TestEmailService:
             host="smtp.example.com",
             port=587,
             username="user",
-            password="pass",
+            password="pass",  # noqa: S106 — dummy SMTP creds for test double
             from_addr="noreply@openzync.tech",
             use_tls=False,
             start_tls=True,
@@ -127,7 +131,7 @@ class TestEmailService:
         assert call_kwargs["hostname"] == "smtp.example.com"
         assert call_kwargs["port"] == 587
         assert call_kwargs["username"] == "user"
-        assert call_kwargs["password"] == "pass"
+        assert call_kwargs["password"] == "pass"  # noqa: S105 — dummy test credential
 
     async def test_send_email_with_html_and_plain_text(self) -> None:
         """send_email with both HTML and plain text works."""
@@ -182,3 +186,56 @@ class TestEmailService:
         call_kwargs = mock_send.await_args[1]
         assert call_kwargs["username"] is None
         assert call_kwargs["password"] is None
+
+
+@pytest.mark.unit
+class TestEmailSandboxedEnvironment:
+    """Real ``_env`` sandbox behaviour — existing tests above mock ``_env``.
+
+    These tests use the real environment and real disk templates.  They
+    assert substitution only: ``select_autoescape()`` evaluates False for
+    ``*.html.jinja2`` filenames (a pre-existing quirk, out of scope here),
+    so no HTML-escaping claim is made either way.
+    """
+
+    def test_env_is_immutable_sandboxed_environment(self) -> None:
+        """``_env`` is an ``ImmutableSandboxedEnvironment`` instance."""
+        assert isinstance(_env, ImmutableSandboxedEnvironment)
+
+    async def test_otp_email_template_renders_code_with_real_env(self) -> None:
+        """Real ``otp`` disk template renders the code via the real env."""
+        result = await render_email_template(
+            "otp", {"code": "123456", "expiry_minutes": 10}
+        )
+        assert "123456" in result
+
+    async def test_invite_text_template_renders_org_and_link(self) -> None:
+        """Real ``invite`` text template renders org name and link."""
+        result = await render_text_template(
+            "invite",
+            {
+                "org_name": "OrgMarker",
+                "invitee_name": "Invited User",
+                "inviter_name": "Inviter",
+                "link": "https://example.com/join",
+                "expiry_hours": 24,
+            },
+        )
+        assert "OrgMarker" in result
+        assert "https://example.com/join" in result
+
+    def test_env_chained_dunder_access_raises_security_error(self) -> None:
+        """Chained dunder access via real ``_env`` raises ``SecurityError``."""
+        with pytest.raises(SecurityError):
+            _env.from_string("{{ ''.__class__.__mro__ }}").render()
+
+    def test_env_bare_dunder_renders_inert_empty(self) -> None:
+        """Bare terminal ``__class__`` renders inert-empty (probe-locked).
+
+        Jinja's sandbox resolves a terminal unsafe attribute to an
+        undefined that renders empty — verified by probe against both a
+        plain ``ImmutableSandboxedEnvironment`` and this ``_env``; no
+        class repr leaks.  Chained access (above) raises ``SecurityError``.
+        """
+        result = _env.from_string("{{ ''.__class__ }}").render()
+        assert result == ""
