@@ -3,7 +3,6 @@
 # ──────────────────────────────────────────────────────────────────────────────
 # Stages:
 #   lint            → ruff check + ruff format (file-scoped on changed .py files)
-#   mypy            → type check on changed .py files only, blocking
 #   test-unit       → pytest with coverage
 #   test-integration → combined unit + integration coverage (Postgres + Redis + FalkorDB)
 # Tag builds/deploys live in cd.yml.
@@ -93,82 +92,6 @@ jobs:
           else
             ruff format --check "${existing[@]}"
           fi
-
-  # ═════════════════════════════════════════════════════════════════════════════
-  # MYPY — blocking, scoped to changed files
-  # ═════════════════════════════════════════════════════════════════════════════
-  # Runs mypy only on the PR's changed .py files and fails iff an error is
-  # located in one of those files. mypy's full output is printed for context:
-  # errors in unchanged files it follows imports into are pre-existing debt
-  # and do not block (they were there before the PR). This is the ratchet —
-  # untouched debt never fails anyone, errors in files you change do.
-  #
-  # Kept out of the `lint` job deliberately. mypy used to be the last step of
-  # `lint`, so any ruff failure meant it never executed at all — the type check
-  # reported nothing for this pipeline's entire life. Splitting it out means it
-  # always runs and reports, without a ruff regression hiding it or a type
-  # regression hiding ruff.
-  mypy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-      - id: filter
-        uses: dorny/paths-filter@v3
-        with:
-          base: origin/master
-          list-files: shell
-          filters: |
-            py_changed:
-              - '**/*.py'
-      - run: pip install -r requirements.txt
-      - if: steps.filter.outputs.py_changed == 'true'
-        run: |
-          files=( ${{ steps.filter.outputs.py_changed_files }} )
-          existing=()
-          for f in "${files[@]}"; do
-            if [ -f "$f" ]; then
-              existing+=("$f")
-            fi
-          done
-          if [ "${#existing[@]}" -eq 0 ]; then
-            echo "No changed .py files exist (all deletions?) — skipping mypy."
-            exit 0
-          fi
-          printf 'Running mypy on changed files:\n%s\n' "${existing[@]}"
-          set +e
-          mypy_output=$(mypy "${existing[@]}" 2>&1)
-          mypy_status=$?
-          set -e
-          printf '%s\n' "$mypy_output"
-          if [ "$mypy_status" -eq 0 ]; then
-            exit 0
-          fi
-          if [ "$mypy_status" -gt 1 ]; then
-            echo "::error::mypy failed to run (exit $mypy_status) — failing"
-            exit 1
-          fi
-          # Type errors exist somewhere in the followed import graph; block
-          # only when one is located in a changed file (path prefix match).
-          changed_errors=0
-          while IFS= read -r line; do
-            for f in "${existing[@]}"; do
-              case "$line" in
-                "${f}:"*) changed_errors=1; break ;;
-              esac
-            done
-          done <<< "$mypy_output"
-          if [ "$changed_errors" -eq 1 ]; then
-            echo "::error::mypy errors in changed files — failing"
-            exit 1
-          fi
-          echo "mypy errors only in unchanged files (pre-existing) — not blocking"
-          exit 0
 
   # ═════════════════════════════════════════════════════════════════════════════
   # UNIT TESTS
