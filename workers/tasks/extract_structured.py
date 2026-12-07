@@ -66,17 +66,39 @@ def build_extraction_prompt(
 
     Returns:
         The rendered prompt string, ready for the LLM.
-    """
-    from jinja2 import Environment  # noqa: PLC0415 — render-only dependency
 
-    # S701: plain-text LLM prompt, not HTML — escaping would corrupt schema JSON.
-    template = Environment(autoescape=False).from_string(  # noqa: S701
+    Raises:
+        ValidationError: If ``template_text`` contains unsafe template
+            expressions rejected by the Jinja2 sandbox.
+        TemplateSyntaxError: If ``template_text`` is malformed — deliberately
+            propagated uncaught from ``from_string`` (500, not 422).
+    """
+    from jinja2.exceptions import (
+        SecurityError,  # noqa: PLC0415 — render-only dependency
+    )
+    from jinja2.sandbox import (  # noqa: PLC0415 — render-only dependency
+        ImmutableSandboxedEnvironment,
+    )
+
+    from core.exceptions import (
+        ValidationError,  # noqa: PLC0415 — lazy, with sandbox import
+    )
+
+    # S701: plain-text LLM prompt, not HTML — the sandbox, not escaping, is the
+    # security control; escaping would corrupt schema JSON here.
+    # User templates must only ever be rendered through this sandboxed builder.
+    template = ImmutableSandboxedEnvironment(autoescape=False).from_string(  # noqa: S701
         _load_extraction_template(template_text)
     )
-    return template.render(
-        schemas=[{"name": PREVIEW_SCHEMA_NAME, "json_schema": schema}],
-        conversation=text,
-    )
+    try:
+        return template.render(
+            schemas=[{"name": PREVIEW_SCHEMA_NAME, "json_schema": schema}],
+            conversation=text,
+        )
+    except SecurityError as exc:
+        raise ValidationError(
+            "prompt_template contains unsafe template expressions"
+        ) from exc
 
 
 def collect_schema_validation_errors(data: dict, schema: dict) -> list[str]:

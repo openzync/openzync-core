@@ -608,7 +608,6 @@ class TestUserSummaryComputed:
     @pytest.mark.asyncio
     async def test_episode_count_is_computed(
         self,
-        
         user_id: UUID,
         monkeypatch: MonkeyPatch,
     ) -> None:
@@ -644,7 +643,6 @@ class TestUserSummaryComputed:
 
         prompt, ctx = await render_prompt(
             "user_summary",
-            
             user_id=user_id,
             db_session_factory=make_fake_session_factory(),
             template_text="Count: {{ episode_count }}",
@@ -1063,11 +1061,10 @@ class TestProviderFetchSimilarEpisodes:
     """Tests for _fetch_similar_episodes."""
 
     @pytest.mark.asyncio
-    async def test_no_episode_id(self,  user_id: UUID) -> None:
+    async def test_no_episode_id(self, user_id: UUID) -> None:
         """Returns empty list when no episode_id."""
         result = await _fetch_similar_episodes(
             db=FakeAsyncSession(),
-            
             episode_id=None,
             user_id=user_id,
         )
@@ -1078,7 +1075,6 @@ class TestProviderFetchSimilarEpisodes:
         """Returns empty list when no user_id."""
         result = await _fetch_similar_episodes(
             db=FakeAsyncSession(),
-            
             episode_id=episode_id,
             user_id=None,
         )
@@ -1087,7 +1083,6 @@ class TestProviderFetchSimilarEpisodes:
     @pytest.mark.asyncio
     async def test_with_valid_ids(
         self,
-        
         episode_id: UUID,
         user_id: UUID,
         project_id: UUID,
@@ -1125,7 +1120,6 @@ class TestProviderFetchSimilarEpisodes:
         session = FakeAsyncSession([("query content", project_id)])
         result = await _fetch_similar_episodes(
             db=session,
-            
             episode_id=episode_id,
             user_id=user_id,
         )
@@ -1140,11 +1134,10 @@ class TestProviderFetchSimilarFacts:
     """Tests for _fetch_similar_facts."""
 
     @pytest.mark.asyncio
-    async def test_no_episode_id(self,  user_id: UUID) -> None:
+    async def test_no_episode_id(self, user_id: UUID) -> None:
         """Returns empty list when no episode_id."""
         result = await _fetch_similar_facts(
             db=FakeAsyncSession(),
-            
             episode_id=None,
             user_id=user_id,
         )
@@ -1155,7 +1148,6 @@ class TestProviderFetchSimilarFacts:
         """Returns empty list when no user_id."""
         result = await _fetch_similar_facts(
             db=FakeAsyncSession(),
-            
             episode_id=episode_id,
             user_id=None,
         )
@@ -1164,7 +1156,6 @@ class TestProviderFetchSimilarFacts:
     @pytest.mark.asyncio
     async def test_with_valid_ids(
         self,
-        
         episode_id: UUID,
         user_id: UUID,
         project_id: UUID,
@@ -1189,7 +1180,6 @@ class TestProviderFetchSimilarFacts:
         session = FakeAsyncSession([("query content", project_id)])
         result = await _fetch_similar_facts(
             db=session,
-            
             episode_id=episode_id,
             user_id=user_id,
         )
@@ -1352,7 +1342,6 @@ class TestProviderFetchUserEpisodes:
         """Returns empty list."""
         result = await _fetch_user_episodes(
             db=FakeAsyncSession(),
-            
             user_id=None,
         )
         assert result == {"episodes": []}
@@ -1360,7 +1349,6 @@ class TestProviderFetchUserEpisodes:
     @pytest.mark.asyncio
     async def test_with_user_id(
         self,
-        
         user_id: UUID,
     ) -> None:
         """Returns episodes from DB."""
@@ -1369,7 +1357,6 @@ class TestProviderFetchUserEpisodes:
         session = FakeAsyncSession(rows)
         result = await _fetch_user_episodes(
             db=session,
-            
             user_id=user_id,
         )
         assert result == {
@@ -1389,7 +1376,6 @@ class TestProviderFetchUserFacts:
         """Returns empty list."""
         result = await _fetch_user_facts(
             db=FakeAsyncSession(),
-            
             user_id=None,
         )
         assert result == {"facts": []}
@@ -1397,7 +1383,6 @@ class TestProviderFetchUserFacts:
     @pytest.mark.asyncio
     async def test_with_user_id(
         self,
-        
         user_id: UUID,
     ) -> None:
         """Returns facts from DB."""
@@ -1408,7 +1393,6 @@ class TestProviderFetchUserFacts:
         session = FakeAsyncSession(rows)
         result = await _fetch_user_facts(
             db=session,
-            
             user_id=user_id,
         )
         assert result == {
@@ -1421,7 +1405,6 @@ class TestProviderFetchUserFacts:
     @pytest.mark.asyncio
     async def test_query_applies_effective_at_predicate(
         self,
-        
         user_id: UUID,
     ) -> None:
         """The facts query applies the effective-at predicate so superseded
@@ -1438,7 +1421,7 @@ class TestProviderFetchUserFacts:
         session = _RecordingSession(
             [("Subject1", "Predicate1", "Object1")],
         )
-        await _fetch_user_facts(db=session,  user_id=user_id)
+        await _fetch_user_facts(db=session, user_id=user_id)
 
         assert (
             "(f.invalid_at IS NULL OR f.invalid_at > :effective_at)"
@@ -1464,7 +1447,6 @@ class TestProviderFetchUserEntities:
 
         result = await _fetch_user_entities(
             db=FakeAsyncSession(),
-            
             user_id=None,
             graph_backend=graph_backend,
             project_id=None,
@@ -1485,7 +1467,6 @@ class TestProviderFetchUserClassifications:
         """Returns empty classifications."""
         result = await _fetch_user_classifications(
             db=FakeAsyncSession(),
-            
             user_id=None,
         )
         assert result == {
@@ -1529,7 +1510,6 @@ class TestProviderFetchCustomInstructions:
     @pytest.mark.asyncio
     async def test_with_instructions(
         self,
-        
         user_id: UUID,
         monkeypatch: MonkeyPatch,
     ) -> None:
@@ -1570,7 +1550,6 @@ class TestProviderFetchCustomInstructions:
 
         result = await _fetch_custom_instructions(
             db=FakeAsyncSession(),
-            
             user_id=user_id,
         )
         assert result == {"custom_instructions": "Be concise."}
@@ -1622,9 +1601,7 @@ class TestBuildEnrichmentPrompt:
         assert "| Acme Corp | Organization |" in result
         assert "| John | Person |" in result
         # include_entities=False hides the OUTPUT SCHEMA blocks …
-        hidden = build_enrichment_prompt(
-            self._template(), ctx, include_entities=False
-        )
+        hidden = build_enrichment_prompt(self._template(), ctx, include_entities=False)
         assert "### 2. entities" not in hidden
         assert "### 3. relationships" not in hidden
         # … but the context table stays (the LLM still sees known entities).
@@ -1643,9 +1620,7 @@ class TestBuildEnrichmentPrompt:
         assert "| E1 | S1 | P1 | O1 |" in result
         assert "| E2 | S2 | P2 | O2 |" in result
         # include_facts=False hides the OUTPUT SCHEMA block …
-        hidden = build_enrichment_prompt(
-            self._template(), ctx, include_facts=False
-        )
+        hidden = build_enrichment_prompt(self._template(), ctx, include_facts=False)
         assert "### 4. facts" not in hidden
         # … but the E{i} context table stays (invalidation needs the refs).
         assert "| E1 | S1 | P1 | O1 |" in hidden
@@ -1737,3 +1712,60 @@ class TestBuildEnrichmentPrompt:
         """Empty context produces just the system prompt."""
         result = build_enrichment_prompt("Instructions", {})
         assert result == "Instructions"
+
+
+@pytest.mark.unit
+class TestBuildEnrichmentPromptSandbox:
+    """build_enrichment_prompt renders disk templates in the sandbox.
+
+    Disk templates are trusted, so a sandbox rejection is a template bug:
+    ``SecurityError`` propagates unwrapped (never converted to the core
+    ``ValidationError`` used for user-supplied templates).
+    """
+
+    @staticmethod
+    def _template() -> str:
+        """The real ``enrich_episode`` template from the startup disk cache."""
+        return resolve_prompt_template_by_type("enrich_episode")
+
+    @staticmethod
+    def _representative_ctx() -> dict[str, Any]:
+        """Context exercising dict ``.get()``, ``| tojson`` and slicing paths."""
+        return {
+            "schemas": [
+                {
+                    "name": "orders_schema",
+                    "json_schema": {"total": {"type": "number"}},
+                    "prompt_template": "extract the total",
+                }
+            ],
+            "known_entities": [{"name": "Acme Corp", "entity_type": "Organization"}],
+            "existing_facts": [{"subject": "S1", "predicate": "P1", "object": "O1"}],
+            "conversation": "Order total $42.00.",
+        }
+
+    def test_dunder_access_raises_unwrapped_security_error(self) -> None:
+        """Dunder access → jinja2 SecurityError, not core ValidationError."""
+        from jinja2.exceptions import SecurityError
+
+        from core.exceptions import ValidationError as CoreValidationError
+
+        with pytest.raises(SecurityError) as exc_info:
+            build_enrichment_prompt("{{ ''.__class__.__mro__ }}", {})
+        assert not isinstance(exc_info.value, CoreValidationError)
+
+    def test_real_disk_template_renders_benign_ctx(self) -> None:
+        """Real disk template + representative ctx renders schema fragments."""
+        result = build_enrichment_prompt(self._template(), self._representative_ctx())
+        assert "orders_schema" in result
+        assert '"total"' in result
+
+    def test_mixed_include_flags_variant_still_renders(self) -> None:
+        """include_facts=False hides only the facts schema block."""
+        result = build_enrichment_prompt(
+            self._template(),
+            self._representative_ctx(),
+            include_facts=False,
+        )
+        assert "orders_schema" in result
+        assert "### 4. facts" not in result

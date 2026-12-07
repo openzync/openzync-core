@@ -1,0 +1,1 @@
+Sandbox Jinja2 template rendering with `ImmutableSandboxedEnvironment` — structured-extraction prompt templates (schema preview), enrichment/user-summary prompts, and email templates — closing a server-side template injection vulnerability. Unsafe template expressions in the schema preview endpoint now return 422 instead of executing.

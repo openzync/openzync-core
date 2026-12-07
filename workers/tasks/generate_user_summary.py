@@ -140,7 +140,9 @@ async def generate_user_summary(
         )
 
     try:
-        from jinja2 import Environment  # noqa: PLC0415 — render-only dependency
+        from jinja2.sandbox import (  # noqa: PLC0415 — render-only dependency
+            ImmutableSandboxedEnvironment,
+        )
 
         template_text, prompt_ctx = await render_prompt(
             "user_summary",
@@ -150,9 +152,10 @@ async def generate_user_summary(
             db_session_factory=session_factory,
             return_context=True,
         )
-        # S701: plain-text LLM prompt, not HTML — escaping would corrupt it.
+        # S701: plain-text LLM prompt, not HTML — the sandbox, not escaping, is the
+        # security control; escaping would corrupt it.
         prompt_text = (
-            Environment(autoescape=False)  # noqa: S701
+            ImmutableSandboxedEnvironment(autoescape=False)  # noqa: S701
             .from_string(template_text)
             .render(prompt_ctx)
         )
