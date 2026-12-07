@@ -534,9 +534,7 @@ async def _fetch_user_episodes(
     )
 
     repo = PromptContextRepository(db)
-    episodes_raw = await repo.list_user_episodes(
-        user_id=user_id, limit=100
-    )
+    episodes_raw = await repo.list_user_episodes(user_id=user_id, limit=100)
     episodes_raw = list(episodes_raw)
     episodes_raw.reverse()  # chronological
     episodes = [{"role": r[0], "content": r[1]} for r in episodes_raw]
@@ -567,9 +565,7 @@ async def _fetch_user_facts(
         effective_at=datetime.now(UTC),
         limit=100,
     )
-    facts = [
-        {"subject": r[0], "predicate": r[1], "object": r[2]} for r in rows
-    ]
+    facts = [{"subject": r[0], "predicate": r[1], "object": r[2]} for r in rows]
     return {"facts": facts}
 
 
@@ -634,9 +630,7 @@ async def _fetch_user_entities(
     # External backends manage their own connections — safe to use
     # the backend directly.
     return {
-        "entities": await _collect_user_entities(
-            graph_backend, user_id, by_project
-        )
+        "entities": await _collect_user_entities(graph_backend, user_id, by_project)
     }
 
 
@@ -696,9 +690,7 @@ async def _fetch_user_classifications(
     )
 
     repo = PromptContextRepository(db)
-    rows = await repo.list_user_classifications(
-        user_id=user_id, limit=5
-    )
+    rows = await repo.list_user_classifications(user_id=user_id, limit=5)
     top_intents: list[str] = []
     top_emotions: list[str] = []
     for r in rows:
@@ -999,8 +991,17 @@ def build_enrichment_prompt(
 
     Returns:
         A fully rendered prompt string ready for the LLM.
+
+    Raises:
+        jinja2.exceptions.SecurityError: If the template accesses private or
+            dunder attributes or unsafe callables rejected by the
+            ``ImmutableSandboxedEnvironment``. Disk templates are trusted,
+            so this signals a template bug and propagates unwrapped to
+            fail loud in the calling ARQ task.
     """
-    from jinja2 import Environment  # noqa: PLC0415 — render-only dependency
+    from jinja2.sandbox import (  # noqa: PLC0415 — render-only dependency
+        ImmutableSandboxedEnvironment,
+    )
 
     flags = {
         "include_classification": include_classification
@@ -1019,8 +1020,9 @@ def build_enrichment_prompt(
         if include_invalidations is not None
         else ctx.get("include_invalidations", True),
     }
-    # S701: plain-text LLM prompt, not HTML — escaping would corrupt it.
-    template = Environment(autoescape=False).from_string(  # noqa: S701
+    # S701: plain-text LLM prompt, not HTML — the sandbox, not escaping, is the
+    # security control; escaping would corrupt it.
+    template = ImmutableSandboxedEnvironment(autoescape=False).from_string(  # noqa: S701
         system_prompt
     )
     parts: list[str] = [template.render({**ctx, **flags}).strip()]

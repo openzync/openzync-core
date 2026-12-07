@@ -24,7 +24,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from jinja2 import Environment, FileSystemLoader, select_autoescape
+from jinja2 import FileSystemLoader, select_autoescape
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from core.email import EmailConfig, build_email_message
 from core.exceptions import ExternalServiceError
@@ -36,7 +37,7 @@ logger = logging.getLogger(__name__)
 _TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "prompts" / "email"
 """Directory containing Jinja2 email templates (*.jinja2)."""
 
-_env = Environment(
+_env = ImmutableSandboxedEnvironment(
     loader=FileSystemLoader(str(_TEMPLATE_DIR)),
     autoescape=select_autoescape(),
 )
