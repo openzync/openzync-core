@@ -42,10 +42,27 @@ from redis.asyncio import Redis as AsyncRedis
 
 from core.config import get_settings
 from core.queue_names import get_queue_name
+from core.webhook_client import close_webhook_client
+from services.worker.tasks.audit_log import write_audit_log
+from services.worker.tasks.deliver_webhook import MAX_ATTEMPTS, deliver_webhook
 from services.worker.worker_settings import (
     init_worker_settings,
     settings,
 )
+from workers.tasks.cleanup_orphan_blobs import cleanup_orphan_blobs
+from workers.tasks.compute_observations import compute_observations
+from workers.tasks.embed_episode import embed_episode
+from workers.tasks.embed_fact import embed_fact
+from workers.tasks.enrich_episode import enrich_episode
+from workers.tasks.expire_graph_edges import expire_graph_edges
+from workers.tasks.extract_blob_text import extract_blob_text
+from workers.tasks.generate_user_summary import generate_user_summary
+from workers.tasks.link_entities_to_episode import link_entities_to_episode
+from workers.tasks.merge_duplicate_entities import merge_duplicate_entities
+from workers.tasks.reconcile_enrichment import reconcile_enrichment
+from workers.tasks.reconcile_graph_edges import reconcile_graph_edges
+from workers.tasks.reconcile_temporal import reconcile_temporal
+from workers.tasks.summarise_community import summarise_community
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -105,23 +122,6 @@ logger: structlog.stdlib.BoundLogger = structlog.get_logger("OpenZync.worker")
 # ═════════════════════════════════════════════════════════════════════════════
 # Task registry
 # ═════════════════════════════════════════════════════════════════════════════
-
-from services.worker.tasks.audit_log import write_audit_log
-from services.worker.tasks.deliver_webhook import MAX_ATTEMPTS, deliver_webhook
-from workers.tasks.cleanup_orphan_blobs import cleanup_orphan_blobs
-from workers.tasks.compute_observations import compute_observations
-from workers.tasks.embed_episode import embed_episode
-from workers.tasks.embed_fact import embed_fact
-from workers.tasks.enrich_episode import enrich_episode
-from workers.tasks.expire_graph_edges import expire_graph_edges
-from workers.tasks.extract_blob_text import extract_blob_text
-from workers.tasks.generate_user_summary import generate_user_summary
-from workers.tasks.link_entities_to_episode import link_entities_to_episode
-from workers.tasks.merge_duplicate_entities import merge_duplicate_entities
-from workers.tasks.reconcile_enrichment import reconcile_enrichment
-from workers.tasks.reconcile_graph_edges import reconcile_graph_edges
-from workers.tasks.reconcile_temporal import reconcile_temporal
-from workers.tasks.summarise_community import summarise_community
 
 HIGH_QUEUE_TASKS: list[Callable[..., Awaitable[Any]]] = [
     enrich_episode,  # combined LLM enrichment — classify/entities/facts/structured
@@ -388,6 +388,7 @@ async def on_shutdown(_ctx: dict[str, Any]) -> None:
     Args:
         _ctx: ARQ worker context dict (unused on shutdown).
     """
+    await close_webhook_client()
     logger.info("worker.shutdown_complete")
 
 
@@ -897,7 +898,11 @@ async def main() -> NoReturn:
 
     runner = web.AppRunner(health_app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", settings.HEALTH_PORT)
+    site = web.TCPSite(
+        runner,
+        "0.0.0.0",  # noqa: S104 — bind all interfaces for health probes
+        settings.HEALTH_PORT,
+    )
     await site.start()
     logger.info("health.server_started", port=settings.HEALTH_PORT)
 

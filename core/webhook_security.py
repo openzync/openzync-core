@@ -1,18 +1,20 @@
-"""SSRF guard for outbound webhook delivery.
+"""SSRF guard for webhook URLs — sync, create-time checks only.
 
-Single home for webhook URL safety — imported by both the API boundary
-(``schemas/webhook.py`` validators) and the worker
-(``services/worker/tasks/deliver_webhook.py`` re-check before POST), so
-a stored URL that was safe at create time can never reach a private
-network at delivery time (DNS rebinding, record edited out-of-band).
+Single home for the webhook URL checks imported by the API boundary
+(``schemas/webhook.py`` validators). This module is stdlib-only and
+validates the URL *as written* — scheme, host name/suffix, IP-literal
+blocked ranges, and port — with no DNS resolution. It therefore makes
+**no rebinding-safety claim**: a name that is safe here can still
+resolve (or re-resolve) to a private address at delivery time.
 
-Only stdlib — no cycle risk for either importer.
+Delivery-time pinning is done by the ssrfguard client in
+``core.webhook_client`` at connection time: it resolves once, validates
+every answer against its policy, and connects to a validated address.
 """
 
 from __future__ import annotations
 
 import ipaddress
-import socket
 from urllib.parse import urlparse
 
 _BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
@@ -42,33 +44,12 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
-def assert_webhook_host_resolves_safe(host: str) -> None:
-    """Reject DNS names resolving to a blocked IP (rebinding-safe delivery check).
-
-    Catches ``nip.io``/``sslip.io``-style wildcards and records rebound
-    after a safe create-time check — every ``getaddrinfo`` result must be
-    a public IP or delivery is refused.
-
-    Args:
-        host: The DNS hostname to resolve (never an IP literal).
-
-    Raises:
-        ValueError: If the host does not resolve or any resolved IP is
-            private, loopback, link-local, multicast, reserved, or
-            unspecified.
-    """
-    try:
-        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    except socket.gaierror as exc:
-        raise ValueError(f"webhook URL host {host!r} does not resolve: {exc}") from exc
-    for info in infos:
-        ip = ipaddress.ip_address(str(info[4][0]))
-        if _is_blocked_ip(ip):
-            raise ValueError(f"webhook URL host {host!r} resolves to blocked IP {ip}")
-
-
 def assert_webhook_url_safe(raw_url: str) -> str:
     """Validate a webhook URL against SSRF (https + no private target).
+
+    Sync/stdlib-only check of the URL as written — no DNS resolution,
+    so this alone is **not** rebinding-safe. Connection-time pinning
+    at delivery is the ssrfguard client's job (``core.webhook_client``).
 
     Args:
         raw_url: The candidate endpoint URL.
@@ -78,8 +59,9 @@ def assert_webhook_url_safe(raw_url: str) -> str:
 
     Raises:
         ValueError: If the scheme is not ``https``, the host is missing,
-            the host is a blocked name/suffix, or an IP-literal host is
-            private, loopback, link-local (incl. 169.254.x.x metadata),
+            an explicit port other than 443 is named, the host is a
+            blocked name/suffix, or an IP-literal host is private,
+            loopback, link-local (incl. 169.254.x.x metadata),
             multicast, reserved, or unspecified.
     """
     parsed = urlparse(str(raw_url))
@@ -90,6 +72,14 @@ def assert_webhook_url_safe(raw_url: str) -> str:
         raise ValueError("webhook URL must have a host")
     if host in _BLOCKED_HOSTNAMES or host.endswith(_BLOCKED_SUFFIXES):
         raise ValueError(f"webhook URL host {host!r} is blocked")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"webhook URL port is invalid: {exc}") from exc
+    # ⚠️ BREAKING: 443-only — explicit ports other than 443 are rejected
+    # (None means the https default, 443).
+    if port is not None and port != 443:
+        raise ValueError("webhook URL must use port 443")
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:

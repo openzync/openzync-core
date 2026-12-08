@@ -131,7 +131,7 @@ webhook_emit_failures_total = Counter(
 webhook_decrypt_skips_total = Counter(
     "openzync_webhook_decrypt_skips_total",
     "Webhook endpoints skipped because the signing secret could not be "
-    "decrypted (legacy_vault, decrypt_failed).",
+    "decrypted (legacy_vault, legacy_plaintext, decrypt_failed).",
     labelnames=["reason"],
     registry=METRICS_REGISTRY,
 )

@@ -72,8 +72,9 @@
 #   worst-case — the pool stays small instead of relying on the server default)
 #   OZ_FALKORDB_SOCKET_TIMEOUT=30
 #   OZ_SURREALDB_URL=          (empty default; the gate stays off while unset)
-#   OZ_SURREALDB_USER=root
-#   OZ_SURREALDB_PASS=root
+#   OZ_SURREALDB_USER=         (required non-empty when OZ_SURREALDB_URL is set)
+#   OZ_SURREALDB_PASS=         (required non-empty when OZ_SURREALDB_URL is set;
+#                              the root/root pair is rejected)
 #   OZ_SURREALDB_NAMESPACE=openzync
 #   OZ_SURREALDB_DATABASE=openzync
 #   OZ_RATE_LIMIT_IP_MAX=10
@@ -231,6 +232,8 @@ services:
       # Graph-backend URLs (alt-graph profile). Container env wins over
       # the .env file values above.
       OZ_SURREALDB_URL: "${OZ_SURREALDB_URL:-}"
+      OZ_SURREALDB_USER: "${OZ_SURREALDB_USER:-}"
+      OZ_SURREALDB_PASS: "${OZ_SURREALDB_PASS:-}"
       OZ_FALKORDB_URL: "${OZ_FALKORDB_URL:-}"
       # Blob storage (MinIO). Endpoint overridden to compose DNS — the host
       # .env default (http://localhost:9000) is for host-run uvicorn only.
@@ -277,6 +280,8 @@ services:
         required: true
     environment:
       OZ_SURREALDB_URL: "${OZ_SURREALDB_URL:-}"
+      OZ_SURREALDB_USER: "${OZ_SURREALDB_USER:-}"
+      OZ_SURREALDB_PASS: "${OZ_SURREALDB_PASS:-}"
       OZ_FALKORDB_URL: "${OZ_FALKORDB_URL:-}"
       # Blob storage (MinIO) — compose-DNS endpoint override, same as api.
       OZ_S3_ENDPOINT_URL: "http://minio:9000"  # in-compose DNS; host .env stays http://localhost:9000 for host-run uvicorn
@@ -519,17 +524,19 @@ services:
   # ── SurrealDB (graph backend — record/memory model) — OPTIONAL ──────────────
   # Activate with --profile alt-graph. Wire the app to it via .env:
   #   OZ_SURREALDB_URL=ws://surrealdb:8000/rpc
-  #   OZ_SURREALDB_USER=root OZ_SURREALDB_PASS=... OZ_SURREALDB_NAMESPACE=openzync
+  #   OZ_SURREALDB_USER=... OZ_SURREALDB_PASS=... OZ_SURREALDB_NAMESPACE=openzync
   #   OZ_SURREALDB_DATABASE=openzync
-  # (credentials/namespace/database default to root/root/openzync/openzync;
-  # only the URL gates availability — graph_backend=surrealdb without it 503s.)
+  # (credentials are required when the URL is set — root/root rejected —
+  # namespace/database default to openzync/openzync; graph_backend=surrealdb
+  # without the URL 503s.) The server command below uses OZ_SURREALDB_USER /
+  # OZ_SURREALDB_PASS (required, no root/root default).
   # Host port 8001 — 8000 on the host is the api's publish port.
   # File-backed storage (survives restarts) via the surrealdb-data volume.
   surrealdb:
     profiles: [alt-graph]
     image: surrealdb/surrealdb:v3.2.3
     container_name: openzync-surrealdb
-    command: start file://data --log trace --user ${SURREALDB_USER:-root} --pass ${SURREALDB_PASS:-root}
+    command: start file://data --log trace --user ${OZ_SURREALDB_USER:?OZ_SURREALDB_USER is required} --pass ${OZ_SURREALDB_PASS:?OZ_SURREALDB_PASS is required}
     ports: ["127.0.0.1:8001:8000"]
     volumes:
       - surrealdb-data:/data

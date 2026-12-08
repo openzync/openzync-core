@@ -1,0 +1,1 @@
+Outbound webhook delivery now resolves and validates IPs and pins each connection to a validated public address (via ssrfguard), closing the DNS-rebinding SSRF gap between check and connect. Webhook URLs must use https on port 443: non-443 ports are now rejected at create/update (422) and existing non-443 endpoints are blocked at delivery until moved to 443.
