@@ -25,6 +25,7 @@ from dependencies.auth import require_permission
 from dependencies.db import get_db
 from dependencies.platform_config import get_platform_config
 from dependencies.project_auth import require_project_membership
+from packages.reranker import RerankerFactory
 from schemas.platform_config import PlatformConfigBase
 from schemas.sorting import SearchSort
 from services.hybrid_retriever import HybridRetriever
@@ -63,7 +64,13 @@ async def search_memory(
         default=20,
         ge=1,
         le=100,
-        description="Maximum results per source type (1–100).",
+        description="Maximum results per source type (1–100). "
+        "When a reranker is enabled and sort is 'relevance', "
+        "episode/fact results per type are capped at "
+        "min(limit, reranker_top_n) (reranker_top_n defaults to 10); "
+        "entities are unaffected; if reranking is unavailable "
+        "or fails, results fall back to at most limit per type, "
+        "unreranked.",
     ),
     types: str = Query(
         default="episodes,facts",
@@ -148,6 +155,7 @@ async def search_memory(
         graph_backends=graph_backends,
         platform_config=platform_config,
         session_factory=request.app.state.db_session_factory,
+        reranker=RerankerFactory.create(platform_config),
     )
     results = await retriever.hybrid_search(
         query=query,

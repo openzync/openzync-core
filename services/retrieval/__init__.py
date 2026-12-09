@@ -122,7 +122,9 @@ class HybridRetriever(
         Args:
             query: The natural-language search query.
             project_id: Scoped user UUID.
-            limit: Max items per source type before RRF merge.
+            limit: Max items per source type returned (also the per-leg
+                fetch size before RRF merge; relevance+reranker fetches
+                a wider ``rerank_top_k`` pool, clamped on return).
             query_time: Effective-at timestamp for retrieval (UTC).
                 Facts whose validity range contains this instant are
                 returned; ``None`` means "now" (resolved at call time).
@@ -171,8 +173,12 @@ class HybridRetriever(
                 original_error="HybridRetriever requires a session_factory.",
             )
         failed_legs: list[str] = []
+        # Widened pool only feeds the reranker (relevance-only); recent
+        # skips reranking, so fetching top_k there would over-return.
         retrieval_limit = (
-            max(limit, self._rerank_top_k) if self._reranker is not None else limit
+            max(limit, self._rerank_top_k)
+            if self._reranker is not None and sort == "relevance"
+            else limit
         )
         try:
             query_embedding = await self._embed_query(query, project_id)
@@ -224,9 +230,7 @@ class HybridRetriever(
         ) = await asyncio.gather(
             _safe_leg(
                 "episode_vector",
-                self._leg_episode_vector(
-                    query_embedding, project_id, retrieval_limit
-                ),
+                self._leg_episode_vector(query_embedding, project_id, retrieval_limit),
             ),
             _safe_leg(
                 "fact_vector",
@@ -242,9 +246,7 @@ class HybridRetriever(
                 "fact_bm25",
                 self._leg_fact_bm25(query, project_id, retrieval_limit, query_time),
             ),
-            _safe_leg(
-                "graph_bfs", self._leg_graph_bfs(query, project_id, query_time)
-            ),
+            _safe_leg("graph_bfs", self._leg_graph_bfs(query, project_id, query_time)),
         )
 
         if all(
@@ -263,8 +265,13 @@ class HybridRetriever(
             )
 
         # ── RRF merge per type ────────────────────────────────────────────
-        # Use rerank_top_k as the RRF candidate pool size when re-ranking is active
-        rrf_top_n = self._rerank_top_k if self._reranker is not None else limit
+        # Relevance+reranker: rerank_top_k pool for the reranker to choose
+        # from. Recent/off: limit (rerank skipped for recent).
+        rrf_top_n = (
+            self._rerank_top_k
+            if self._reranker is not None and sort == "relevance"
+            else limit
+        )
 
         if sort not in ("relevance", "recent"):
             from core.exceptions import ValidationError
@@ -284,7 +291,7 @@ class HybridRetriever(
 
         # ── Re-ranking step (relevance only) ──────────────────────────────
         merged_episodes, merged_facts = await self._maybe_rerank(
-            query, merged_episodes, merged_facts, sort, failed_legs
+            query, merged_episodes, merged_facts, sort, failed_legs, limit
         )
 
         graph_search_latency_seconds.labels(user_id=str(self._user_id)).observe(
