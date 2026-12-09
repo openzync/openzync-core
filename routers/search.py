@@ -139,7 +139,9 @@ async def search_memory(
                     f"with graph_backend='surrealdb': {exc}"
                 ) from exc
 
-    graph_backends = dispatcher.create_all_backends(db, platform_config, surreal=surreal)
+    graph_backends = dispatcher.create_all_backends(
+        db, platform_config, surreal=surreal
+    )
     retriever = HybridRetriever(
         db,
         user_id,
@@ -161,8 +163,13 @@ async def search_memory(
     type_filter = set(t.strip() for t in types.split(","))
     data: list[dict] = []
 
-    for source_type in type_filter:
-        data.extend(results.get(source_type, []))
+    for source_type in ("episodes", "facts", "entities", "communities"):
+        if source_type not in type_filter:
+            continue
+        data.extend(
+            {**item, "source_type": source_type}
+            for item in results.get(source_type, [])
+        )
 
     return {
         "query": query,
