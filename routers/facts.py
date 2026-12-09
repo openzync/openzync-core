@@ -70,8 +70,10 @@ async def _get_fact_repository(db: AsyncSession = Depends(get_db)) -> FactReposi
         202: {"description": "Accepted — facts queued for processing."},
         401: {"description": "Missing or invalid authentication."},
         403: {"description": "Not a member of this project."},
-        422: {"description": "Validation error (e.g., empty batch, >500 triples, "
-            "invalid triple format)."},
+        422: {
+            "description": "Validation error (e.g., empty batch, >500 triples, "
+            "invalid triple format)."
+        },
     },
 )
 @audit_action("fact.create", "fact", "Fact created")
@@ -170,7 +172,6 @@ async def list_facts_at_time(
         A ``PaginatedFactsResponse`` with facts valid at ``as_of``.
     """
     project_id = UUID(request.path_params["project_id"])
-    user_id = UUID(request.state.user_id)
 
     # Default to now; coerce naive ISO-8601 input to UTC-aware so the
     # comparison against tz-aware DB timestamps is well-defined.
@@ -182,7 +183,6 @@ async def list_facts_at_time(
     facts = await repo.get_facts_at_time(
         project_id=project_id,
         timestamp=query_time,
-
         limit=limit + 1,
         offset=offset,
         sort=SortSpec(sort_by=sort_by, sort_dir=sort_dir),
@@ -324,4 +324,6 @@ async def get_fact_history(
         offset=offset,
         sort=SortSpec(sort_by=sort_by, sort_dir=sort_dir),
     )
-    return FactHistoryResponse(fact=result["fact"], events=result["events"])
+    return FactHistoryResponse(
+        fact=result["fact"], events=result["events"], chain=result["chain"]
+    )

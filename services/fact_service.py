@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
     from models.fact import Fact
     from packages.graph_backend.interface import GraphBackend
+    from services.graph_edge_sync_service import GraphEdgeSyncService
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,7 +30,7 @@ from core.events import EventType
 from core.exceptions import NotFoundError
 from core.queue_names import get_queue_name
 from core.sorting import SortSpec
-from repositories.fact_repository import FactRepository
+from repositories.fact_repository import MAX_FACT_CHAIN_ITEMS, FactRepository
 from repositories.session_repository import SessionRepository
 from repositories.user_repository import UserRepository
 from schemas.facts import FactBatchResponse, FactResponse, FactTriple
@@ -310,9 +311,7 @@ class FactService:
         if at_time is None:
             at_time = datetime.now(UTC)
 
-        fact = await self._fact_repo.get_by_id(
-            fact_id, user_id=user_id
-        )
+        fact = await self._fact_repo.get_by_id(fact_id, user_id=user_id)
         # NotFoundError, not 403 — a cross-project fact must be
         # indistinguishable from a nonexistent one (no existence leak).
         if fact is None or fact.project_id != project_id:
@@ -379,9 +378,7 @@ class FactService:
                 if self._redis is not None
                 else None
             ),
-            graph_sync=await self._resolve_graph_sync(
-                fact.user_id, fact.project_id
-            ),
+            graph_sync=await self._resolve_graph_sync(fact.user_id, fact.project_id),
         )
         invalidation.notify_retraction(
             user_id=fact.user_id,
@@ -430,16 +427,18 @@ class FactService:
 
         Returns:
             A dict with ``fact`` serialized in the ``FactResponse`` shape
-            (same as the list endpoint) and ``events`` — lineage event
-            dicts, newest first.
+            (same as the list endpoint), ``events`` — lineage event
+            dicts, newest first — and ``chain``: the server-computed
+            supersession chain containing the fact (facts ordered by
+            ``(valid_from or created_at, created_at, id)``, transitions
+            oldest first, capped at 200 facts TOTAL including the
+            target fact, ``truncated`` when the cap was hit).
 
         Raises:
             NotFoundError: If no fact with the given ID exists in the
                 scoped user and project.
         """
-        fact = await self._fact_repo.get_by_id(
-            fact_id, user_id=user_id
-        )
+        fact = await self._fact_repo.get_by_id(fact_id, user_id=user_id)
         if fact is None or fact.project_id != project_id:
             raise NotFoundError(
                 message=f"Fact {fact_id} not found",
@@ -453,9 +452,49 @@ class FactService:
             offset=offset,
             sort=sort,
         )
+        chain_data = await self._fact_repo.get_fact_chain(
+            fact_id, user_id=user_id, project_id=project_id
+        )
+        chain_facts: list[Fact] = list(chain_data["facts"])
+        # The seed fact is never a traversal candidate (it starts in
+        # seen_ids), so include the already-loaded row explicitly.
+        if fact.id not in {chain_fact.id for chain_fact in chain_facts}:
+            chain_facts.append(fact)
+        chain_facts.sort(
+            key=lambda chain_fact: (
+                chain_fact.valid_from or chain_fact.created_at,
+                chain_fact.created_at,
+                chain_fact.id,
+            )
+        )
+        is_truncated = bool(chain_data["truncated"]) or (
+            len(chain_facts) > MAX_FACT_CHAIN_ITEMS
+        )
+        if len(chain_facts) > MAX_FACT_CHAIN_ITEMS:
+            # Trim to the cap while ALWAYS retaining the target fact:
+            # if it fell outside the first MAX, swap it in for the last.
+            trimmed = chain_facts[:MAX_FACT_CHAIN_ITEMS]
+            if fact.id not in {chain_fact.id for chain_fact in trimmed}:
+                trimmed = trimmed[: MAX_FACT_CHAIN_ITEMS - 1] + [fact]
+                trimmed.sort(
+                    key=lambda chain_fact: (
+                        chain_fact.valid_from or chain_fact.created_at,
+                        chain_fact.created_at,
+                        chain_fact.id,
+                    )
+                )
+            chain_facts = trimmed
         return {
             "fact": FactResponse.model_validate(fact),
             "events": events,
+            "chain": {
+                "facts": [
+                    FactResponse.model_validate(chain_fact)
+                    for chain_fact in chain_facts
+                ],
+                "transitions": chain_data["transitions"],
+                "truncated": is_truncated,
+            },
         }
 
     # ── Internal helpers ────────────────────────────────────────────────────────
@@ -560,7 +599,6 @@ class FactService:
                 },
             )
             raise  # Propagate so ARQ retry mechanism handles it
-
 
     # ── List by session ──────────────────────────────────────────────────────
 
