@@ -3,6 +3,7 @@
 All external dependencies (repository, ARQ) are mocked at the service boundary.
 The ``sign_payload`` standalone function is tested directly — pure logic.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -130,7 +131,15 @@ class TestWebhookService:
         ep.events = json.dumps(events or [])
         ep.is_active = is_active
         if signing_secret is _AUTO_SECRET:
-            ep.signing_secret = f"whsec_{ep.id}"
+            ep.signing_secret = crypto.encrypt(
+                "webhook-secret", str(ep.id), f"whsec_{ep.id}"
+            )
+        elif isinstance(signing_secret, str) and not signing_secret.startswith(
+            "vault:"
+        ):
+            ep.signing_secret = crypto.encrypt(
+                "webhook-secret", str(ep.id), signing_secret
+            )
         else:
             ep.signing_secret = signing_secret
         ep.last_delivery_at = datetime(2025, 1, 1, tzinfo=UTC)
@@ -240,13 +249,19 @@ class TestWebhookService:
         mock_repo.create.return_value = self._make_endpoint()
 
         _, s1 = await service.create_endpoint(
-            self.ORG_ID, "A", "https://example.com/a",
+            self.ORG_ID,
+            "A",
+            "https://example.com/a",
         )
         _, s2 = await service.create_endpoint(
-            self.ORG_ID, "B", "https://example.com/b",
+            self.ORG_ID,
+            "B",
+            "https://example.com/b",
         )
         _, s3 = await service.create_endpoint(
-            self.WRONG_ORG_ID, "C", "https://example.com/c",
+            self.WRONG_ORG_ID,
+            "C",
+            "https://example.com/c",
         )
         assert len({s1, s2, s3}) == 3
 
@@ -274,17 +289,19 @@ class TestWebhookService:
         """``core.crypto`` failure on create → JSON 502, zero rows persisted."""
         service, mock_repo = self._make_service()
 
-        with patch(
-            "services.webhook_service.crypto.encrypt",
-            side_effect=RuntimeError("HSM down"),
+        with (
+            patch(
+                "services.webhook_service.crypto.encrypt",
+                side_effect=RuntimeError("HSM down"),
+            ),
+            pytest.raises(ExternalServiceError) as exc_info,
         ):
-            with pytest.raises(ExternalServiceError) as exc_info:
-                await service.create_endpoint(
-                    user_id=self.ORG_ID,
-                    name="h",
-                    url="https://x.example/h",
-                    events=[],
-                )
+            await service.create_endpoint(
+                user_id=self.ORG_ID,
+                name="h",
+                url="https://x.example/h",
+                events=[],
+            )
 
         assert exc_info.value.status_code == 502
         # Encrypt happens BEFORE repo.create — nothing persisted.
@@ -295,22 +312,53 @@ class TestWebhookService:
         """Old ``vault:`` Transit row → skipped, counted, never signed."""
         service, mock_repo = self._make_service()
         mock_repo.get_active_endpoints_for_event.return_value = [
-            self._make_endpoint(signing_secret="vault:v1:deadbeef"),
+            self._make_endpoint(signing_secret="vault:v1:deadbeef"),  # noqa: S106
         ]
 
         mock_arq_pool = AsyncMock()
         before = webhook_decrypt_skips_total.labels(reason="legacy_vault")._value.get()
         with patch("services.webhook_service.get_arq", return_value=mock_arq_pool):
-            assert await service.emit(
-                user_id=self.ORG_ID,
-                event_type="session.created",
-                payload={},
-            ) is True
+            assert (
+                await service.emit(
+                    user_id=self.ORG_ID,
+                    event_type="session.created",
+                    payload={},
+                )
+                is True
+            )
 
         mock_arq_pool.enqueue.assert_not_awaited()
         after = webhook_decrypt_skips_total.labels(reason="legacy_vault")._value.get()
         assert after == before + 1
 
+    @pytest.mark.asyncio
+    async def test_emit_legacy_plaintext_skipped_and_counted(self) -> None:
+        """Old plaintext row → skipped, counted, never signed."""
+        service, mock_repo = self._make_service()
+        ep = self._make_endpoint()
+        legacy_plaintext = "whsec_legacy_plaintext"
+        ep.signing_secret = legacy_plaintext
+        mock_repo.get_active_endpoints_for_event.return_value = [ep]
+
+        mock_arq_pool = AsyncMock()
+        before = webhook_decrypt_skips_total.labels(
+            reason="legacy_plaintext"
+        )._value.get()
+        with patch("services.webhook_service.get_arq", return_value=mock_arq_pool):
+            assert (
+                await service.emit(
+                    user_id=self.ORG_ID,
+                    event_type="session.created",
+                    payload={},
+                )
+                is True
+            )
+
+        mock_arq_pool.enqueue.assert_not_awaited()
+        after = webhook_decrypt_skips_total.labels(
+            reason="legacy_plaintext"
+        )._value.get()
+        assert after == before + 1
 
     @pytest.mark.asyncio
     async def test_update_endpoint_ownership_check(self) -> None:
@@ -319,7 +367,9 @@ class TestWebhookService:
         mock_repo.get_by_id.return_value = self._make_endpoint()
 
         result = await service.update_endpoint(
-            self.ENDPOINT_ID, self.WRONG_ORG_ID, {"name": "Hacked"},
+            self.ENDPOINT_ID,
+            self.WRONG_ORG_ID,
+            {"name": "Hacked"},
         )
         assert result is None
         mock_repo.update.assert_not_awaited()
@@ -333,11 +383,12 @@ class TestWebhookService:
         mock_repo.update.return_value = updated_ep
 
         result = await service.update_endpoint(
-            self.ENDPOINT_ID, self.ORG_ID, {"name": "Updated"},
+            self.ENDPOINT_ID,
+            self.ORG_ID,
+            {"name": "Updated"},
         )
         assert result is not None
         assert result["name"] == "Updated"
-
 
     @pytest.mark.asyncio
     async def test_delete_endpoint_success(self) -> None:
@@ -384,7 +435,8 @@ class TestWebhookService:
         assert result is True
         assert mock_arq_pool.enqueue.await_count == 2
         mock_repo.get_active_endpoints_for_event.assert_awaited_once_with(
-            self.ORG_ID, "session.created",
+            self.ORG_ID,
+            "session.created",
         )
 
     @pytest.mark.asyncio
@@ -522,11 +574,13 @@ class TestWebhookService:
         """Each endpoint is signed with its own secret — no shared global."""
         service, mock_repo = self._make_service()
         ep_a = self._make_endpoint(
-            url="https://hook-a.com", endpoint_id=uuid4(),
+            url="https://hook-a.com",
+            endpoint_id=uuid4(),
             signing_secret="whsec_org_a",  # noqa: S106
         )
         ep_b = self._make_endpoint(
-            url="https://hook-b.com", endpoint_id=uuid4(),
+            url="https://hook-b.com",
+            endpoint_id=uuid4(),
             signing_secret="whsec_org_b",  # noqa: S106
         )
         mock_repo.get_active_endpoints_for_event.return_value = [ep_a, ep_b]
@@ -548,10 +602,14 @@ class TestWebhookService:
         )
         # Each signature verifies against that endpoint's own secret
         assert _verify_signature(
-            "whsec_org_a", body_bytes, sig_by_url["https://hook-a.com"],
+            "whsec_org_a",
+            body_bytes,
+            sig_by_url["https://hook-a.com"],
         )
         assert _verify_signature(
-            "whsec_org_b", body_bytes, sig_by_url["https://hook-b.com"],
+            "whsec_org_b",
+            body_bytes,
+            sig_by_url["https://hook-b.com"],
         )
         # Different orgs ⇒ different signatures for the identical payload
         assert sig_by_url["https://hook-a.com"] != sig_by_url["https://hook-b.com"]
@@ -563,7 +621,9 @@ class TestWebhookService:
         """Legacy endpoint with NULL secret gets one generated and persisted."""
         service, mock_repo = self._make_service()
         legacy_ep = self._make_endpoint(
-            url="https://hook.com", endpoint_id=uuid4(), signing_secret=None,
+            url="https://hook.com",
+            endpoint_id=uuid4(),
+            signing_secret=None,
         )
         mock_repo.get_active_endpoints_for_event.return_value = [legacy_ep]
         mock_repo.set_signing_secret_if_null.return_value = 1
@@ -597,10 +657,13 @@ class TestWebhookService:
         """Backfill loser re-reads the winner's secret instead of overwriting."""
         service, mock_repo = self._make_service()
         legacy_ep = self._make_endpoint(
-            url="https://hook.com", endpoint_id=uuid4(), signing_secret=None,
+            url="https://hook.com",
+            endpoint_id=uuid4(),
+            signing_secret=None,
         )
         winner_ep = self._make_endpoint(
-            url="https://hook.com", endpoint_id=legacy_ep.id,
+            url="https://hook.com",
+            endpoint_id=legacy_ep.id,
             signing_secret="whsec_winner",  # noqa: S106
         )
         mock_repo.get_active_endpoints_for_event.return_value = [legacy_ep]
