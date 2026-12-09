@@ -36,7 +36,6 @@ MOCK_MEMORY_SERVICE = AsyncMock()
 """Shared mock instance reused across all tests and DI resolution."""
 
 
-
 @pytest.fixture(autouse=True)
 def _stub_permission_gate() -> None:
     """Stub the permission gate for every test in this file.
@@ -93,9 +92,7 @@ def _reset_mock() -> None:
     """Reset the shared mock before each test."""
     MOCK_MEMORY_SERVICE.reset_mock()
     MOCK_MEMORY_SERVICE.ingest = AsyncMock()
-    MOCK_MEMORY_SERVICE.delete_project_memory = AsyncMock(
-        return_value=(0, 0, 0, False)
-    )
+    MOCK_MEMORY_SERVICE.delete_project_memory = AsyncMock(return_value=(0, 0, 0, False))
 
 
 @pytest.mark.asyncio
@@ -162,7 +159,9 @@ async def test_ingest_messages_with_blobs() -> None:
             {
                 "role": "user",
                 "content": "See attachment",
-                "blobs": [{"blob_id": 0, "mime_type": "image/png", "file_name": "test.png"}],
+                "blobs": [
+                    {"blob_id": 0, "mime_type": "image/png", "file_name": "test.png"}
+                ],
             },
         ],
     }
@@ -210,6 +209,33 @@ async def test_ingest_messages_422_missing_messages() -> None:
         )
 
     assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_ingest_422_marker_not_echoed_in_errors() -> None:
+    """Manual-validation 422: detail errors carry no ``input``, marker absent.
+
+    ``messages`` must be a list — the marker string is the rejected
+    ``input`` value that must never be echoed back in the error body.
+    """
+    marker = "SECRET-MARKER-DO-NOT-ECHO-42"
+    app = _create_app()
+    transport = ASGITransport(app=app)
+    payload = {"session_id": "test-session", "messages": marker}
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            f"/v1/projects/{PROJECT_ID}/memory",
+            data={"data": json.dumps(payload)},
+        )
+
+    assert resp.status_code == 422
+    body = resp.json()
+    errors = body["errors"]
+    assert errors, "expected at least one validation error entry"
+    for entry in errors:
+        assert "input" not in entry
+    assert marker not in resp.text
 
 
 @pytest.mark.asyncio
@@ -336,9 +362,7 @@ async def test_ingest_forwards_body_hash() -> None:
 
     call_kwargs = MOCK_MEMORY_SERVICE.ingest.await_args[1]
     # The router hashes the parsed form payload exactly as the service would.
-    expected = IdempotencyService.hash_request_body(
-        orjson.loads(json.dumps(payload))
-    )
+    expected = IdempotencyService.hash_request_body(orjson.loads(json.dumps(payload)))
     assert call_kwargs["body_hash"] == expected
     assert re.fullmatch(r"[0-9a-f]{64}", call_kwargs["body_hash"])
     assert call_kwargs["idempotency_key"] == "hash-key"

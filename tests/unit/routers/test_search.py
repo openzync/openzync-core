@@ -62,7 +62,9 @@ class TestSearchRouter:
 
         self.app.dependency_overrides[get_db] = lambda: self.db_mock
         self.app.dependency_overrides[require_project_membership] = lambda: None
-        self.app.dependency_overrides[get_platform_config] = lambda: self.org_config_mock
+        self.app.dependency_overrides[get_platform_config] = lambda: (
+            self.org_config_mock
+        )
 
         @self.app.middleware("http")
         async def _mock_auth(request: Request, call_next):
@@ -180,3 +182,59 @@ class TestSearchRouter:
         assert response.status_code == 200
         # The route reads request.path_params["project_id"] — if it fails
         # we'd get a 500. 200 confirms it works.
+
+    @patch("routers.search.HybridRetriever")
+    async def test_reranker_none_when_backend_unset(
+        self, mock_hybrid: MagicMock
+    ) -> None:
+        """Backend unset → HybridRetriever constructed with ``reranker=None``."""
+        mock_instance = MagicMock()
+        mock_hybrid.return_value = mock_instance
+        mock_instance.hybrid_search = AsyncMock(return_value={})
+
+        transport = ASGITransport(app=self.app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(
+                f"/v1/projects/{PROJECT_ID}/search",
+                params={"query": "test"},
+            )
+
+        assert response.status_code == 200
+        assert mock_hybrid.call_args.kwargs["reranker"] is None
+
+    @patch("routers.search.HybridRetriever")
+    async def test_reranker_instance_when_sentence_transformers_configured(
+        self, mock_hybrid: MagicMock
+    ) -> None:
+        """``sentence_transformers`` backend → a SentenceTransformersReranker.
+
+        The factory import probe is faked via ``sys.modules`` (no real
+        model load) and its cached probe is reset to ``None`` first.
+        """
+        import packages.reranker.factory as reranker_factory
+        from packages.reranker import SentenceTransformersReranker
+        from schemas.platform_config import PlatformConfigBase
+
+        mock_instance = MagicMock()
+        mock_hybrid.return_value = mock_instance
+        mock_instance.hybrid_search = AsyncMock(return_value={})
+        self.org_config_mock = PlatformConfigBase(
+            reranker_backend="sentence_transformers"
+        )
+
+        with (
+            patch.object(reranker_factory, "_SENTENCE_TRANSFORMERS_AVAILABLE", None),
+            patch.dict("sys.modules", {"sentence_transformers": MagicMock()}),
+        ):
+            transport = ASGITransport(app=self.app)
+            async with AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                response = await client.get(
+                    f"/v1/projects/{PROJECT_ID}/search",
+                    params={"query": "test"},
+                )
+
+        assert response.status_code == 200
+        reranker = mock_hybrid.call_args.kwargs["reranker"]
+        assert isinstance(reranker, SentenceTransformersReranker)

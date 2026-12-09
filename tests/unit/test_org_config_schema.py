@@ -6,6 +6,7 @@ Tests the Pydantic schema resolution logic independently of any DB or cache.
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from schemas.platform_config import (
     PlatformConfigBase,
@@ -33,7 +34,11 @@ class TestPlatformConfigBase:
     def test_extra_fields_ignored(self) -> None:
         """Unknown keys should be silently dropped (extra='ignore')."""
         cfg = PlatformConfigBase.model_validate(
-            {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434", "nonexistent": "should_be_ignored"}
+            {
+                "llm_backend": "ollama",
+                "llm_base_url": "http://localhost:11434",
+                "nonexistent": "should_be_ignored",
+            }
         )
         assert cfg.llm_backend == "ollama"
         with pytest.raises(AttributeError):
@@ -41,7 +46,9 @@ class TestPlatformConfigBase:
 
     def test_partial_construction(self) -> None:
         """Constructing with a subset of fields should work."""
-        cfg = PlatformConfigBase(llm_backend="openai", llm_model="gpt-4o-mini", llm_api_key="sk-test")
+        cfg = PlatformConfigBase(
+            llm_backend="openai", llm_model="gpt-4o-mini", llm_api_key="sk-test"
+        )
         assert cfg.llm_backend == "openai"
         assert cfg.llm_model == "gpt-4o-mini"
         assert cfg.graph_search_type is None  # not set
@@ -129,7 +136,9 @@ class TestUpdatePlatformConfigRequest:
 
     def test_only_unset_fields_excluded(self) -> None:
         """model_dump(exclude_unset=True) should only include provided fields."""
-        req = UpdatePlatformConfigRequest(llm_backend="anthropic", llm_api_key="sk-test")
+        req = UpdatePlatformConfigRequest(
+            llm_backend="anthropic", llm_api_key="sk-test"
+        )
         dumped = req.model_dump(exclude_unset=True)
         assert dumped == {"llm_backend": "anthropic", "llm_api_key": "sk-test"}
 
@@ -157,13 +166,63 @@ class TestUpdatePlatformConfigRequest:
     def test_falkordb_and_surrealdb_allowed(self) -> None:
         """falkordb and surrealdb graph_backends are still allowed."""
         assert (
-            UpdatePlatformConfigRequest(graph_backend="falkordb").graph_backend == "falkordb"
+            UpdatePlatformConfigRequest(graph_backend="falkordb").graph_backend
+            == "falkordb"
         )
         assert (
             UpdatePlatformConfigRequest(graph_backend="surrealdb").graph_backend
             == "surrealdb"
         )
         assert UpdatePlatformConfigRequest(graph_backend=None).graph_backend is None
+
+    # ── UserConfigUpdate unknown-key rejection ─────────────────────────────
+    # ``UserConfigUpdate`` (schemas/user_config.py, the PATCH /v1/me/config
+    # body) wraps a partial ``config`` dict whose top-level keys are checked
+    # against PlatformConfigBase fields by a field validator.
+
+    def test_unknown_key_with_value_rejected_without_echoing_value(self) -> None:
+        """Unknown key → ValidationError naming the field, value never echoed."""
+        from schemas.user_config import UserConfigUpdate
+
+        marker = "SECRET-MARKER-DO-NOT-ECHO-42"
+        with pytest.raises(ValidationError) as exc_info:
+            UserConfigUpdate.model_validate({"config": {"totally_unknown_key": marker}})
+
+        msg = exc_info.value.errors()[0]["msg"]
+        assert "totally_unknown_key" in msg
+        assert marker not in msg
+
+    def test_unknown_key_with_null_value_rejected(self) -> None:
+        """Unknown key is rejected even when its value is null."""
+        from schemas.user_config import UserConfigUpdate
+
+        with pytest.raises(ValidationError) as exc_info:
+            UserConfigUpdate.model_validate({"config": {"totally_unknown_key": None}})
+
+        assert "totally_unknown_key" in exc_info.value.errors()[0]["msg"]
+
+    def test_known_reranker_backend_passes(self) -> None:
+        """Known ``reranker_backend`` key validates and is preserved."""
+        from schemas.user_config import UserConfigUpdate
+
+        req = UserConfigUpdate.model_validate(
+            {"config": {"reranker_backend": "sentence_transformers"}}
+        )
+        assert req.config == {"reranker_backend": "sentence_transformers"}
+
+    def test_known_reranker_backend_null_passes(self) -> None:
+        """``reranker_backend: null`` (known-field removal) validates."""
+        from schemas.user_config import UserConfigUpdate
+
+        req = UserConfigUpdate.model_validate({"config": {"reranker_backend": None}})
+        assert req.config == {"reranker_backend": None}
+
+    def test_empty_config_passes(self) -> None:
+        """Empty ``{}`` config validates."""
+        from schemas.user_config import UserConfigUpdate
+
+        req = UserConfigUpdate.model_validate({"config": {}})
+        assert req.config == {}
 
 
 class TestPlatformConfigResponse:

@@ -49,6 +49,75 @@ class TestHybridRetriever:
         )
         return service, mock_db
 
+    def _make_reranker_service(
+        self,
+        mock_reranker: AsyncMock,
+        *,
+        rerank_top_k: int | None = None,
+        rerank_top_n: int | None = None,
+    ) -> HybridRetriever:
+        """HybridRetriever wired with a fake reranker + sibling factory."""
+        mock_db = AsyncMock()
+        ctx = AsyncMock()
+        ctx.__aenter__.return_value = mock_db
+        factory = MagicMock(return_value=ctx)
+        platform_config = None
+        if rerank_top_k is not None or rerank_top_n is not None:
+            platform_config = MagicMock()
+            platform_config.reranker_top_k = rerank_top_k
+            platform_config.reranker_top_n = rerank_top_n
+        return HybridRetriever(
+            db=mock_db,
+            user_id=self.ORG_ID,
+            reranker=mock_reranker,
+            platform_config=platform_config,
+            session_factory=factory,
+        )
+
+    async def _search_with_legs(
+        self,
+        service: HybridRetriever,
+        *,
+        episode_vector: list[dict[str, Any]] | None = None,
+        fact_vector: list[dict[str, Any]] | None = None,
+        episode_bm25: list[dict[str, Any]] | None = None,
+        fact_bm25: list[dict[str, Any]] | None = None,
+        query: str = "query",
+        **search_kwargs: Any,
+    ) -> tuple[dict[str, Any], dict[str, AsyncMock]]:
+        """Run hybrid_search with all legs stubbed; return (result, leg mocks)."""
+        mocks = {
+            "embed": AsyncMock(return_value=[0.1, 0.2, 0.3]),
+            "ep_vector": AsyncMock(return_value=episode_vector or []),
+            "fact_vector": AsyncMock(return_value=fact_vector or []),
+            "ep_bm25": AsyncMock(return_value=episode_bm25 or []),
+            "fact_bm25": AsyncMock(return_value=fact_bm25 or []),
+            "graph": AsyncMock(return_value=[]),
+        }
+        with (
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
+            patch(
+                "services.hybrid_retriever.release_tenant_context",
+                new=AsyncMock(),
+            ),
+            patch.object(HybridRetriever, "_embed_query", new=mocks["embed"]),
+            patch.object(
+                HybridRetriever, "_vector_search_episodes", new=mocks["ep_vector"]
+            ),
+            patch.object(
+                HybridRetriever, "_vector_search_facts", new=mocks["fact_vector"]
+            ),
+            patch.object(
+                HybridRetriever, "_bm25_search_episodes", new=mocks["ep_bm25"]
+            ),
+            patch.object(HybridRetriever, "_bm25_search_facts", new=mocks["fact_bm25"]),
+            patch.object(HybridRetriever, "_graph_bfs_search", new=mocks["graph"]),
+        ):
+            result = await service.hybrid_search(
+                query, self.PROJECT_ID, **search_kwargs
+            )
+        return result, mocks
+
     # ── _rrf_merge — static method, pure logic, no mocking needed ────────────
 
     def test_rrf_merge_combines_two_lists(self) -> None:
@@ -145,9 +214,7 @@ class TestHybridRetriever:
         m_bf = AsyncMock(return_value=mock_bm25_facts)
         m_g = AsyncMock(return_value=mock_entity)
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -185,9 +252,7 @@ class TestHybridRetriever:
         m_bf = AsyncMock(return_value=[])
         m_g = AsyncMock(return_value=[])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -199,7 +264,7 @@ class TestHybridRetriever:
             patch.object(HybridRetriever, "_bm25_search_facts", new=m_bf),
             patch.object(HybridRetriever, "_graph_bfs_search", new=m_g),
         ):
-            result = await service.hybrid_search("test query", self.PROJECT_ID, limit=20)
+            await service.hybrid_search("test query", self.PROJECT_ID, limit=20)
 
         # Exactly one embed call for the whole search — both vector legs
         # receive the same precomputed vector.
@@ -226,22 +291,12 @@ class TestHybridRetriever:
         m_ve = AsyncMock(
             side_effect=RuntimeError("pgvector down"),
         )
-        m_vf = AsyncMock(
-            return_value=[self._make_item("vf1", 0.85)]
-        )
-        m_be = AsyncMock(
-            return_value=[self._make_item("b1", 0.8)]
-        )
-        m_bf = AsyncMock(
-            return_value=[self._make_item("bf1", 0.75)]
-        )
-        m_g = AsyncMock(
-            return_value=[self._make_item("e1", 1.0, distance=0.5)]
-        )
+        m_vf = AsyncMock(return_value=[self._make_item("vf1", 0.85)])
+        m_be = AsyncMock(return_value=[self._make_item("b1", 0.8)])
+        m_bf = AsyncMock(return_value=[self._make_item("bf1", 0.75)])
+        m_g = AsyncMock(return_value=[self._make_item("e1", 1.0, distance=0.5)])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -269,23 +324,15 @@ class TestHybridRetriever:
         service, mock_db = self._make_service()
 
         m_embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
-        m_ve = AsyncMock(
-            return_value=[self._make_item("v1", 0.9)]
-        )
+        m_ve = AsyncMock(return_value=[self._make_item("v1", 0.9)])
         m_vf = AsyncMock(
             side_effect=RuntimeError("pgvector down on facts"),
         )
-        m_be = AsyncMock(
-            return_value=[self._make_item("b1", 0.8)]
-        )
-        m_bf = AsyncMock(
-            return_value=[self._make_item("bf1", 0.75)]
-        )
+        m_be = AsyncMock(return_value=[self._make_item("b1", 0.8)])
+        m_bf = AsyncMock(return_value=[self._make_item("bf1", 0.75)])
         m_g = AsyncMock(return_value=[])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -310,9 +357,7 @@ class TestHybridRetriever:
         service, mock_db = self._make_service()
 
         m_embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
-        m_ve = AsyncMock(
-            return_value=[self._make_item("v1", 0.9)]
-        )
+        m_ve = AsyncMock(return_value=[self._make_item("v1", 0.9)])
         m_vf = AsyncMock(return_value=[])
         m_be = AsyncMock(
             side_effect=RuntimeError("tsquery parse error"),
@@ -320,9 +365,7 @@ class TestHybridRetriever:
         m_bf = AsyncMock(return_value=[])
         m_g = AsyncMock(return_value=[])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -349,18 +392,14 @@ class TestHybridRetriever:
 
         m_embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
         m_ve = AsyncMock(return_value=[])
-        m_vf = AsyncMock(
-            return_value=[self._make_item("vf1", 0.85)]
-        )
+        m_vf = AsyncMock(return_value=[self._make_item("vf1", 0.85)])
         m_be = AsyncMock(return_value=[])
         m_bf = AsyncMock(
             side_effect=RuntimeError("tsquery parse error on facts"),
         )
         m_g = AsyncMock(return_value=[])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -393,9 +432,7 @@ class TestHybridRetriever:
         service, mock_db = self._make_service()
 
         m_embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
-        m_ve = AsyncMock(
-            return_value=[self._make_item("v1", 0.9)]
-        )
+        m_ve = AsyncMock(return_value=[self._make_item("v1", 0.9)])
         m_vf = AsyncMock(return_value=[])
         m_be = AsyncMock(return_value=[])
         m_bf = AsyncMock(return_value=[])
@@ -406,9 +443,7 @@ class TestHybridRetriever:
             ),
         )
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -435,9 +470,7 @@ class TestHybridRetriever:
 
         # Mock earlier legs to succeed
         m_embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
-        m_ve = AsyncMock(
-            return_value=[self._make_item("v1", 0.9)]
-        )
+        m_ve = AsyncMock(return_value=[self._make_item("v1", 0.9)])
         m_vf = AsyncMock(return_value=[])
         m_be = AsyncMock(return_value=[])
         m_bf = AsyncMock(return_value=[])
@@ -445,9 +478,7 @@ class TestHybridRetriever:
             side_effect=RuntimeError("graph backend timeout"),
         )
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -484,15 +515,11 @@ class TestHybridRetriever:
         )
         m_ve = AsyncMock()
         m_vf = AsyncMock()
-        m_be = AsyncMock(
-            return_value=[self._make_item("b1", 0.8)]
-        )
+        m_be = AsyncMock(return_value=[self._make_item("b1", 0.8)])
         m_bf = AsyncMock(return_value=[])
         m_g = AsyncMock(return_value=[])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -535,23 +562,13 @@ class TestHybridRetriever:
                 original_error="dimension mismatch",
             ),
         )
-        m_ve = AsyncMock(
-            return_value=[self._make_item("v1", 0.9)]
-        )
-        m_vf = AsyncMock(
-            return_value=[self._make_item("vf1", 0.85)]
-        )
-        m_be = AsyncMock(
-            return_value=[self._make_item("b1", 0.8)]
-        )
-        m_bf = AsyncMock(
-            return_value=[self._make_item("bf1", 0.75)]
-        )
+        m_ve = AsyncMock(return_value=[self._make_item("v1", 0.9)])
+        m_vf = AsyncMock(return_value=[self._make_item("vf1", 0.85)])
+        m_be = AsyncMock(return_value=[self._make_item("b1", 0.8)])
+        m_bf = AsyncMock(return_value=[self._make_item("bf1", 0.75)])
         m_g = AsyncMock(return_value=[self._make_item("e1", 1.0)])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -589,20 +606,12 @@ class TestHybridRetriever:
         m_ve = AsyncMock(
             side_effect=RuntimeError("pgvector down"),
         )
-        m_vf = AsyncMock(
-            return_value=[self._make_item("vf1", 0.85)]
-        )
-        m_be = AsyncMock(
-            return_value=[self._make_item("b1", 0.8)]
-        )
-        m_bf = AsyncMock(
-            return_value=[self._make_item("bf1", 0.75)]
-        )
+        m_vf = AsyncMock(return_value=[self._make_item("vf1", 0.85)])
+        m_be = AsyncMock(return_value=[self._make_item("b1", 0.8)])
+        m_bf = AsyncMock(return_value=[self._make_item("bf1", 0.75)])
         m_g = AsyncMock(return_value=[self._make_item("e1", 1.0)])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -644,9 +653,7 @@ class TestHybridRetriever:
             side_effect=RuntimeError("graph down"),
         )
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -657,9 +664,9 @@ class TestHybridRetriever:
             patch.object(HybridRetriever, "_bm25_search_episodes", new=m_be),
             patch.object(HybridRetriever, "_bm25_search_facts", new=m_bf),
             patch.object(HybridRetriever, "_graph_bfs_search", new=m_g),
+            pytest.raises(SearchLegFailedError) as exc_info,
         ):
-            with pytest.raises(SearchLegFailedError) as exc_info:
-                await service.hybrid_search("query", self.PROJECT_ID)
+            await service.hybrid_search("query", self.PROJECT_ID)
 
         assert exc_info.value.detail.get("leg") == "all"
 
@@ -675,9 +682,7 @@ class TestHybridRetriever:
         m_bf = AsyncMock(return_value=[])
         m_g = AsyncMock(return_value=[])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -708,9 +713,7 @@ class TestHybridRetriever:
         m_bf = AsyncMock(return_value=[])
         m_g = AsyncMock(return_value=[])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -722,7 +725,9 @@ class TestHybridRetriever:
             patch.object(HybridRetriever, "_bm25_search_facts", new=m_bf),
             patch.object(HybridRetriever, "_graph_bfs_search", new=m_g),
         ):
-            result = await service.hybrid_search("test query", self.PROJECT_ID, limit=20)
+            result = await service.hybrid_search(
+                "test query", self.PROJECT_ID, limit=20
+            )
 
         assert result["episodes"] == []
         assert result["facts"] == []
@@ -759,9 +764,7 @@ class TestHybridRetriever:
         m_bf = AsyncMock(return_value=[])
         m_g = AsyncMock(return_value=[])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -813,9 +816,7 @@ class TestHybridRetriever:
 
         limit = 5
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -874,17 +875,13 @@ class TestHybridRetriever:
         )
         m_embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
 
-        m_ve = AsyncMock(
-            return_value=[self._make_item("a", 0.9)]
-        )
+        m_ve = AsyncMock(return_value=[self._make_item("a", 0.9)])
         m_vf = AsyncMock(return_value=[])
         m_be = AsyncMock(return_value=[])
         m_bf = AsyncMock(return_value=[])
         m_g = AsyncMock(return_value=[])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -922,17 +919,13 @@ class TestHybridRetriever:
         )
         m_embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
 
-        m_ve = AsyncMock(
-            return_value=[self._make_item("a", 0.9)]
-        )
+        m_ve = AsyncMock(return_value=[self._make_item("a", 0.9)])
         m_vf = AsyncMock(return_value=[])
         m_be = AsyncMock(return_value=[])
         m_bf = AsyncMock(return_value=[])
         m_g = AsyncMock(return_value=[])
         with (
-            patch(
-                "services.hybrid_retriever.set_user_context", new=AsyncMock()
-            ),
+            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
             patch(
                 "services.hybrid_retriever.release_tenant_context",
                 new=AsyncMock(),
@@ -950,6 +943,161 @@ class TestHybridRetriever:
         # The rerank failure is recorded by leg name, not raised.
         assert "reranker" in result["failed_legs"]
         assert result["episodes"]
+
+    # ── Retrieval contracts: recent / relevance × reranker ─────────────────
+
+    @pytest.mark.asyncio
+    async def test_recent_with_reranker_skips_rerank_and_does_not_widen(self) -> None:
+        """Recent+reranker: legs fetch at ``limit``, rerank never called, order kept."""
+        mock_reranker = AsyncMock()
+        mock_reranker.backend_name = "test"
+        service = self._make_reranker_service(
+            mock_reranker, rerank_top_k=75, rerank_top_n=10
+        )
+
+        older = self._make_item(
+            "older", 0.9, created_at=datetime(2026, 6, 1, tzinfo=UTC)
+        )
+        newer = self._make_item(
+            "newer", 0.8, created_at=datetime(2026, 6, 2, tzinfo=UTC)
+        )
+        fact = self._make_item(
+            "fact1", 0.7, created_at=datetime(2026, 6, 3, tzinfo=UTC)
+        )
+        result, mocks = await self._search_with_legs(
+            service,
+            episode_vector=[older, newer],
+            fact_vector=[fact],
+            limit=2,
+            sort="recent",
+        )
+
+        # Legs fetched at limit=2, NOT widened to rerank_top_k=75.
+        embedding = [0.1, 0.2, 0.3]
+        mocks["ep_vector"].assert_awaited_once_with(embedding, self.PROJECT_ID, 2)
+        mocks["fact_vector"].assert_awaited_once_with(embedding, self.PROJECT_ID, 2)
+        mocks["ep_bm25"].assert_awaited_once_with("query", self.PROJECT_ID, 2)
+        mocks["fact_bm25"].assert_awaited_once_with("query", self.PROJECT_ID, 2)
+        mock_reranker.rerank.assert_not_awaited()
+        assert len(result["episodes"]) <= 2
+        assert len(result["facts"]) <= 2
+        # Recency order preserved (newest first), not RRF/score order.
+        assert [e["id"] for e in result["episodes"]] == ["newer", "older"]
+
+    @pytest.mark.parametrize(
+        ("limit", "expected_top_n"),
+        [(5, 5), (20, 10)],
+    )
+    @pytest.mark.asyncio
+    async def test_relevance_rerank_top_n_is_min_of_limit_and_reranker_top_n(
+        self, limit: int, expected_top_n: int
+    ) -> None:
+        """Relevance+reranker: rerank called with top_n=min(limit, reranker_top_n)."""
+        mock_reranker = AsyncMock()
+        mock_reranker.backend_name = "test"
+
+        async def _honest_rerank(
+            _query: str, candidates: list[dict[str, Any]], top_n: int = 10
+        ) -> list[dict[str, Any]]:
+            return list(candidates)[:top_n]
+
+        mock_reranker.rerank.side_effect = _honest_rerank
+        service = self._make_reranker_service(
+            mock_reranker, rerank_top_k=75, rerank_top_n=10
+        )
+        episodes = [self._make_item(f"e{i}", 0.9 - i * 0.01) for i in range(15)]
+        facts = [self._make_item(f"f{i}", 0.8 - i * 0.01) for i in range(15)]
+
+        result, _mocks = await self._search_with_legs(
+            service,
+            episode_vector=episodes,
+            fact_vector=facts,
+            limit=limit,
+            sort="relevance",
+        )
+
+        assert mock_reranker.rerank.await_count == 2
+        for call in mock_reranker.rerank.await_args_list:
+            assert call.kwargs["top_n"] == expected_top_n
+        assert len(result["episodes"]) <= expected_top_n
+        assert len(result["facts"]) <= expected_top_n
+
+    @pytest.mark.asyncio
+    async def test_rerank_failure_clamps_results_to_limit(self) -> None:
+        """Rerank failure: widened pool clamped to ``limit`` per type, degraded."""
+        mock_reranker = AsyncMock()
+        mock_reranker.backend_name = "test"
+        mock_reranker.rerank.side_effect = RuntimeError("reranker exploded")
+        service = self._make_reranker_service(
+            mock_reranker, rerank_top_k=75, rerank_top_n=10
+        )
+        episodes = [self._make_item(f"e{i}", 0.9 - i * 0.01) for i in range(8)]
+        facts = [self._make_item(f"f{i}", 0.8 - i * 0.01) for i in range(8)]
+
+        result, _mocks = await self._search_with_legs(
+            service,
+            episode_vector=episodes,
+            fact_vector=facts,
+            limit=3,
+            sort="relevance",
+        )
+
+        assert result["degraded"] is True
+        assert "reranker" in result["failed_legs"]
+        assert len(result["episodes"]) <= 3
+        assert len(result["facts"]) <= 3
+
+    @pytest.mark.asyncio
+    async def test_over_returning_reranker_is_sliced_to_top_n(self) -> None:
+        """Fake reranker ignoring top_n: results sliced to effective top_n."""
+        mock_reranker = AsyncMock()
+        mock_reranker.backend_name = "test"
+
+        async def _greedy_rerank(
+            _query: str, candidates: list[dict[str, Any]], top_n: int = 10
+        ) -> list[dict[str, Any]]:
+            extras = [self._make_item(f"extra{i}", 2.0) for i in range(5)]
+            return list(candidates) + extras
+
+        mock_reranker.rerank.side_effect = _greedy_rerank
+        service = self._make_reranker_service(
+            mock_reranker, rerank_top_k=75, rerank_top_n=3
+        )
+        episodes = [self._make_item(f"e{i}", 0.9 - i * 0.01) for i in range(6)]
+
+        result, _mocks = await self._search_with_legs(
+            service,
+            episode_vector=episodes,
+            limit=20,
+            sort="relevance",
+        )
+
+        # Effective top_n = min(limit=20, reranker_top_n=3) = 3 per type.
+        assert len(result["episodes"]) <= 3
+        assert not any(e["id"].startswith("extra") for e in result["episodes"])
+
+    @pytest.mark.asyncio
+    async def test_recent_without_reranker_respects_limit(self) -> None:
+        """Recent+off regression: per-type results stay within ``limit``."""
+        service, _mock_db = self._make_service()
+        episodes = [
+            self._make_item(
+                f"e{i}",
+                0.9 - i * 0.01,
+                created_at=datetime(2026, 6, i + 1, tzinfo=UTC),
+            )
+            for i in range(6)
+        ]
+
+        result, _mocks = await self._search_with_legs(
+            service,
+            episode_vector=episodes,
+            limit=2,
+            sort="recent",
+        )
+
+        assert len(result["episodes"]) <= 2
+        assert result["degraded"] is False
 
 
 @pytest.mark.unit
