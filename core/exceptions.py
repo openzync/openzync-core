@@ -584,7 +584,17 @@ def register_exception_handlers(app: FastAPI) -> None:
                 return _to_problem_json(request, inner)
             if isinstance(inner, ValueError) and _is_removed_backend_error(inner):
                 return _to_problem_json(request, GoneError(str(inner)))
-        # Fallback to FastAPI's default 422 behaviour.
+        # Fallback to FastAPI's default 422 behaviour — with every error's
+        # "input" stripped first: validation errors must never echo the
+        # rejected payload back, because values may be secrets (API keys,
+        # connection strings) — same rule as
+        # core.platform_config._invalid_field_names for stored configs.
         from fastapi.exception_handlers import request_validation_exception_handler
 
-        return await request_validation_exception_handler(request, exc)
+        stripped_errors = [
+            {k: v for k, v in err.items() if k != "input"} for err in exc.errors()
+        ]
+        return await request_validation_exception_handler(
+            request,
+            RequestValidationError(errors=stripped_errors, body=exc.body),
+        )

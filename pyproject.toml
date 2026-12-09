@@ -94,9 +94,6 @@ blobs = [
     "python-docx>=1.1.0",
     "python-magic>=0.4.27",
 ]
-cohere = [
-    "cohere>=5.0.0",
-]
 pii = [
     "spacy>=3.8.0",
 ]
@@ -112,7 +109,7 @@ doc = [
     "sphinx-autobuild>=2024.0.0",
 ]
 all = [
-    "openzync[dev,llm,doc,reranker,cohere,pii,ocr,surreal,community,blobs]",
+    "openzync[dev,llm,doc,reranker,pii,ocr,surreal,community,blobs]",
 ]
 
 [tool.hatch.version]

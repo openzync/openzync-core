@@ -5,7 +5,6 @@ backend must satisfy.  Concrete implementations:
 
 - :class:`SentenceTransformersReranker` — local ``sentence-transformers``
   cross-encoder model.
-- :class:`CohereReranker` — Cohere Rerank API.
 
 Usage::
 
@@ -37,7 +36,7 @@ class CrossEncoderReranker(ABC):
     """Abstract re-ranker that scores and re-orders candidate documents.
 
     Subclasses implement :meth:`rerank` for a specific model backend
-    (local cross-encoder or remote API).
+    (local cross-encoder).
     """
 
     @property
@@ -46,7 +45,7 @@ class CrossEncoderReranker(ABC):
         """Human-readable backend identifier for metrics and logging.
 
         Returns:
-            A string like ``"sentence_transformers"`` or ``"cohere"``.
+            A string like ``"sentence_transformers"``.
         """
 
     @abstractmethod
