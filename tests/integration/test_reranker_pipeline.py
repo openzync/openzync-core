@@ -85,19 +85,43 @@ def sample_search_results() -> dict[str, Any]:
     """
     return {
         "episode_vector": [
-            {"id": "ep-1", "content": "Python is a programming language", "score": 0.92},
-            {"id": "ep-2", "content": "FastAPI is a Python web framework", "score": 0.75},
+            {
+                "id": "ep-1",
+                "content": "Python is a programming language",
+                "score": 0.92,
+            },
+            {
+                "id": "ep-2",
+                "content": "FastAPI is a Python web framework",
+                "score": 0.75,
+            },
             {"id": "ep-3", "content": "JavaScript runs in the browser", "score": 0.60},
         ],
         "episode_bm25": [
-            {"id": "ep-1", "content": "Python is a programming language", "score": 0.85},
-            {"id": "ep-2", "content": "FastAPI is a Python web framework", "score": 0.70},
+            {
+                "id": "ep-1",
+                "content": "Python is a programming language",
+                "score": 0.85,
+            },
+            {
+                "id": "ep-2",
+                "content": "FastAPI is a Python web framework",
+                "score": 0.70,
+            },
         ],
         "fact_vector": [
-            {"id": "fact-1", "content": "Guido van Rossum created Python", "score": 0.88},
+            {
+                "id": "fact-1",
+                "content": "Guido van Rossum created Python",
+                "score": 0.88,
+            },
         ],
         "fact_bm25": [
-            {"id": "fact-1", "content": "Guido van Rossum created Python", "score": 0.80},
+            {
+                "id": "fact-1",
+                "content": "Guido van Rossum created Python",
+                "score": 0.80,
+            },
         ],
     }
 
@@ -124,9 +148,7 @@ def _patched_legs(sample: dict[str, Any]) -> Any:
     """
     with (
         patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
-        patch(
-            "services.hybrid_retriever.release_tenant_context", new=AsyncMock()
-        ),
+        patch("services.hybrid_retriever.release_tenant_context", new=AsyncMock()),
         patch.object(
             HybridRetriever, "_embed_query", new=AsyncMock(return_value=[0.1, 0.2, 0.3])
         ),
@@ -335,7 +357,9 @@ class TestRerankerEnabled:
             mock_db_session,
             ORG_ID,
             sample_search_results,
-            platform_config=PlatformConfigBase(reranker_backend="sentence_transformers"),
+            platform_config=PlatformConfigBase(
+                reranker_backend="sentence_transformers"
+            ),
             reranker=mock_reranker,
         )
 
@@ -366,7 +390,9 @@ class TestRerankerEnabled:
             mock_db_session,
             ORG_ID,
             sample_search_results,
-            platform_config=PlatformConfigBase(reranker_backend="sentence_transformers"),
+            platform_config=PlatformConfigBase(
+                reranker_backend="sentence_transformers"
+            ),
             reranker=mock_reranker,
         )
 
@@ -376,9 +402,7 @@ class TestRerankerEnabled:
         # The re-ranker should have been called with the query and episodes
         assert mock_reranker.rerank.call_count == 2  # episodes + facts
         args, _ = mock_reranker.rerank.call_args_list[0]
-        assert args[0] == "python", (
-            "Expected 'query' as the first positional argument"
-        )
+        assert args[0] == "python", "Expected 'query' as the first positional argument"
         assert isinstance(args[1], list), (
             "Expected candidates list as the second positional argument"
         )
@@ -457,7 +481,9 @@ class TestRerankerFailure:
             mock_db_session,
             ORG_ID,
             sample_search_results,
-            platform_config=PlatformConfigBase(reranker_backend="sentence_transformers"),
+            platform_config=PlatformConfigBase(
+                reranker_backend="sentence_transformers"
+            ),
             reranker=failing_reranker,
         )
 
@@ -486,7 +512,9 @@ class TestRerankerFailure:
             mock_db_session,
             ORG_ID,
             sample_search_results,
-            platform_config=PlatformConfigBase(reranker_backend="sentence_transformers"),
+            platform_config=PlatformConfigBase(
+                reranker_backend="sentence_transformers"
+            ),
             reranker=failing_reranker,
         )
 
@@ -556,11 +584,23 @@ class TestContextAssemblyWithReranker:
         # Build the retriever with mocked search legs and the mock reranker
         sample = {
             "episode_vector": [
-                {"id": "ep-1", "content": "Python is great for data science", "score": 0.92},
-                {"id": "ep-2", "content": "FastAPI makes async web apps easy", "score": 0.75},
+                {
+                    "id": "ep-1",
+                    "content": "Python is great for data science",
+                    "score": 0.92,
+                },
+                {
+                    "id": "ep-2",
+                    "content": "FastAPI makes async web apps easy",
+                    "score": 0.75,
+                },
             ],
             "episode_bm25": [
-                {"id": "ep-1", "content": "Python is great for data science", "score": 0.88},
+                {
+                    "id": "ep-1",
+                    "content": "Python is great for data science",
+                    "score": 0.88,
+                },
             ],
             "fact_vector": [],
             "fact_bm25": [],
@@ -696,7 +736,9 @@ class TestContextAssemblyWithReranker:
             mock_db_session,
             ORG_ID,
             sample,
-            platform_config=PlatformConfigBase(reranker_backend="sentence_transformers"),
+            platform_config=PlatformConfigBase(
+                reranker_backend="sentence_transformers"
+            ),
             reranker=failing_reranker,
         )
 
@@ -705,7 +747,9 @@ class TestContextAssemblyWithReranker:
             user_id=ORG_ID,
             redis=None,
             graph_backends=[],
-            platform_config=PlatformConfigBase(reranker_backend="sentence_transformers"),
+            platform_config=PlatformConfigBase(
+                reranker_backend="sentence_transformers"
+            ),
         )
         service._retriever = retriever
 
@@ -735,10 +779,11 @@ class TestRRFMergeWithRerankerConfig:
         self,
         mock_db_session: AsyncMock,
     ) -> None:
-        """When re-ranking is enabled, the RRF merge should collect
-        ``reranker_top_k`` candidates (not the ``limit`` parameter).
-
-        This ensures the re-ranker has enough candidates to choose from.
+        """When re-ranking is enabled, the RRF merge collects a
+        ``reranker_top_k``-sized pool (not the ``limit`` parameter) so the
+        re-ranker has enough candidates to choose from — but the final
+        results are still truncated to effective
+        ``top_n = min(limit, reranker_top_n)``.
         """
         many_results = [
             {"id": f"ep-{i}", "content": f"Result {i}", "score": 1.0 / (i + 1)}
@@ -752,7 +797,9 @@ class TestRRFMergeWithRerankerConfig:
             "fact_bm25": [],
         }
 
-        # With reranker_top_k=50 and only 30 results, all 30 should be in the pool
+        # With reranker_top_k=50 and only 30 results, all 30 are in the pool
+        # fed to the re-ranker (pool-in); the rerank output is truncated to
+        # effective top_n (truncated-out) — see assertions below.
         platform_config = PlatformConfigBase(
             reranker_backend="sentence_transformers",
             reranker_top_k=50,
@@ -772,10 +819,16 @@ class TestRRFMergeWithRerankerConfig:
         with _patched_legs(sample):
             result = await retriever.hybrid_search("python", PROJECT_ID, limit=20)
 
-        # The RRF merge pool should be 50 (reranker_top_k), but we only have
-        # 30 unique items. So episodes should have all 30 RRF-mergable results.
-        assert len(result["episodes"]) == 30, (
-            "RRF merge should collect up to reranker_top_k (50) candidates"
+        # The RRF merge pool is reranker_top_k-sized (50); with only 30 unique
+        # items the re-ranker receives all 30 (verified below). But the final
+        # results are rerank-truncated to effective
+        # top_n = min(limit=20, reranker_top_n default 10) = 10 — even though
+        # this no-op mock returns the full pool ignoring top_n (it doubles as
+        # the over-returning-reranker case; fusion enforces the slice).
+        assert len(result["episodes"]) == 10, (
+            "final results should be rerank-truncated to effective top_n "
+            "= min(limit=20, reranker_top_n default 10), even though the "
+            "pool fed to the reranker was 30/top_k-sized"
         )
 
         # Verify the re-ranker received the full pool (candidates is positional arg)
