@@ -9,6 +9,9 @@ SQLAlchemy==2.0.50
 # production CPU (via models -> pgvector -> numpy, hit in migrate and boot);
 # 2.2.6 is the latest pre-baseline 2.2.x (full-tree resolver check separate).
 numpy==2.2.6
+# Webhook delivery pinning (core/webhook_client.py) — exact pin so the
+# connection-time SSRF transport cannot float to different semantics.
+ssrfguard==0.4.1
 # The embedder is the external Ollama service (nomic-embed-text:v1.5 via
 # /api/embed, core/embeddings.py) — no in-process ONNX runtime, so there are
 # no fastembed/onnxruntime pins. numpy stays: models -> pgvector -> numpy

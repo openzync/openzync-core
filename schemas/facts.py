@@ -199,9 +199,7 @@ class FactResponse(BaseModel):
         description="Hard-retraction timestamp (UTC) from the wipe path; "
         "None unless explicitly invalidated.",
     )
-    created_at: datetime = Field(
-        ..., description="Fact creation timestamp (UTC)."
-    )
+    created_at: datetime = Field(..., description="Fact creation timestamp (UTC).")
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -221,9 +219,7 @@ class PaginatedFactsResponse(BaseModel):
     next_cursor: str | None = Field(
         None, description="Opaque cursor for the next page."
     )
-    has_more: bool = Field(
-        default=False, description="Whether additional pages exist."
-    )
+    has_more: bool = Field(default=False, description="Whether additional pages exist.")
 
 
 class FactRetractRequest(BaseModel):
@@ -274,17 +270,47 @@ class FactHistoryEvent(BaseModel):
     )
 
 
+class FactChain(BaseModel):
+    """The full supersession chain containing a fact.
+
+    Traversal is server-computed and tenant-scoped: every fact and
+    invalidation transition reachable from the requested fact, in
+    deterministic chronological order.
+
+    Attributes:
+        facts: Chain facts, ordered by ``created_at`` ascending
+            (``id`` ascending tie-break).
+        transitions: Invalidation transitions between chain facts,
+            ordered by ``at_time`` ascending (``id`` ascending tie-break).
+        truncated: ``True`` when the chain exceeded the server cap and
+            expansion stopped early; the returned lists are partial.
+    """
+
+    facts: list[FactResponse] = Field(..., description="Chain facts, oldest first.")
+    transitions: list[FactHistoryEvent] = Field(
+        ..., description="Invalidation transitions, oldest first."
+    )
+    truncated: bool = Field(
+        default=False,
+        description="True when the chain exceeded the server cap.",
+    )
+
+
 class FactHistoryResponse(BaseModel):
     """A fact plus its invalidation-lineage events.
 
     Attributes:
         fact: The fact whose lineage this is.
         events: Invalidation events, newest first.
+        chain: The full supersession chain containing the fact, or
+            ``None`` when not computed.
     """
 
-    fact: FactResponse = Field(
-        ..., description="The fact whose lineage this is."
-    )
+    fact: FactResponse = Field(..., description="The fact whose lineage this is.")
     events: list[FactHistoryEvent] = Field(
         ..., description="Invalidation-lineage events, newest first."
+    )
+    chain: FactChain | None = Field(
+        default=None,
+        description="Server-computed supersession chain, if computed.",
     )

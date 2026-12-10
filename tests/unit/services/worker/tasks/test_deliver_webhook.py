@@ -16,6 +16,7 @@ import httpx
 import orjson
 import pytest
 from arq import Retry
+from ssrfguard import SSRFGuardError
 
 from services.worker.tasks.audit_log import write_audit_log
 from services.worker.tasks.deliver_webhook import (
@@ -42,9 +43,9 @@ def _make_response(status_code: int, text: str = "") -> MagicMock:
 
 
 def _make_async_client_mock(response: MagicMock) -> AsyncMock:
-    """Build a mock shared Prometheus client for ``deliver_webhook``.
+    """Build a mock shared SSRF-pinned webhook client for ``deliver_webhook``.
 
-    The mocked ``get_shared_prom_client`` returns *client*; its ``.post()``
+    The mocked ``get_webhook_client`` returns *client*; its ``.post()``
     returns *response*.
     """
     client = AsyncMock()
@@ -142,7 +143,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch(
@@ -176,7 +177,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -215,7 +216,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -240,7 +241,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch(
@@ -270,7 +271,7 @@ class TestDeliverWebhook:
         """
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=_make_async_client_mock(_make_response(200)),
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -286,19 +287,26 @@ class TestDeliverWebhook:
                 attempt=0,  # type: ignore[call-arg]
             )
 
-    # ── SSRF guard — unsafe URLs never reach POST ───────────────────────────────
+    # ── SSRF guard — unsafe URLs blocked at connect ───────────────────────────
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "url", ["http://example.com/webhook", "https://10.0.0.1/webhook"]
     )
-    async def test_unsafe_url_blocked_without_post(self, url: str) -> None:
-        """Non-https / private-IP URLs are blocked before POST (SSRF guard)."""
+    async def test_unsafe_url_blocked_at_connect(self, url: str) -> None:
+        """Non-https / private-IP URLs are refused at connect time (SSRF guard).
+
+        The pinned client refuses inside ``post`` via ``SSRFGuardError``;
+        delivery logs the block as failed and does not retry.
+        """
         client = _make_async_client_mock(_make_response(200))
+        client.post = AsyncMock(
+            side_effect=SSRFGuardError("blocked by ssrfguard policy")
+        )
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch(
@@ -314,7 +322,9 @@ class TestDeliverWebhook:
                 signature=SIGNATURE,
             )
 
-        client.post.assert_not_awaited()
+        # POST is attempted once but blocked at connect; no Retry is raised
+        # (the await above would have propagated it).
+        client.post.assert_awaited_once()
         mock_log.assert_awaited_once()
         kwargs = mock_log.call_args.kwargs
         assert kwargs["success"] is False
@@ -330,7 +340,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -359,7 +369,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch(
@@ -394,7 +404,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -425,7 +435,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch(
@@ -456,7 +466,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -480,7 +490,7 @@ class TestDeliverWebhook:
         for job_try in range(1, MAX_ATTEMPTS):
             with (
                 patch(
-                    "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                    "services.worker.tasks.deliver_webhook.get_webhook_client",
                     return_value=client,
                 ),
                 patch(
@@ -510,7 +520,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -536,7 +546,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch(
@@ -570,7 +580,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", AsyncMock()),
@@ -596,7 +606,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch(
@@ -630,7 +640,7 @@ class TestDeliverWebhook:
 
         with (
             patch(
-                "services.worker.tasks.deliver_webhook.get_shared_prom_client",
+                "services.worker.tasks.deliver_webhook.get_webhook_client",
                 return_value=client,
             ),
             patch("services.worker.tasks.deliver_webhook._log_delivery", mock_log),

@@ -25,6 +25,7 @@ import secrets
 import time
 import uuid
 from collections.abc import Mapping
+
 import orjson
 
 from core import crypto
@@ -105,11 +106,15 @@ class WebhookService:
     ) -> str | None:
         """Return the plaintext for a stored secret value, or ``None``.
 
-        Legacy plaintext rows (pre-encryption) are used as-is and
-        re-encrypted on next rotation; undecryptable rows (including old
-        ``vault:`` Transit ciphertexts, which raise ``ValidationError``
-        asking for re-creation) log loudly and yield ``None`` so the
-        caller skips the endpoint instead of signing with the wrong key.
+        # ⚠️ BREAKING: legacy plaintext rows (pre-encryption) are
+        rejected, not used as-is — they log ``secret_needs_recreate``
+        with reason ``legacy_plaintext``, count on
+        ``webhook_decrypt_skips_total``, and yield ``None`` so delivery
+        is skipped until the endpoint is recreated. Undecryptable rows
+        (including old ``vault:`` Transit ciphertexts, which raise
+        ``ValidationError`` asking for re-creation) also log loudly and
+        yield ``None`` so the caller skips the endpoint instead of
+        signing with the wrong key. No migrate-on-read is performed.
         """
         if not raw:
             return None
@@ -121,7 +126,16 @@ class WebhookService:
                 )
                 webhook_decrypt_skips_total.labels(reason="legacy_vault").inc()
                 return None
-            return raw
+            # ⚠️ BREAKING: plaintext secrets are never trusted/signed with.
+            logger.error(
+                "webhook.secret_needs_recreate",
+                extra={
+                    "endpoint_id": str(endpoint_id),
+                    "reason": "legacy_plaintext",
+                },
+            )
+            webhook_decrypt_skips_total.labels(reason="legacy_plaintext").inc()
+            return None
         try:
             return crypto.decrypt("webhook-secret", str(endpoint_id), raw)
         except ValidationError:
@@ -158,7 +172,9 @@ class WebhookService:
         return [self._serialize(e) for e in endpoints]
 
     async def get_endpoint(
-        self, endpoint_id: uuid.UUID, user_id: uuid.UUID,
+        self,
+        endpoint_id: uuid.UUID,
+        user_id: uuid.UUID,
     ) -> dict | None:
         """Get a single webhook endpoint by ID, verifying ownership."""
         endpoint = await self._repo.get_by_id(endpoint_id)
@@ -270,7 +286,8 @@ class WebhookService:
         """
         try:
             endpoints = await self._repo.get_active_endpoints_for_event(
-                user_id, event_type,
+                user_id,
+                event_type,
             )
             if not endpoints:
                 return True
@@ -296,8 +313,9 @@ class WebhookService:
                 plaintext: str | None
                 stored = ep.signing_secret
                 if stored:
-                    # Decrypt at sign time — the row holds ``core.crypto``
-                    # ciphertext (or legacy plaintext, used as-is).
+                    # Decrypt at sign time — row holds ``core.crypto``
+                    # ciphertext; legacy plaintext/vault values yield
+                    # None (⚠️ BREAKING: reject + recreate) and skip.
                     plaintext = await self._decrypt_secret_value(ep.id, stored)
                 else:
                     # Legacy row migrated with a NULL secret — backfill one now so
@@ -307,9 +325,13 @@ class WebhookService:
                     # the loser re-reads the winner's secret instead of overwriting.
                     raw = secrets.token_urlsafe(43)
                     stored = await self._encrypt_secret(ep.id, raw)
-                    if await self._repo.set_signing_secret_if_null(
-                        ep.id, signing_secret=stored,
-                    ) == 0:
+                    if (
+                        await self._repo.set_signing_secret_if_null(
+                            ep.id,
+                            signing_secret=stored,
+                        )
+                        == 0
+                    ):
                         refreshed = await self._repo.get_by_id(ep.id)
                         if refreshed is None or not refreshed.signing_secret:
                             logger.warning(
@@ -323,7 +345,9 @@ class WebhookService:
                     else:
                         plaintext = raw
                 if plaintext is None:
-                    return  # undecryptable — logged above; skip, never sign wrong
+                    # undecryptable/legacy plaintext — logged above; skip delivery
+                    # (never sign with a rejected secret), endpoint needs recreate
+                    return
                 signature = sign_payload(plaintext, body_bytes)
                 await arq_pool.enqueue(
                     "deliver_webhook",
@@ -363,7 +387,9 @@ class WebhookService:
         if not isinstance(endpoint, WebhookEndpoint):
             raise TypeError(f"Expected WebhookEndpoint, got {type(endpoint).__name__}")
         try:
-            events_list = orjson.loads(endpoint.events.encode()) if endpoint.events else []
+            events_list = (
+                orjson.loads(endpoint.events.encode()) if endpoint.events else []
+            )
         except (orjson.JSONDecodeError, TypeError):
             logger.error(
                 "webhook.events_deserialization_failed",
@@ -383,6 +409,10 @@ class WebhookService:
                 if endpoint.last_delivery_at
                 else None
             ),
-            "created_at": endpoint.created_at.isoformat() if endpoint.created_at else None,
-            "updated_at": endpoint.updated_at.isoformat() if endpoint.updated_at else None,
+            "created_at": endpoint.created_at.isoformat()
+            if endpoint.created_at
+            else None,
+            "updated_at": endpoint.updated_at.isoformat()
+            if endpoint.updated_at
+            else None,
         }

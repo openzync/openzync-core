@@ -1,0 +1,1 @@
+Webhook signing secrets stored in legacy plaintext are no longer used for signing. Those endpoints are skipped at emit time (logged and counted as `secret_needs_recreate` with reason `legacy_plaintext`) and must be recreated/rotated to resume delivery; legacy vault-transit secrets remain recreate-only as before.

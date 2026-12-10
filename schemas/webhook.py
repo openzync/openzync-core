@@ -25,9 +25,15 @@ class CreateWebhookRequest(BaseModel):
 
     # ⚠️ BREAKING: plain-http endpoints are rejected (SSRF + credential
     # leakage over cleartext) — previously only "recommended".
+    # ⚠️ BREAKING: explicit ports other than 443 are rejected (443-only,
+    # via assert_webhook_url_safe).
 
-    name: str = Field(..., min_length=1, max_length=255, description="Human-readable label")
-    url: HttpUrl = Field(..., description="Endpoint URL for webhook delivery (HTTPS only)")
+    name: str = Field(
+        ..., min_length=1, max_length=255, description="Human-readable label"
+    )
+    url: HttpUrl = Field(
+        ..., description="Endpoint URL for webhook delivery (HTTPS only)"
+    )
     events: list[str] = Field(
         default_factory=list,
         description="List of event types to subscribe to (empty = all events)",

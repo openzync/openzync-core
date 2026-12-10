@@ -7,25 +7,21 @@ real-time ingestion tasks.
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 import uuid
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import httpx
 from arq import Retry
 from sqlalchemy import func, update
+from ssrfguard import SSRFGuardError
 
 from core import rls
 from core.config import get_settings
 from core.db import get_async_session, init_db_engine
-from core.prom_client import get_shared_prom_client
-from core.webhook_security import (
-    assert_webhook_host_resolves_safe,
-    assert_webhook_url_safe,
-)
+from core.webhook_client import get_webhook_client
 from models.webhook import WebhookDeliveryLog, WebhookEndpoint
 from services.worker.tasks.base import with_task_metrics
 
@@ -39,29 +35,11 @@ HTTP_TIMEOUT = 15.0
 
 MAX_REDIRECTS = 3
 """Max followed redirects per attempt — httpx never auto-follows here, so a
-302 to a rebound/evil host is re-checked before every hop, never fetched."""
+302 hop is re-posted through the ssrfguard-pinned client, which validates
+the hop's URL and resolved addresses at connection time before fetching."""
 
 _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 """Statuses treated as redirects during manual redirect following."""
-
-
-def _assert_delivery_target_safe(url: str) -> None:
-    """Enforce https + literal-IP block + DNS-resolution block on a URL.
-
-    Args:
-        url: The candidate delivery URL (initial endpoint or redirect hop).
-
-    Raises:
-        ValueError: If the URL or any IP it resolves to is blocked.
-    """
-    assert_webhook_url_safe(url)
-    host = urlparse(url).hostname or ""
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        # DNS name — every resolved IP must be public (nip.io + rebinding).
-        # IP literals are already blocked inside assert_webhook_url_safe.
-        assert_webhook_host_resolves_safe(host)
 
 
 @with_task_metrics
@@ -105,25 +83,15 @@ async def deliver_webhook(
     status_code: int | None = None
     error: str | None = None
     success = False
+    url = endpoint_url
+    is_redirect_hop = False
 
     try:
-        try:
-            _assert_delivery_target_safe(endpoint_url)
-        except ValueError as exc:
-            # Stored URL edited out-of-band or DNS-rebound since create
-            # time — never retry a blocked target, log it as failed.
-            error = f"Blocked unsafe webhook URL: {exc}"
-            logger.warning(
-                "Webhook blocked (attempt %d): %s — %s",
-                attempt,
-                endpoint_url,
-                exc,
-            )
-            return
-        client = get_shared_prom_client()
+        client = get_webhook_client()
         # Manual redirect walk (never httpx auto-follow): each hop is
-        # re-checked before fetching, bounded by MAX_REDIRECTS.
-        url = endpoint_url
+        # posted through the ssrfguard-pinned client, which validates
+        # the URL/resolved addresses at connection time, bounded by
+        # MAX_REDIRECTS.
         resp: httpx.Response | None = None
         for _ in range(MAX_REDIRECTS + 1):
             resp = await client.post(
@@ -138,17 +106,7 @@ async def deliver_webhook(
             if not location:
                 break
             url = urljoin(url, location)
-            try:
-                _assert_delivery_target_safe(url)
-            except ValueError as exc:
-                error = f"Blocked unsafe webhook redirect: {exc}"
-                logger.warning(
-                    "Webhook redirect blocked (attempt %d): %s — %s",
-                    attempt,
-                    url,
-                    exc,
-                )
-                return
+            is_redirect_hop = True
         assert resp is not None  # loop always posts at least once
         status_code = resp.status_code
         success = 200 <= status_code < 300
@@ -158,8 +116,7 @@ async def deliver_webhook(
                 # Client error — retrying won't help
                 error = f"HTTP {status_code}: {resp.text[:200]}"
                 logger.warning(
-                    "Webhook rejected by consumer (attempt %d): "
-                    "%s → %s %s",
+                    "Webhook rejected by consumer (attempt %d): %s → %s %s",
                     attempt,
                     endpoint_url,
                     status_code,
@@ -178,17 +135,38 @@ async def deliver_webhook(
             else:
                 error = f"HTTP {status_code} (final)"
 
+    except SSRFGuardError as exc:
+        # ssrfguard refused the URL/resolved address at connect time —
+        # never retry a blocked target, log it as failed (finally logs).
+        if is_redirect_hop:
+            error = f"Blocked unsafe webhook redirect: {exc}"
+            logger.warning(
+                "Webhook redirect blocked (attempt %d): %s — %s",
+                attempt,
+                url,
+                exc,
+            )
+        else:
+            error = f"Blocked unsafe webhook URL: {exc}"
+            logger.warning(
+                "Webhook blocked (attempt %d): %s — %s",
+                attempt,
+                endpoint_url,
+                exc,
+            )
+        return
+
     except httpx.TimeoutException as exc:
         error = f"Timeout: {exc}"
         logger.warning("Webhook timeout (attempt %d): %s", attempt, endpoint_url)
         if attempt < MAX_ATTEMPTS:
-            raise Retry(defer=2 ** (attempt - 1))
+            raise Retry(defer=2 ** (attempt - 1)) from None
 
     except httpx.RequestError as exc:
         error = f"Network error: {exc}"
         logger.warning("Webhook network error (attempt %d): %s", attempt, exc)
         if attempt < MAX_ATTEMPTS:
-            raise Retry(defer=2 ** (attempt - 1))
+            raise Retry(defer=2 ** (attempt - 1)) from None
 
     finally:
         await _log_delivery(
@@ -251,14 +229,16 @@ async def _log_delivery(
             # only — ``endpoint_id`` is a trusted internal enqueue arg,
             # not user input (same pattern as the audit_log task).
             await rls.set_bypass_rls(session, True)
-            session.add(WebhookDeliveryLog(
-                endpoint_id=endpoint_uuid,
-                event_type=event_type,
-                attempt=attempt,
-                status_code=status_code,
-                success=success,
-                error=error,
-            ))
+            session.add(
+                WebhookDeliveryLog(
+                    endpoint_id=endpoint_uuid,
+                    event_type=event_type,
+                    attempt=attempt,
+                    status_code=status_code,
+                    success=success,
+                    error=error,
+                )
+            )
             if success:
                 await session.execute(
                     update(WebhookEndpoint)

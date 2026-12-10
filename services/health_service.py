@@ -119,11 +119,19 @@ async def _probe_surrealdb() -> dict[str, bool | None]:
 
         surreal = AsyncSurreal(settings.SURREALDB_URL)
         try:
+            username = settings.SURREALDB_USER
+            password = settings.SURREALDB_PASS
+            if username is None or password is None:
+                # Unreachable after the Settings model validator; caught
+                # below as an unreachable probe, never defaulted.
+                raise RuntimeError(
+                    "OZ_SURREALDB_URL is set but credentials are missing"
+                )
             await asyncio.wait_for(
                 SurrealConnectionPool._connect(
                     surreal,
-                    settings.SURREALDB_USER,
-                    settings.SURREALDB_PASS,
+                    username,
+                    password,
                     settings.SURREALDB_NAMESPACE,
                     settings.SURREALDB_DATABASE,
                 ),

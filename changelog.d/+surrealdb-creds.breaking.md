@@ -1,0 +1,1 @@
+`OZ_SURREALDB_USER`/`OZ_SURREALDB_PASS` no longer default to `root`/`root`. When `OZ_SURREALDB_URL` is set, explicit non-empty credentials are required and the `root`/`root` pair is rejected at startup; set strong credentials and the matching SurrealDB server password. Deployments without a SurrealDB URL (FalkorDB default) are unaffected.

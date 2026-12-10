@@ -26,7 +26,7 @@ import logging
 from typing import Any
 from uuid import UUID
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -129,7 +129,9 @@ class Settings(BaseSettings):
     # ── Metrics / Observability ───────────────────────────────────────────
     PROMETHEUS_URL: str = Field(
         default="http://localhost:9090",
-        description="Prometheus server URL.  Used by the admin /metrics/summary endpoint.",
+        description=(
+            "Prometheus server URL.  Used by the admin /metrics/summary endpoint."
+        ),
         validation_alias="OZ_PROMETHEUS_URL",
     )
 
@@ -259,14 +261,22 @@ class Settings(BaseSettings):
         ),
         validation_alias="OZ_SURREALDB_URL",
     )
-    SURREALDB_USER: str = Field(
-        default="root",
-        description="SurrealDB authentication username.",
+    # ⚠️ BREAKING: credentials have no default — required (non-empty)
+    # when OZ_SURREALDB_URL is set, and the root/root pair is rejected.
+    SURREALDB_USER: str | None = Field(
+        default=None,
+        description=(
+            "SurrealDB authentication username. Required (non-empty) "
+            "when OZ_SURREALDB_URL is set; the root/root pair is rejected."
+        ),
         validation_alias="OZ_SURREALDB_USER",
     )
-    SURREALDB_PASS: str = Field(
-        default="root",
-        description="SurrealDB authentication password.",
+    SURREALDB_PASS: str | None = Field(
+        default=None,
+        description=(
+            "SurrealDB authentication password. Required (non-empty) "
+            "when OZ_SURREALDB_URL is set; the root/root pair is rejected."
+        ),
         validation_alias="OZ_SURREALDB_PASS",
     )
     SURREALDB_NAMESPACE: str = Field(
@@ -302,7 +312,8 @@ class Settings(BaseSettings):
         validation_alias="OZ_PROMPT_CACHING_ENABLED",
     )
     PROMPT_CACHING_ANTHROPIC_MIN_TOKENS: int = Field(
-        default=1024, ge=512,
+        default=1024,
+        ge=512,
         description=(
             "Minimum estimated token count for the system prompt before "
             "cache_control is applied to Anthropic calls. "
@@ -379,6 +390,36 @@ class Settings(BaseSettings):
             )
         return v
 
+    # ⚠️ BREAKING: OZ_SURREALDB_URL set now requires non-root/root
+    # OZ_SURREALDB_USER/OZ_SURREALDB_PASS — no credential defaults.
+    @model_validator(mode="after")
+    def _require_surrealdb_credentials_with_url(self) -> Settings:
+        """Require SurrealDB credentials when a SurrealDB URL is configured.
+
+        Returns:
+            The validated settings instance.
+
+        Raises:
+            ValueError: If ``SURREALDB_URL`` is set but ``SURREALDB_USER``
+                or ``SURREALDB_PASS`` is missing/empty, or the pair is
+                the rejected default ``("root", "root")``.
+        """
+        if not self.SURREALDB_URL:
+            return self
+        user = self.SURREALDB_USER
+        password = self.SURREALDB_PASS
+        if not user or not user.strip() or not password or not password.strip():
+            raise ValueError(
+                "OZ_SURREALDB_USER and OZ_SURREALDB_PASS are required "
+                "(non-empty) when OZ_SURREALDB_URL is set"
+            )
+        if (user, password) == ("root", "root"):
+            raise ValueError(
+                "OZ_SURREALDB_USER/OZ_SURREALDB_PASS must not be the "
+                "root/root pair — set explicit SurrealDB credentials"
+            )
+        return self
+
     @field_validator("PROMPT_CACHING_ANTHROPIC_TTL", mode="before")
     @classmethod
     def _validate_cache_ttl(cls, v: str) -> str:
@@ -427,7 +468,10 @@ class Settings(BaseSettings):
     )
     SMTP_USE_TLS: bool = Field(
         default=False,
-        description="Use implicit TLS (SMTPS) on connect (port 465). Set false for STARTTLS (port 587).",
+        description=(
+            "Use implicit TLS (SMTPS) on connect (port 465). "
+            "Set false for STARTTLS (port 587)."
+        ),
         validation_alias="OZ_SMTP_USE_TLS",
     )
     SMTP_START_TLS: bool = Field(
@@ -514,7 +558,6 @@ class Settings(BaseSettings):
 
 _settings: Settings | None = None
 """Module-level :class:`Settings` singleton, populated lazily from env."""
-
 
 
 def get_settings() -> Settings:

@@ -30,6 +30,10 @@ from models.fact_invalidation_event import FactInvalidationEvent
 
 logger = logging.getLogger(__name__)
 
+MAX_FACT_CHAIN_ITEMS = 200
+"""Cap for fact-chain traversal: 200 facts TOTAL (including the seed
+fact, which is never in ``facts_by_id``) and 200 transitions."""
+
 SESSION_FACT_SORTABLE_SQL = {
     "created_at": "f.created_at",
     "confidence": "f.confidence",
@@ -61,15 +65,19 @@ def _effective_at_clause(t: datetime):
     Returns:
         A SQLAlchemy boolean expression for the ``WHERE`` clause.
     """
-    return or_(
-        Fact.invalid_at.is_(None),
-        Fact.invalid_at > t,
-    ) & or_(
-        Fact.valid_from.is_(None),
-        Fact.valid_from <= t,
-    ) & or_(
-        Fact.valid_to.is_(None),
-        Fact.valid_to > t,
+    return (
+        or_(
+            Fact.invalid_at.is_(None),
+            Fact.invalid_at > t,
+        )
+        & or_(
+            Fact.valid_from.is_(None),
+            Fact.valid_from <= t,
+        )
+        & or_(
+            Fact.valid_to.is_(None),
+            Fact.valid_to > t,
+        )
     )
 
 
@@ -88,7 +96,6 @@ class FactRepository:
     async def create(
         self,
         user_id: UUID,
-
         project_id: UUID,
         content: str,
         subject: str | None = None,
@@ -131,7 +138,6 @@ class FactRepository:
         """
         fact = Fact(
             user_id=user_id,
-
             project_id=project_id,
             content=content,
             subject=subject,
@@ -181,7 +187,6 @@ class FactRepository:
 
     async def batch_create(
         self,
-
         project_id: UUID,
         user_id: UUID,
         facts: list[dict],
@@ -194,7 +199,6 @@ class FactRepository:
         ``INSERT…ON CONFLICT`` with ``returning()`` to fetch generated IDs.
 
         Args:
-
             project_id: Denormalized project ID for project isolation.
             user_id: FK to the user who created the facts.
             facts: List of dicts, each with optional keys: ``subject``,
@@ -326,7 +330,6 @@ class FactRepository:
 
     async def batch_create_or_skip(
         self,
-
         project_id: UUID,
         user_id: UUID,
         source_episode_id: UUID,
@@ -342,7 +345,6 @@ class FactRepository:
         silently skipped.
 
         Args:
-
             project_id: Denormalized project ID for project isolation.
             user_id: FK to the user who created the facts.
             source_episode_id: FK back to the source episode.
@@ -396,7 +398,6 @@ class FactRepository:
             obj = f["object"]
             rows.append(
                 {
-                    "user_id": user_id,
                     "user_id": user_id,
                     "project_id": project_id,
                     "content": f.get("content") or f"{subject} {predicate} {obj}",
@@ -594,9 +595,7 @@ class FactRepository:
             now: The instant the fact stopped being current.
         """
         await self._db.execute(
-            update(Fact)
-            .where(Fact.id == fact_id)
-            .values(valid_to=now, updated_at=now)
+            update(Fact).where(Fact.id == fact_id).values(valid_to=now, updated_at=now)
         )
         await self._db.flush()
 
@@ -619,9 +618,7 @@ class FactRepository:
         )
         await self._db.flush()
 
-    async def set_superseded_by(
-        self, fact_id: UUID, successor_id: UUID | None
-    ) -> None:
+    async def set_superseded_by(self, fact_id: UUID, successor_id: UUID | None) -> None:
         """Record the lineage successor of a fact.
 
         Supersession primitive — links the superseded fact to the fact
@@ -760,9 +757,7 @@ class FactRepository:
             .offset(offset)
         )
         if user_id is not None:
-            stmt = stmt.where(
-                FactInvalidationEvent.user_id == user_id
-            )
+            stmt = stmt.where(FactInvalidationEvent.user_id == user_id)
 
         result = await self._db.execute(stmt)
         return [
@@ -777,6 +772,122 @@ class FactRepository:
             }
             for r in result.fetchall()
         ]
+
+    async def get_fact_chain(
+        self,
+        fact_id: UUID,
+        *,
+        user_id: UUID,
+        project_id: UUID,
+    ) -> dict[str, Any]:
+        """Return the full supersession chain containing a fact.
+
+        Breadth-first expansion over invalidation events, tenant-scoped
+        to ``(user_id, project_id)`` on both events and facts. Candidate
+        ids are marked seen whether or not the fact row exists (deleted
+        facts leave ``NULL`` endpoints; cross-project rows are filtered),
+        so the frontier strictly grows each iteration and the loop
+        always terminates.
+
+        Expansion stops with ``truncated=True`` once more than
+        ``MAX_FACT_CHAIN_ITEMS`` facts (TOTAL, including the seed fact
+        — the seed starts in ``seen_ids`` and is never counted in
+        ``facts_by_id``, hence the ``+ 1`` in the cap check) or
+        transitions have been collected; what was collected is
+        returned (transitions trimmed to the cap after sorting).
+
+        Args:
+            fact_id: Seed fact whose chain to compute.
+            user_id: Tenant scope for events and facts.
+            project_id: Project scope for events and facts.
+
+        Returns:
+            A dict with ``facts`` (``Fact`` ORM objects, unsorted — the
+            service orders them by ``(valid_from or created_at,
+            created_at, id)``), ``transitions`` (event dicts in the
+            same str-ified convention as :meth:`get_fact_history`,
+            ordered by ``at_time`` ascending, ``id`` ascending
+            tie-break), and ``truncated``.
+        """
+        seen_ids: set[UUID] = {fact_id}
+        frontier: set[UUID] = {fact_id}
+        transitions_by_id: dict[UUID, dict[str, Any]] = {}
+        facts_by_id: dict[UUID, Fact] = {}
+        truncated = False
+
+        while frontier:
+            event_stmt = (
+                select(
+                    FactInvalidationEvent.id,
+                    FactInvalidationEvent.old_fact_id,
+                    FactInvalidationEvent.new_fact_id,
+                    FactInvalidationEvent.kind,
+                    FactInvalidationEvent.reason,
+                    FactInvalidationEvent.at_time,
+                    FactInvalidationEvent.source_episode_id,
+                )
+                .where(FactInvalidationEvent.user_id == user_id)
+                .where(FactInvalidationEvent.project_id == project_id)
+                .where(
+                    or_(
+                        FactInvalidationEvent.old_fact_id.in_(frontier),
+                        FactInvalidationEvent.new_fact_id.in_(frontier),
+                    )
+                )
+            )
+            event_result = await self._db.execute(event_stmt)
+            candidates: set[UUID] = set()
+            for r in event_result.fetchall():
+                if r[0] not in transitions_by_id:
+                    transitions_by_id[r[0]] = {
+                        "id": str(r[0]),
+                        "old_fact_id": str(r[1]) if r[1] else None,
+                        "new_fact_id": str(r[2]) if r[2] else None,
+                        "kind": r[3],
+                        "reason": r[4],
+                        "at_time": r[5].isoformat() if r[5] else None,
+                        "source_episode_id": str(r[6]) if r[6] else None,
+                    }
+                for endpoint in (r[1], r[2]):
+                    if endpoint is not None and endpoint not in seen_ids:
+                        candidates.add(endpoint)
+
+            if candidates:
+                fact_result = await self._db.execute(
+                    select(Fact).where(
+                        Fact.id.in_(candidates),
+                        Fact.user_id == user_id,
+                        Fact.project_id == project_id,
+                    )
+                )
+                for found in fact_result.scalars().all():
+                    facts_by_id[found.id] = found
+
+            # Mark ALL candidates seen (found or not) so deleted or
+            # cross-project ids cannot loop the expansion.
+            seen_ids.update(candidates)
+            frontier = candidates
+
+            # +1 for the seed fact: it starts in seen_ids and is never
+            # in facts_by_id, but the cap is 200 facts TOTAL.
+            if (
+                len(facts_by_id) + 1 > MAX_FACT_CHAIN_ITEMS
+                or len(transitions_by_id) > MAX_FACT_CHAIN_ITEMS
+            ):
+                truncated = True
+                break
+            if not candidates:
+                break
+
+        transitions = sorted(
+            transitions_by_id.values(),
+            key=lambda event: (event["at_time"] or "", event["id"]),
+        )
+        return {
+            "facts": list(facts_by_id.values()),
+            "transitions": transitions[:MAX_FACT_CHAIN_ITEMS],
+            "truncated": truncated,
+        }
 
     # ── Temporal Queries ───────────────────────────────────────────────────────
 
@@ -946,9 +1057,7 @@ class FactRepository:
 
     # ── Soft Delete by User ──────────────────────────────────────────────────
 
-    async def soft_delete_by_project(
-        self, project_id: UUID, user_id: UUID
-    ) -> int:
+    async def soft_delete_by_project(self, project_id: UUID, user_id: UUID) -> int:
         """Soft-delete all facts for a project by setting ``invalid_at``.
 
         Uses the ORM ``update()`` construct rather than raw SQL so that

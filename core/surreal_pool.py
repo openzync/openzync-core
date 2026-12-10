@@ -110,6 +110,14 @@ class SurrealConnectionPool:
             )
         username = settings.SURREALDB_USER
         password = settings.SURREALDB_PASS
+        if username is None or password is None:
+            # Unreachable after the Settings model validator (URL set
+            # requires both credentials) — fail loud, never guess defaults.
+            raise GraphBackendUnavailableError(
+                f"SurrealDB selected for user {user_id} (graph_backend="
+                "'surrealdb') but OZ_SURREALDB_USER/OZ_SURREALDB_PASS "
+                "are not set."
+            )
         namespace = settings.SURREALDB_NAMESPACE
         database = settings.SURREALDB_DATABASE
 
@@ -168,10 +176,12 @@ class SurrealConnectionPool:
     ) -> None:
         """Run connect+signin+use as one unit (wrapped in a timeout by the caller)."""
         await surreal.connect()
-        await surreal.signin({
-            "username": username,
-            "password": password,
-        })
+        await surreal.signin(
+            {
+                "username": username,
+                "password": password,
+            }
+        )
         await surreal.use(namespace, database)
 
     async def _close_entry(self, user_id: UUID) -> None:

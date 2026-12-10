@@ -1,0 +1,1 @@
+Project search (`GET /v1/projects/{project_id}/search`) now annotates every flattened result with its `source_type` and emits groups in deterministic `episodes`/`facts`/`entities`/`communities` order, so clients can classify results by provenance instead of guessing from item shape.
