@@ -20,7 +20,16 @@ from fastapi import UploadFile
 
 from core.blob_storage import BlobStorage, BlobStorageConfig, S3StorageError
 from core.config import get_settings
-from core.exceptions import PayloadTooLargeError, ValidationError
+from core.exceptions import ValidationError
+from services.blob_upload_validation import (
+    MAX_BLOB_FILES,
+    MAX_BLOB_TOTAL_BYTES,
+    _is_allowed_upload_mime,
+    _normalize_upload_mime,
+    _stream_upload_capped,
+    read_upload_bounded,
+    validate_upload_batch,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,34 +40,13 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-# ⚠️ BREAKING: svg/html/xml are rejected at the upload boundary — stored
-# blobs are served back to browsers and active content (scripts, external
-# entities) executes in the app origin. Only blob types the extractor
-# supports AND that are inert when rendered are accepted.
-_ALLOWED_UPLOAD_MIME_TYPES: frozenset[str] = frozenset(
-    {
-        "application/pdf",
-        "application/msword",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/octet-stream",
-        "image/png",
-        "image/jpeg",
-        "text/plain",
-    }
-)
-
-_DENIED_UPLOAD_MIME_TYPES: frozenset[str] = frozenset(
-    {
-        "image/svg+xml",
-        "text/html",
-        "application/xhtml+xml",
-        "text/xml",
-        "application/xml",
-    }
-)
-"""Active-content types — never stored, even though some parse as text."""
-
-_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+__all__ = [
+    "MAX_BLOB_FILES",
+    "MAX_BLOB_TOTAL_BYTES",
+    "BlobStorageService",
+    "read_upload_bounded",
+    "validate_upload_batch",
+]
 
 _PRESIGNED_URL_TTL_SEC = 300
 """Cache TTL for presigned download URLs — matches the default expires_in."""
@@ -76,122 +64,6 @@ per blob per request and would otherwise re-sign every time.
 Per-process only: each worker/replica signs independently (harmless
 redundant signer calls, no revocation semantics, 300s signer output only).
 """
-
-
-def normalize_upload_mime(mime_type: str) -> str:
-    """Strip MIME parameters and lowercase for matching and storage.
-
-    Clients may send ``"TEXT/PDF; charset=binary"`` — the allowlist and the
-    stored S3 ContentType / DB value must agree on the bare lowercase type.
-
-    Args:
-        mime_type: Raw content type from metadata or the upload.
-
-    Returns:
-        The bare lowercase media type (e.g. ``application/pdf``).
-    """
-    return mime_type.split(";")[0].strip().lower()
-
-
-def is_allowed_upload_mime(mime_type: str) -> bool:
-    """Return whether a MIME type is accepted at the blob upload boundary.
-
-    Args:
-        mime_type: Normalized (parameter-stripped, lowercase) content type.
-
-    Returns:
-        ``True`` if ``extract_blob_text`` supports the type.
-    """
-    if mime_type in _DENIED_UPLOAD_MIME_TYPES or mime_type.endswith("+xml"):
-        return False
-    return mime_type in _ALLOWED_UPLOAD_MIME_TYPES
-
-
-async def read_upload_bounded(
-    upload_file: UploadFile | bytes,
-    max_bytes: int,
-    file_name: str,
-) -> bytes:
-    """Read an upload in 1 MiB chunks, aborting as soon as the cap is exceeded.
-
-    Accepts pre-read bytes (fast-path) — callers that already consumed the
-    one-shot ``UploadFile`` stream pass bytes to avoid a 0-byte second read.
-
-    Args:
-        upload_file: Multipart upload to read from, or pre-read bytes.
-        max_bytes: Maximum allowed total size in bytes.
-        file_name: Original file name, used in the error message.
-
-    Returns:
-        The complete file bytes when under *max_bytes*.
-
-    Raises:
-        PayloadTooLargeError: Once the running total exceeds *max_bytes* —
-            remaining chunks are never read.
-    """
-    if isinstance(upload_file, bytes):
-        if len(upload_file) > max_bytes:
-            raise PayloadTooLargeError(
-                f"Blob {file_name} exceeds limit of {max_bytes} bytes"
-            )
-        return upload_file
-    buffer = bytearray()
-    while chunk := await upload_file.read(_UPLOAD_CHUNK_BYTES):
-        buffer.extend(chunk)
-        if len(buffer) > max_bytes:
-            raise PayloadTooLargeError(
-                f"Blob {file_name} exceeds limit of {max_bytes} bytes"
-            )
-    return bytes(buffer)
-
-
-async def _stream_upload_capped(
-    upload_file: UploadFile,
-    max_bytes: int,
-    file_name: str,
-    storage: BlobStorage,
-    key: str,
-    mime_type: str,
-) -> tuple[str, int]:
-    """Stream an ``UploadFile`` to S3 with incremental SHA-256 and size cap.
-
-    Peak memory is one part, not the whole file.  Exceeding *max_bytes*
-    aborts the multipart upload — no partial object is left behind.
-
-    Args:
-        upload_file: Multipart upload to stream from (one-shot stream).
-        max_bytes: Maximum allowed total size in bytes.
-        file_name: Original file name, used in the error message.
-        storage: The S3 storage client.
-        key: Destination S3 object key.
-        mime_type: Content type for the stored object.
-
-    Returns:
-        Tuple of ``(sha256_hex, total_bytes)``.
-
-    Raises:
-        PayloadTooLargeError: Once the running total exceeds *max_bytes*.
-        S3StorageError: If the S3 upload fails.
-    """
-    hasher = hashlib.sha256()
-    total = 0
-
-    async def _chunks():  # type: ignore[no-untyped-def]
-        nonlocal total
-        while True:
-            chunk = await upload_file.read(_UPLOAD_CHUNK_BYTES)
-            if not chunk:
-                return
-            total += len(chunk)
-            if total > max_bytes:
-                raise PayloadTooLargeError(
-                    f"Blob {file_name} exceeds limit of {max_bytes} bytes"
-                )
-            hasher.update(chunk)
-            yield chunk
-
-    await storage.upload_stream(key=key, chunks=_chunks(), mime_type=mime_type)
-    return hasher.hexdigest(), total
 
 
 class BlobStorageService:
@@ -290,10 +162,10 @@ class BlobStorageService:
                 fallback_mime = upload_file.content_type or "application/octet-stream"
             # Single normalized value — drives the allowlist check, the S3
             # ContentType, and the DB record so they can never disagree.
-            mime_type = normalize_upload_mime(meta.mime_type or fallback_mime)
+            mime_type = _normalize_upload_mime(meta.mime_type or fallback_mime)
             # Reject before reading any bytes — unsupported types never
             # reach S3 or the extraction queue.
-            if not is_allowed_upload_mime(mime_type):
+            if not _is_allowed_upload_mime(mime_type):
                 raise ValidationError(
                     f"Unsupported MIME type {mime_type!r} for blob {file_name}"
                 )

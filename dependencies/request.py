@@ -57,9 +57,13 @@ async def get_project_id(request: Request) -> UUID:
         The project UUID from the URL path.
 
     Raises:
-        ValidationError: If ``project_id`` is missing or empty in the path.
+        ValidationError: If ``project_id`` is missing, empty, or not a
+            valid UUID in the path.
     """
     raw: str | None = request.path_params.get("project_id")
     if not raw:
         raise ValidationError("Project ID is required in path")
-    return UUID(raw)
+    try:
+        return UUID(raw)
+    except ValueError as exc:
+        raise ValidationError("Project ID must be a valid UUID") from exc
