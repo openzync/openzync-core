@@ -69,8 +69,8 @@ from services.classification_service import ClassificationService
 from services.email_service import EmailService
 from services.fact_service import FactService
 from services.graph_service import GraphService
-from services.invite_service import InviteService
 from services.instance_settings_service import InstanceSettingsService
+from services.invite_service import InviteService
 from services.memory_service import MemoryService
 from services.otp_service import OtpService
 from services.project_membership_service import ProjectMembershipService
@@ -78,8 +78,8 @@ from services.project_service import ProjectService
 from services.quick_actions_service import QuickActionsService
 from services.schema_service import SchemaService
 from services.session_service import SessionService
-from services.structured_extraction_service import StructuredExtractionService
 from services.setup_service import SetupService
+from services.structured_extraction_service import StructuredExtractionService
 from services.user_config_service import UserConfigService
 from services.user_service import UserService
 from services.user_summary_service import UserSummaryService
@@ -128,9 +128,7 @@ async def get_user_service(
         An initialised ``UserService``.
     """
     redis = get_redis_or_none(request)
-    return UserService(
-        repo=UserRepository(db), webhook_service=webhook, redis=redis
-    )
+    return UserService(repo=UserRepository(db), webhook_service=webhook, redis=redis)
 
 
 async def get_user_summary_service(
@@ -173,9 +171,7 @@ async def get_admin_user_service(
         An initialised ``UserService`` on the bypass session.
     """
     redis = get_redis_or_none(request)
-    return UserService(
-        repo=UserRepository(db), webhook_service=webhook, redis=redis
-    )
+    return UserService(repo=UserRepository(db), webhook_service=webhook, redis=redis)
 
 
 # ── Session ────────────────────────────────────────────────────────────────────
@@ -387,9 +383,7 @@ async def get_project_service(
     Returns:
         An initialised ``ProjectService``.
     """
-    return ProjectService(
-        repo=ProjectRepository(db), pin_repo=ProjectPinRepository(db)
-    )
+    return ProjectService(repo=ProjectRepository(db), pin_repo=ProjectPinRepository(db))
 
 
 async def get_membership_service(
@@ -583,7 +577,6 @@ async def get_memory_service(
         redis_client=redis_client,
         episode_repo=EpisodeRepository(db),
         session_repo=SessionRepository(db),
-        user_repo=UserRepository(db),
         fact_repo=FactRepository(db),
         org_repo=OrganizationRepository(db),
         webhook_service=webhook,

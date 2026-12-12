@@ -27,6 +27,7 @@ from dependencies.auth import require_permission
 from dependencies.db import get_db
 from dependencies.platform_config import get_platform_config
 from dependencies.project_auth import require_project_membership
+from dependencies.request import get_current_user_id, get_project_id
 from schemas.context import ContextResponse
 from schemas.platform_config import PlatformConfigBase
 from schemas.sorting import SearchSort
@@ -90,6 +91,8 @@ async def get_context(
     db: AsyncSession = Depends(get_db),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:read")),
+    user_id: UUID = Depends(get_current_user_id),
+    project_id: UUID = Depends(get_project_id),
     platform_config: PlatformConfigBase = Depends(get_platform_config),
     response: Response = None,  # type: ignore[assignment]
 ) -> ContextResponse:
@@ -112,22 +115,22 @@ async def get_context(
 
     Args:
         request: The FastAPI request object — used to access
-            ``request.app.state.redis`` and user/project IDs.
+            ``request.app.state.redis``.
         query: A natural-language query describing the context needed.
         limit: Maximum items per source type.
         format: Output format (``"text"`` or ``"json"``).
         as_of: Effective-at timestamp for fact retrieval (None = now).
         sort: Result order — ``relevance`` or ``recent``.
         db: An async SQLAlchemy session (injected).
+        user_id: The authenticated user UUID (injected).
+        project_id: The project UUID from the path (injected).
         platform_config: Platform configuration (injected).
+        response: The FastAPI response object — used for the X-Cache header.
 
     Returns:
         A ``ContextResponse`` with the assembled context string and
         assembly metadata (cache status, timing, source counts).
     """
-    user_id = UUID(request.state.user_id)
-    project_id = UUID(request.path_params["project_id"])
-
     # Normalize a naive ISO-8601 input (no offset) to UTC-aware so the
     # validity comparison against tz-aware DB timestamps is well-defined.
     if as_of is not None and as_of.tzinfo is None:
@@ -160,7 +163,9 @@ async def get_context(
                     f"with graph_backend='surrealdb': {exc}"
                 ) from exc
 
-    graph_backends = dispatcher.create_all_backends(db, platform_config, surreal=surreal)
+    graph_backends = dispatcher.create_all_backends(
+        db, platform_config, surreal=surreal
+    )
     service = ContextService(
         db,
         user_id,

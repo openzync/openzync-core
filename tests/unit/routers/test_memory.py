@@ -424,5 +424,6 @@ async def test_ingest_rejects_oversized_idempotency_key() -> None:
         )
 
     assert resp.status_code == 422
-    assert "255" in resp.json()["detail"]
+    errors = resp.json()["detail"]
+    assert any(error.get("ctx", {}).get("max_length") == 255 for error in errors)
     MOCK_MEMORY_SERVICE.ingest.assert_not_called()

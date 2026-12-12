@@ -17,8 +17,8 @@ No business logic. No database queries.
 
 from __future__ import annotations
 
-import asyncio
 import logging
+from typing import Annotated
 from uuid import UUID
 
 import orjson
@@ -29,7 +29,6 @@ from fastapi import (
     File,
     Form,
     Header,
-    Request,
     Response,
     UploadFile,
     status,
@@ -37,23 +36,22 @@ from fastapi import (
 from pydantic import ValidationError
 
 from core.audit import audit_action
-from core.blob_storage import BlobStorage
 from core.exceptions import (
-    PayloadTooLargeError,
+    ValidationError as DomainValidationError,
 )
-from core.exceptions import ValidationError as DomainValidationError
-from dependencies.auth import get_user_id, require_permission
+from core.exceptions import (
+    sanitize_validation_errors,
+)
+from dependencies.auth import require_permission
 from dependencies.project_auth import require_project_membership
+from dependencies.request import get_current_user_id, get_project_id
 from dependencies.services import get_memory_service
 from schemas.memory import (
     DeleteMemoryConfirm,
     IngestMemoryRequest,
     IngestMemoryResponse,
 )
-from services.blob_storage_service import (
-    is_allowed_upload_mime,
-    normalize_upload_mime,
-)
+from services.blob_storage_service import validate_upload_batch
 from services.idempotency_service import IdempotencyService
 from services.memory_service import MemoryService
 
@@ -63,26 +61,6 @@ router = APIRouter(
     prefix="/v1/projects/{project_id}/memory",
     tags=["Memory"],
 )
-
-MAX_BLOB_FILES = 10
-"""Max files per ingest — mirrors the dashboard playground cap."""
-
-MAX_BLOB_TOTAL_BYTES = 200 * 1024 * 1024
-"""Max combined upload bytes per ingest — mirrors the dashboard cap."""
-
-
-def _measure_spooled_size(upload: UploadFile) -> int:
-    """Return the size of an upload without consuming its stream.
-
-    Runs in a worker thread — a disk-spooled temp file seek must not block
-    the event loop.  The position is reset to 0 so downstream reads start
-    from the beginning.
-    """
-    upload.file.seek(0, 2)
-    size = upload.file.tell()
-    upload.file.seek(0)
-    return size
-
 
 # ── POST: Ingest messages with optional blobs ────────────────────────────────
 
@@ -110,19 +88,26 @@ def _measure_spooled_size(upload: UploadFile) -> int:
 )
 @audit_action("memory.ingest", "episode", "Messages ingested")
 async def ingest_messages(
-    request: Request,
     response: Response,
-    data: str = Form(..., description="JSON payload: IngestMemoryRequest"),
-    blobs: list[UploadFile] = File(
-        default=[],
-        description="Binary file attachments; send every file part "
-        "under the field name 'blobs'",
-    ),
-    service: MemoryService = Depends(get_memory_service),
-    _: None = Depends(require_project_membership),
-    _perm: None = Depends(require_permission("project:write")),
-    created_by: str = Depends(get_user_id),
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    data: Annotated[str, Form(description="JSON payload: IngestMemoryRequest")],
+    service: Annotated[MemoryService, Depends(get_memory_service)],
+    _: Annotated[None, Depends(require_project_membership)],
+    _perm: Annotated[str, Depends(require_permission("project:write"))],
+    user_id: Annotated[UUID, Depends(get_current_user_id)],
+    project_id: Annotated[UUID, Depends(get_project_id)],
+    blobs: Annotated[
+        list[UploadFile],
+        File(
+            description="Binary file attachments; send every file part "
+            "under the field name 'blobs'"
+        ),
+    ] = [],  # noqa: B006 — FastAPI file-list default, never mutated
+    # ⚠️ BREAKING (body shape only): oversized keys now get FastAPI-default 422
+    # {detail:[...]} string_too_long — core.exceptions handler strips `input`,
+    # then delegates; not RFC7807 validation_error. Status unchanged.
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key", max_length=255)
+    ] = None,
 ) -> IngestMemoryResponse:
     """Ingest messages into a project's memory.
 
@@ -158,94 +143,21 @@ async def ingest_messages(
     row — returns 202 with the ingest committed but no ``Location``; the
     next identical ingest replays normally with a header.)
     """
-    user_id = UUID(request.state.user_id)
-    project_id = UUID(request.path_params["project_id"])
-
-    # Idempotency-Key is client-supplied — enforce the 255-char ceiling at
-    # the boundary so an oversized key is a 422, not a 500 propagated from
-    # IdempotencyService's internal ValueError (defense-in-depth).
-    if idempotency_key is not None and len(idempotency_key) > 255:
-        raise DomainValidationError(
-            "Idempotency-Key must not exceed 255 characters",
-        )
-
-    # Server-side upload caps (mirror the dashboard playground constants):
-    # per-file 50MB is enforced in the service via read_upload_bounded.
-    if len(blobs) > MAX_BLOB_FILES:
-        raise PayloadTooLargeError(
-            f"Too many files: {len(blobs)} uploaded, "
-            f"maximum is {MAX_BLOB_FILES} per ingest",
-        )
-    total_bytes = 0
-    for blob in blobs:
-        # Boundary validation before any bytes are read: reject unsupported
-        # types with 422 and sanitize the client-supplied filename so
-        # nothing downstream sees a path traversal or NUL byte.  Reuses
-        # the blob-storage allowlist — never duplicated here.
-        blob.filename = BlobStorage.sanitize_file_name(blob.filename or "unnamed")
-        mime_type = normalize_upload_mime(
-            blob.content_type or "application/octet-stream"
-        )
-        if not is_allowed_upload_mime(mime_type):
-            raise DomainValidationError(
-                f"Unsupported upload MIME type {mime_type!r} "
-                f"for file {blob.filename!r}",
-            )
-        size = blob.size
-        if size is None:
-            size = await asyncio.to_thread(_measure_spooled_size, blob)
-        total_bytes += size
-    if total_bytes > MAX_BLOB_TOTAL_BYTES:
-        raise PayloadTooLargeError(
-            f"Attachments total {total_bytes} bytes, exceeding the "
-            f"{MAX_BLOB_TOTAL_BYTES}-byte limit per ingest",
-        )
-
     # Parse the JSON payload from the multipart form
     try:
         payload = IngestMemoryRequest.model_validate_json(data)
     except ValidationError as exc:
-        # ctx["error"] holds the raw ValueError instance (not JSON
-        # serializable) — str() it or the RFC 7807 renderer 500s on this 422.
-        # Strip "input" before it reaches detail: validation errors must
-        # never echo the rejected payload back (it may hold secrets) —
-        # same no-input-echo rule as core.exceptions' 422 handler.
-        errors = exc.errors()
-        for error in errors:
-            ctx = error.get("ctx")
-            if ctx and isinstance(ctx.get("error"), Exception):
-                ctx["error"] = str(ctx["error"])
-        errors = [{k: v for k, v in error.items() if k != "input"} for error in errors]
+        # note: sanitize strips "input" (may hold secrets) and str()s
+        # ctx["error"] exception instances (not JSON serializable — would 500).
+        errors = sanitize_validation_errors(exc.errors())
         raise DomainValidationError(
             "Invalid request payload",
             detail={"errors": errors},
         ) from exc
 
-    # Validate blob reference integrity
-    referenced_ids: set[int] = set()
-    for msg in payload.messages:
-        for bm in msg.blobs:
-            if bm.blob_id < 0:
-                raise DomainValidationError(
-                    f"Invalid blob_id {bm.blob_id}: must be non-negative",
-                )
-            referenced_ids.add(bm.blob_id)
-
-    if blobs:
-        # Every referenced blob must have a corresponding uploaded file
-        max_allowed = len(blobs) - 1
-        if any(bid > max_allowed for bid in referenced_ids):
-            raise DomainValidationError(
-                f"blob_id out of range: max is {max_allowed} "
-                f"but referenced IDs include {referenced_ids}",
-            )
-
-        # Every uploaded file must be referenced by at least one message
-        for i, _ in enumerate(blobs):
-            if i not in referenced_ids:
-                raise DomainValidationError(
-                    f"Uploaded file blob_{i} is not referenced by any message",
-                )
+    # note: payload validation intentionally precedes upload validation —
+    # joint-invalid requests surface the payload 422 first.
+    await validate_upload_batch(blobs)
 
     # Canonical body hash — only needed when an Idempotency-Key is present.
     # The RAW form string is hashed, not the validated model: Pydantic
@@ -261,7 +173,7 @@ async def ingest_messages(
     result = await service.ingest(
         user_id=user_id,
         project_id=project_id,
-        created_by=UUID(created_by),
+        created_by=user_id,
         session_external_id=payload.session_id,
         messages=payload.messages,
         uploaded_blobs=blobs,
@@ -300,12 +212,12 @@ async def ingest_messages(
 )
 @audit_action("memory.wipe", "memory", "Memory wiped")
 async def delete_project_memory(
-    request: Request,
-    body: DeleteMemoryConfirm = Body(...),
-    service: MemoryService = Depends(get_memory_service),
-    _: None = Depends(require_project_membership),
-    _perm: None = Depends(require_permission("project:write")),
-    actor: str = Depends(get_user_id),
+    body: Annotated[DeleteMemoryConfirm, Body(...)],
+    service: Annotated[MemoryService, Depends(get_memory_service)],
+    _: Annotated[None, Depends(require_project_membership)],
+    _perm: Annotated[str, Depends(require_permission("project:write"))],
+    actor: Annotated[UUID, Depends(get_current_user_id)],
+    project_id: Annotated[UUID, Depends(get_project_id)],
 ) -> Response:
     """Delete all memory for a project.
 
@@ -322,18 +234,16 @@ async def delete_project_memory(
     # note: explicit empty Response on the 204 — implicit None makes FastAPI
     # serialize a JSON `null` body on the 204, which uvicorn rejects and
     # rolls back the wipe in get_db teardown after 204 headers flush.
-    user_id = UUID(request.state.user_id)
-    project_id = UUID(request.path_params["project_id"])
     (
         episodes_deleted,
         facts_deleted,
         blobs_deleted,
         failed,
     ) = await service.delete_project_memory(
-        user_id=user_id,
+        user_id=actor,
         project_id=project_id,
         confirm=body.confirm,
-        actor_id=UUID(actor),
+        actor_id=actor,
     )
     if failed:
         # Degraded, not fatal: rows are committed, leftovers stay
@@ -342,7 +252,7 @@ async def delete_project_memory(
         logger.warning(
             "memory.wipe_partial",
             extra={
-                "user_id": str(user_id),
+                "user_id": str(actor),
                 "project_id": str(project_id),
                 "episodes_deleted": episodes_deleted,
                 "facts_deleted": facts_deleted,

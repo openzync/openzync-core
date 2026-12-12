@@ -11,6 +11,7 @@ APIs).
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 import structlog
@@ -507,6 +508,25 @@ def _is_removed_backend_error(exc: ValueError) -> bool:
     return "postgres" in text and "410" in text
 
 
+def sanitize_validation_errors(
+    errors: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Strip ``input`` and stringify ``ctx["error"]`` from validation errors.
+
+    ``ctx["error"]`` may hold a live exception instance (custom validators),
+    which standard JSON encoding cannot serialize — the RFC 7807 renderer
+    would 500. ``input`` is never echoed: rejected payloads may hold secrets.
+    Takes ownership of the fresh dicts returned by ``ValidationError.errors()``.
+    """
+    cleaned: list[dict[str, Any]] = []
+    for error in errors:
+        ctx = error.get("ctx")
+        if isinstance(ctx, dict) and isinstance(ctx.get("error"), Exception):
+            ctx["error"] = str(ctx["error"])
+        cleaned.append({k: v for k, v in error.items() if k != "input"})
+    return cleaned
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Registration — call once during app creation
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -592,9 +612,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         # core.platform_config._invalid_field_names for stored configs.
         from fastapi.exception_handlers import request_validation_exception_handler
 
-        stripped_errors = [
-            {k: v for k, v in err.items() if k != "input"} for err in exc.errors()
-        ]
+        stripped_errors = sanitize_validation_errors(exc.errors())
         return await request_validation_exception_handler(
             request,
             RequestValidationError(errors=stripped_errors, body=None),
@@ -620,9 +638,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             ``loc``/``msg``/``type``/``ctx`` but never the rejected
             ``input`` payload.
         """
-        stripped_errors = [
-            {k: v for k, v in err.items() if k != "input"} for err in exc.errors()
-        ]
+        stripped_errors = sanitize_validation_errors(exc.errors())
         # Log path + loc/msg only — never "input"/ctx/body (may hold secrets).
         logger.error(
             "response_validation.failed",

@@ -9,8 +9,6 @@ from uuid import UUID, uuid4
 
 import structlog
 
-from core.exceptions import ValidationError
-
 if TYPE_CHECKING:
     from fastapi import UploadFile
 
@@ -106,16 +104,6 @@ class BlobIngestMixin:
             episode_id = episodes[msg_idx].id
             ep_blob_metas.append((episode_id, list(msg.blobs)))
 
-        # Fail fast on out-of-range refs before any bytes move — the
-        # router checks this too, but the service never trusts the caller.
-        for msg in messages:
-            for meta in msg.blobs:
-                if meta.blob_id >= len(uploaded_blobs):
-                    raise ValidationError(
-                        f"blob_id {meta.blob_id} out of range: "
-                        f"only {len(uploaded_blobs)} files uploaded"
-                    )
-
         if not ep_blob_metas:
             return 0, []
 
@@ -155,8 +143,8 @@ class BlobIngestMixin:
 
         # blob_count reflects persisted blob records (one per referenced
         # file that actually uploaded) — not metadata entries. A blobs
-        # array with no uploaded files is rejected in ingest() before this
-        # runs, so 0 here genuinely means "no blobs", never "files lost".
+        # array with no uploaded files is rejected at ingest() entry before
+        # this runs, so 0 here genuinely means "no blobs", never "files lost".
         blob_count = len(blob_records)
         logger.info(
             "memory.blobs_uploaded",

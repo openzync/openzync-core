@@ -33,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.exceptions import (
     ValidationError as PlatformConfigValidationError,
 )
+from core.exceptions import sanitize_validation_errors
 from schemas.platform_config import PlatformConfigBase
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ logger = logging.getLogger(__name__)
 def _request_id() -> str:
     """Return the current request correlation ID (``""`` outside requests)."""
     return structlog.contextvars.get_contextvars().get("request_id", "")
+
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -56,9 +58,10 @@ CACHE_KEY_PREFIX: str = "platform_config"
 def _invalid_field_names(exc: PydanticValidationError) -> list[str]:
     """Extract stored field names from a pydantic error — names only.
 
-    ``exc.errors()`` carries the rejected ``input`` values, which may be
-    secrets (API keys, connection strings).  Only the ``loc`` field names
-    are ever surfaced — never values.
+    ``sanitize_validation_errors`` strips the rejected ``input`` values
+    (which may be secrets — API keys, connection strings) before ``loc``
+    extraction.  Only the ``loc`` field names are ever surfaced — never
+    values.
 
     Args:
         exc: The pydantic ``ValidationError`` from config parsing.
@@ -67,7 +70,7 @@ def _invalid_field_names(exc: PydanticValidationError) -> list[str]:
         Sorted stored field names that failed validation.
     """
     fields: set[str] = set()
-    for err in exc.errors():
+    for err in sanitize_validation_errors(exc.errors()):
         loc = err.get("loc")
         if loc:
             fields.add(str(loc[0]))
@@ -142,11 +145,14 @@ async def get_platform_config(
         RuntimeError: If *db* is ``None`` on a cache miss.
     """
     cache_key = f"{CACHE_KEY_PREFIX}:{user_id}"
+    # Resolve the cache client once: skip_cache means "no cache client"
+    # for both the read gate below and the write-back gate after the DB read.
+    effective_redis = None if skip_cache else redis
 
-    # 1. Try cache (unless skip_cache is set)
-    if not skip_cache and redis is not None:
+    # 1. Try cache
+    if effective_redis is not None:
         try:
-            cached = await redis.get(cache_key)
+            cached = await effective_redis.get(cache_key)
             if cached:
                 try:
                     return PlatformConfigBase.model_validate_json(cached)
@@ -161,7 +167,7 @@ async def get_platform_config(
                         },
                     )
                     try:
-                        await redis.delete(cache_key)
+                        await effective_redis.delete(cache_key)
                     except Exception:
                         logger.error(
                             "platform_config.cache_invalidation_failed",
@@ -181,7 +187,9 @@ async def get_platform_config(
     # 2. Fetch from DB (authoritative)
     if db is None:
         raise RuntimeError("get_platform_config requires a DB session on cache miss")
-    from repositories.user_repository import UserRepository  # noqa: PLC0415 — lazy, avoids import cycle
+    from repositories.user_repository import (
+        UserRepository,  # noqa: PLC0415 — lazy, avoids import cycle
+    )
 
     raw = await UserRepository(db).get_config_override(user_id)
     # New users have {} — default only graph_backend to falkordb
@@ -189,9 +197,9 @@ async def get_platform_config(
     platform_config = _with_graph_default(dict(raw))
 
     # 3. Write to cache (best-effort)
-    if not skip_cache and redis is not None:
+    if effective_redis is not None:
         try:
-            await redis.setex(
+            await effective_redis.setex(
                 cache_key, PLATFORM_CONFIG_CACHE_TTL, platform_config.model_dump_json()
             )
         except Exception:
@@ -202,4 +210,3 @@ async def get_platform_config(
             )
 
     return platform_config
-

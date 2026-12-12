@@ -86,17 +86,16 @@ class TestProjectIdGuard:
             await get_project_id(request)
 
     @pytest.mark.unit
-    async def test_invalid_project_id_raises_value_error(self) -> None:
-        """When ``project_id`` is not a valid UUID, let ``ValueError`` propagate.
+    async def test_invalid_project_id_raises_validation_error(self) -> None:
+        """When ``project_id`` is not a valid UUID, raise ``ValidationError``.
 
-        The router receives the dependency injection error as a 422; the raw
-        ``ValueError`` from ``UUID()`` is acceptable here since Pydantic-style
-        validation at the dependency layer is an explicit FastAPI pattern.
+        ``get_project_id`` converts the ``UUID()`` ``ValueError`` into a
+        ``ValidationError`` (→ 422) at the dependency layer.
         """
         request = MagicMock(spec=Request)
         request.path_params = {"project_id": "not-a-uuid"}
 
-        with pytest.raises(ValueError, match="badly formed hexadecimal UUID"):
+        with pytest.raises(ValidationError, match="Project ID must be a valid UUID"):
             await get_project_id(request)
 
     @pytest.mark.unit

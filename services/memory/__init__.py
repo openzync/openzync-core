@@ -2,7 +2,7 @@
 
 Sub-package layout (one responsibility per module)::
 
-    ingest.py         orchestration + session/user resolution
+    ingest.py         orchestration + session resolution
     dedup_claim.py    idempotency check + atomic content-hash claim
     pii_redaction.py  fail-closed PII config + redaction
     episode_write.py  row lock + sequence assignment + batch insert
@@ -18,7 +18,7 @@ unchanged. ``services/memory_service.py`` re-exports it.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from repositories.episode_blob_repository import EpisodeBlobRepository
 from repositories.episode_repository import EpisodeRepository
@@ -27,7 +27,6 @@ from repositories.ingest_dedup_repository import IngestDedupRepository
 from repositories.organization_repository import OrganizationRepository
 from repositories.project_repository import ProjectRepository
 from repositories.session_repository import SessionRepository
-from repositories.user_repository import UserRepository
 from services.idempotency_service import IdempotencyService
 from services.memory.blob_ingest import BlobIngestMixin
 from services.memory.dedup_claim import DedupClaimMixin
@@ -67,17 +66,17 @@ class MemoryService(
         redis_client: An async Redis client for caching and idempotency.
         episode_repo: Repository for episode CRUD.
         session_repo: Repository for session CRUD.
-        user_repo: Repository for user CRUD.
         fact_repo: Repository for fact CRUD (used in memory wipe).
     """
 
+    # ⚠️ BREAKING: MemoryService(user_repo=...) kwarg removed — dead-code
+    # cleanup; no known out-of-repo callers.
     def __init__(
         self,
         db: AsyncSession,
         redis_client: AsyncRedis,
         episode_repo: EpisodeRepository | None = None,
         session_repo: SessionRepository | None = None,
-        user_repo: UserRepository | None = None,
         fact_repo: FactRepository | None = None,
         webhook_service: WebhookService | None = None,
         org_repo: OrganizationRepository | None = None,
@@ -94,7 +93,6 @@ class MemoryService(
         # Repositories (injected or auto-created)
         self._episode_repo = episode_repo or EpisodeRepository(db)
         self._session_repo = session_repo or SessionRepository(db)
-        self._user_repo = user_repo or UserRepository(db)
         self._fact_repo = fact_repo or FactRepository(db)
         self._org_repo = org_repo or OrganizationRepository(db)
         self._blob_repo = blob_repo or EpisodeBlobRepository(db)

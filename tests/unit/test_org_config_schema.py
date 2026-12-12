@@ -177,20 +177,29 @@ class TestUpdatePlatformConfigRequest:
 
     # ── UserConfigUpdate unknown-key rejection ─────────────────────────────
     # ``UserConfigUpdate`` (schemas/user_config.py, the PATCH /v1/me/config
-    # body) wraps a partial ``config`` dict whose top-level keys are checked
-    # against PlatformConfigBase fields by a field validator.
+    # body) types ``config`` as ``UpdatePlatformConfigRequest``
+    # (``extra="forbid"``), so unknown keys 422 with the field name in
+    # the error ``loc``.
 
     def test_unknown_key_with_value_rejected_without_echoing_value(self) -> None:
-        """Unknown key → ValidationError naming the field, value never echoed."""
+        """Unknown key → ValidationError naming the field in ``loc``, value not echoed.
+
+        The nested model forbids extras: ``msg`` is the generic
+        "Extra inputs are not permitted" and the field name lives in
+        ``loc``. Pydantic still records the submitted value under
+        ``input`` in the raw schema error — sanitizing that echo is the
+        HTTP 422 handler's job, so this asserts on ``msg``/``loc`` only.
+        """
         from schemas.user_config import UserConfigUpdate
 
         marker = "SECRET-MARKER-DO-NOT-ECHO-42"
         with pytest.raises(ValidationError) as exc_info:
             UserConfigUpdate.model_validate({"config": {"totally_unknown_key": marker}})
 
-        msg = exc_info.value.errors()[0]["msg"]
-        assert "totally_unknown_key" in msg
-        assert marker not in msg
+        error = exc_info.value.errors()[0]
+        assert "totally_unknown_key" in error["loc"]
+        assert marker not in error["msg"]
+        assert marker not in str(error["loc"])
 
     def test_unknown_key_with_null_value_rejected(self) -> None:
         """Unknown key is rejected even when its value is null."""
@@ -199,7 +208,7 @@ class TestUpdatePlatformConfigRequest:
         with pytest.raises(ValidationError) as exc_info:
             UserConfigUpdate.model_validate({"config": {"totally_unknown_key": None}})
 
-        assert "totally_unknown_key" in exc_info.value.errors()[0]["msg"]
+        assert "totally_unknown_key" in exc_info.value.errors()[0]["loc"]
 
     def test_known_reranker_backend_passes(self) -> None:
         """Known ``reranker_backend`` key validates and is preserved."""
@@ -208,21 +217,23 @@ class TestUpdatePlatformConfigRequest:
         req = UserConfigUpdate.model_validate(
             {"config": {"reranker_backend": "sentence_transformers"}}
         )
-        assert req.config == {"reranker_backend": "sentence_transformers"}
+        assert req.config.model_dump(exclude_unset=True) == {
+            "reranker_backend": "sentence_transformers"
+        }
 
     def test_known_reranker_backend_null_passes(self) -> None:
         """``reranker_backend: null`` (known-field removal) validates."""
         from schemas.user_config import UserConfigUpdate
 
         req = UserConfigUpdate.model_validate({"config": {"reranker_backend": None}})
-        assert req.config == {"reranker_backend": None}
+        assert req.config.model_dump(exclude_unset=True) == {"reranker_backend": None}
 
     def test_empty_config_passes(self) -> None:
         """Empty ``{}`` config validates."""
         from schemas.user_config import UserConfigUpdate
 
         req = UserConfigUpdate.model_validate({"config": {}})
-        assert req.config == {}
+        assert req.config.model_dump(exclude_unset=True) == {}
 
 
 class TestPlatformConfigResponse:

@@ -42,6 +42,8 @@ SYSTEM_CONFIG_CACHE_TTL: int = 300
 
 CACHE_KEY: str = "system_config"
 """Redis key for the cached system config."""
+
+
 def _request_id() -> str:
     """Return the current request correlation ID (``""`` outside requests)."""
     return structlog.contextvars.get_contextvars().get("request_id", "")
@@ -56,7 +58,9 @@ async def _read_root_override(db: AsyncSession) -> tuple[UUID | None, dict[str, 
     Returns:
         A ``(root_id_or_None, override_dict)`` tuple.
     """
-    from repositories.user_repository import UserRepository  # noqa: PLC0415 — lazy, avoids import cycle
+    from repositories.user_repository import (
+        UserRepository,  # noqa: PLC0415 — lazy, avoids import cycle
+    )
 
     root = await UserRepository(db).get_platform_root()
     if root is None:
@@ -91,13 +95,17 @@ async def get_system_config(
     Raises:
         RuntimeError: If *db* is ``None`` on a cache miss.
     """
-    # 1. Try cache (unless skip_cache is set)
+    # Resolve the cache client once: skip_cache means "no cache client"
+    # for both the read gate below and the write-back gate after the DB read.
+    effective_redis = None if skip_cache else redis
+
+    # 1. Try cache
     # Stale-cache safety: extra="ignore" drops removed keys from cached
     # JSON instead of raising.  TTL self-heals; writers delete the key
     # outright on update.
-    if not skip_cache and redis is not None:
+    if effective_redis is not None:
         try:
-            cached = await redis.get(CACHE_KEY)
+            cached = await effective_redis.get(CACHE_KEY)
             if cached:
                 return SystemConfigResponse.model_validate_json(cached)
         except Exception:
@@ -118,9 +126,9 @@ async def get_system_config(
     )
 
     # 3. Write to cache (best-effort)
-    if not skip_cache and redis is not None:
+    if effective_redis is not None:
         try:
-            await redis.setex(
+            await effective_redis.setex(
                 CACHE_KEY,
                 SYSTEM_CONFIG_CACHE_TTL,
                 config.model_dump_json(),

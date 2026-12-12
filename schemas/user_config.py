@@ -14,55 +14,46 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
-from schemas.platform_config import PlatformConfigBase
+from schemas.platform_config import UpdatePlatformConfigRequest
 
 
 class UserConfigUpdate(BaseModel):
     """Request body for ``PATCH /v1/me/config``.
 
-    Partial deep-merge onto the stored override: provided keys override
-    recursively, ``None`` removes that **top-level** key (nested removal
-    is not supported — a nested ``None`` replaces the nested value, and
-    only a top-level ``None`` deletes).  Unknown keys are rejected.
+    ``config`` is typed as the partial ``UpdatePlatformConfigRequest``
+    schema, so nested values are validated at write time instead of being
+    stored raw and failing on read-back.  The router dumps it with
+    ``model_dump(exclude_unset=True)``: unset fields are untouched, while
+    explicit ``null`` values survive the dump and act as removals in the
+    merge — a top-level ``null`` removes that top-level key, and a nested
+    ``null`` inside a first-level nested dict (e.g.
+    ``{"enrichment": {"facts": null}}``) removes that nested key, restoring
+    its default (see ``UserRepository.merge_config_override`` in
+    ``repositories/user_repository.py``; an earlier version of this
+    docstring wrongly claimed a nested ``None`` replaces the nested value).
+
+    ⚠️ BREAKING: (a) ``llm_backend`` must ship its required credentials in
+    the same PATCH or the request 422s — backend switches are
+    self-contained, stored credentials are not consulted.
+    ⚠️ BREAKING: (b) unknown keys are now rejected by ``extra="forbid"``
+    on the nested model — the error message is generic ("Extra inputs are
+    not permitted") with the offending field name in the error ``loc``,
+    not in ``msg``; the global 422 handler sanitizes echoed inputs so
+    secret values never leak.  Null-valued unknown keys are rejected too,
+    so stored stragglers are scrubbed by migration, never by a null patch.
+    ⚠️ BREAKING: (c) nested invalid values (e.g. enrichment-gate
+    ``threshold`` out of range, non-bool enrichment toggles) now 422 at
+    write instead of being stored and failing on read.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    config: dict[str, Any] = Field(
+    config: UpdatePlatformConfigRequest = Field(
         ...,
         description="Partial config keys to merge into the user's override.",
     )
-
-    @field_validator("config", mode="after")
-    @classmethod
-    def _validate_known_config_keys(cls, value: dict[str, Any]) -> dict[str, Any]:
-        """Reject top-level keys that are not ``PlatformConfigBase`` fields.
-
-        ⚠️ BREAKING: unknown keys were previously persisted verbatim into
-        ``users.config_override``; they now fail validation (422) —
-        null-valued unknown keys included, so stored stragglers are
-        scrubbed by migration, never by a null patch.  The message names
-        only the offending keys, never their values, which may be secrets.
-
-        Args:
-            value: The ``config`` dict from the request body.
-
-        Returns:
-            The config dict unchanged when every key is known.
-
-        Raises:
-            ValueError: Listing the sorted unknown field names.
-        """
-        unknown_keys = sorted(set(value) - set(PlatformConfigBase.model_fields))
-        if unknown_keys:
-            raise ValueError(
-                "Unknown config field(s): "
-                f"{', '.join(unknown_keys)}. "
-                "Only PlatformConfigBase fields may be patched."
-            )
-        return value
 
 
 class UserConfigResponse(BaseModel):

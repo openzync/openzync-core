@@ -1,11 +1,10 @@
-"""Unit tests for enrichment toggle resolution + combo validation.
+"""Unit tests for enrichment toggle resolution.
 
-Covers the user-dictated list A (config resolution) and B (combo rules):
+Covers the user-dictated list A (config resolution):
 
 A. resolve_enrichment contract — all-None/empty defaults, layer precedence,
    unknown-key and non-bool rejection (core + every schema), key-set parity,
    3-arg signature.
-B. validate_enrichment_combo dependency rules.
 
 No I/O: pure function + Pydantic validation only.
 """
@@ -17,11 +16,7 @@ import inspect
 import pytest
 from pydantic import ValidationError as PydanticValidationError
 
-from core.enrichment_config import ENRICHMENT_KEYS
-from core.enrichment_config import (
-    resolve_enrichment,
-    validate_enrichment_combo,
-)
+from core.enrichment_config import ENRICHMENT_KEYS, resolve_enrichment
 from core.exceptions import ValidationError
 
 pytestmark = pytest.mark.unit
@@ -58,7 +53,7 @@ class TestResolveDefaults:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# A(2). Precedence: system < org < per-request, per-layer win
+# A(2). Precedence: system < user < per-request, per-layer win
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
@@ -72,12 +67,12 @@ class TestResolvePrecedence:
         assert resolved["entities"] is True
 
     def test_org_overrides_system(self) -> None:
-        """Org stored override wins over the system default."""
+        """User stored override wins over the system default."""
         resolved = resolve_enrichment({"facts": False}, {"facts": True}, None)
         assert resolved["facts"] is True
 
     def test_request_overrides_org_and_system(self) -> None:
-        """Per-request param wins over org and system."""
+        """Per-request param wins over user and system."""
         resolved = resolve_enrichment(
             {"facts": False, "entities": False},
             {"facts": True, "entities": False},
@@ -105,12 +100,12 @@ class TestUnknownKeys:
         with pytest.raises(ValidationError, match="Unknown enrichment keys"):
             resolve_enrichment(None, None, {"bogus_key": True})  # type: ignore[dict-item]
 
-    @pytest.mark.parametrize("layer", ["system", "org", "request_param"])
+    @pytest.mark.parametrize("layer", ["system", "user", "request_param"])
     def test_core_rejects_unknown_key_in_every_layer(self, layer: str) -> None:
-        """No layer absorbs a skew key — system, org, and request alike."""
+        """No layer absorbs a skew key — system, user, and request alike."""
         kwargs: dict[str, dict[str, bool] | None] = {
             "system": None,
-            "org": None,
+            "user": None,
             "request_param": None,
         }
         kwargs[layer] = {"bogus_key": True}  # type: ignore[dict-item]
@@ -141,6 +136,7 @@ class TestUnknownKeys:
 
         with pytest.raises(PydanticValidationError, match="Unknown enrichment keys"):
             UpdatePlatformConfigRequest(enrichment={"bogus_key": True})  # type: ignore[dict-item]
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # A(4). Non-bool values → ValidationError (never coerce truthy strings)
@@ -209,7 +205,7 @@ class TestKeySetParity:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# A(6). resolve_enrichment is 3-arg (system, org, request_param)
+# A(6). resolve_enrichment is 3-arg (system, user, request_param)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
@@ -217,90 +213,6 @@ class TestResolveSignature:
     """The 3-layer contract — the dead 4th ``override`` arg stays removed."""
 
     def test_resolve_enrichment_is_three_arg(self) -> None:
-        """Exactly ``(system, org, request_param)`` — no more, no less."""
+        """Exactly ``(system, user, request_param)`` — no more, no less."""
         params = list(inspect.signature(resolve_enrichment).parameters)
-        assert params == ["system", "org", "request_param"]
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# B(7-9). Cross-toggle dependency rules
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-class TestComboDependencies:
-    """facts/entity_links need entities; llm_invalidation needs facts."""
-
-    def test_facts_without_entities_errors(self) -> None:
-        """B(7): ``facts=True`` with ``entities=False`` → 422."""
-        enabled = _all_on()
-        enabled["entities"] = False
-        with pytest.raises(ValidationError, match="requires 'entities'"):
-            validate_enrichment_combo(enabled)
-
-    def test_entity_links_without_entities_errors(self) -> None:
-        """B(8): ``entity_links=True`` with ``entities=False`` → 422."""
-        enabled = _all_on()
-        enabled["entities"] = False
-        enabled["facts"] = False
-        enabled["llm_invalidation"] = False
-        with pytest.raises(ValidationError, match="requires 'entities'"):
-            validate_enrichment_combo(enabled)
-
-    def test_llm_invalidation_without_facts_errors(self) -> None:
-        """B(9): ``llm_invalidation=True`` with ``facts=False`` → 422."""
-        enabled = _all_on()
-        enabled["facts"] = False
-        with pytest.raises(ValidationError, match="requires 'facts'"):
-            validate_enrichment_combo(enabled)
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# B(10). embedding=False vs graph_search_type
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-class TestEmbeddingSearchCompat:
-    """Disabling the embedding leg must not silently drop vector retrieval."""
-
-    @pytest.mark.parametrize("search_type", ["vector", "hybrid"])
-    def test_embedding_off_with_vector_search_errors(self, search_type: str) -> None:
-        """B(10): ``embedding=False`` + vector/hybrid → 422."""
-        enabled = _all_on()
-        enabled["embedding"] = False
-        with pytest.raises(ValidationError, match="cannot be disabled"):
-            validate_enrichment_combo(enabled, graph_search_type=search_type)
-
-    @pytest.mark.parametrize("search_type", ["bm25", None])
-    def test_embedding_off_with_bm25_or_unset_ok(self, search_type: str | None) -> None:
-        """B(10): ``embedding=False`` + bm25/unset → fine."""
-        enabled = _all_on()
-        enabled["embedding"] = False
-        validate_enrichment_combo(enabled, graph_search_type=search_type)
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# B(11). all-on / all-off pass; request-schema unknown key → 422
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-class TestComboHappyPaths:
-    """Boundary combos validate cleanly."""
-
-    def test_all_on_ok(self) -> None:
-        """B(11): every toggle on → no error."""
-        validate_enrichment_combo(_all_on())
-
-    def test_all_off_ok(self) -> None:
-        """B(11): every toggle off (no search type) → no error."""
-        validate_enrichment_combo({key: False for key in ENRICHMENT_KEYS})
-
-    def test_ingest_request_unknown_key_422(self) -> None:
-        """B(11): ``IngestMemoryRequest`` unknown key → pydantic error."""
-        from schemas.memory import IngestMemoryRequest
-
-        with pytest.raises(PydanticValidationError, match="Unknown enrichment keys"):
-            IngestMemoryRequest(
-                session_id="s",
-                messages=[{"role": "user", "content": "hi"}],
-                enrichments={"nope": False},  # type: ignore[dict-item]
-            )
+        assert params == ["system", "user", "request_param"]

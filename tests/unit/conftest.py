@@ -22,7 +22,6 @@ import os
 import pytest
 
 import core.config as _cfg
-
 from core.config import Settings
 
 
@@ -30,23 +29,22 @@ from core.config import Settings
 def _mock_enrichment_config(request: pytest.FixtureRequest) -> object:
     """Stub enrichment resolvers for ingest-path unit tests only.
 
-    ``IngestMixin._resolve_enrichments`` does fresh lazy
-    ``from core.{system_config,platform_config} import get_*_config`` per call,
-    so patching the source-module attributes covers every ingest test
+    ``IngestMixin.ingest`` Step 0b does fresh lazy
+    ``from core.platform_config import get_platform_config`` per call,
+    so patching the source-module attribute covers every ingest test
     without touching ``mock_db`` (which must stay a plain repo-level seam).
-    Defaults are all-ON (``SystemConfigResponse()`` /
-    ``PlatformConfigBase()``) — the production default for a fresh platform.
+    Defaults are all-ON (``PlatformConfigBase()``) — the production
+    default for a fresh platform.
 
     Scoped to the four ingest-path modules: a global patch would shadow
     the real resolvers for suites that test them directly
-    (``core/test_org_config.py`` and ``core/test_system_config.py`` call
-    the real ``update_*`` → ``get_*`` round-trip; prompt/worker suites
-    assert on real resolver-driven behaviour).
+    (``core/test_org_config.py`` calls the real ``update_*`` →
+    ``get_*`` round-trip; prompt/worker suites assert on real
+    resolver-driven behaviour).
     """
     from unittest.mock import AsyncMock, patch
 
     from schemas.platform_config import PlatformConfigBase
-    from schemas.system_config import SystemConfigResponse
 
     module = getattr(request.node, "module", None)
     name = getattr(module, "__name__", "") or ""
@@ -61,10 +59,6 @@ def _mock_enrichment_config(request: pytest.FixtureRequest) -> object:
         return
 
     with (
-        patch(
-            "core.system_config.get_system_config",
-            new=AsyncMock(return_value=SystemConfigResponse()),
-        ),
         patch(
             "core.platform_config.get_platform_config",
             new=AsyncMock(return_value=PlatformConfigBase()),
@@ -100,7 +94,7 @@ def _init_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         ENVIRONMENT="test",
         S3_ENDPOINT_URL="http://minio:9000",
         S3_ACCESS_KEY_ID="test-key",
-        S3_SECRET_ACCESS_KEY="test-secret",
+        S3_SECRET_ACCESS_KEY="test-secret",  # noqa: S106 — dummy test credential
         FALKORDB_URL="redis://localhost:6379",
     )
     _cfg._settings = settings  # type: ignore[attr-defined] — singleton seam, no set_settings in prod

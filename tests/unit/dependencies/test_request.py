@@ -104,12 +104,12 @@ class TestGetProjectId:
             await get_project_id(request)
 
     @pytest.mark.asyncio
-    async def test_raises_value_error_on_invalid_uuid(self) -> None:
-        """project_id is not a valid UUID → raises ValueError from UUID()."""
+    async def test_raises_validation_error_on_invalid_uuid(self) -> None:
+        """project_id is not a valid UUID → raises ValidationError."""
         from dependencies.request import get_project_id
 
         request = MagicMock(spec=Request)
         request.path_params = {"project_id": "not-a-uuid"}
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValidationError, match="Project ID must be a valid UUID"):
             await get_project_id(request)
