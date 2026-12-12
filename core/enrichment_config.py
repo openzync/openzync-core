@@ -1,4 +1,4 @@
-"""Per-episode enrichment configurability — 3-layer resolution + validation.
+"""Per-episode enrichment configurability — 3-layer resolution + input validation.
 
 Layering (lowest → highest precedence)::
 
@@ -32,8 +32,6 @@ __all__ = [
     "GATE_DEFAULT_THRESHOLD",
     "all_enabled",
     "resolve_enrichment",
-    "resolve_enrichment_gate",
-    "validate_enrichment_combo",
 ]
 """Re-exported from :mod:`core.enrichment_bits` (canonical home) so
 existing ``core.enrichment_config`` import paths keep working."""
@@ -67,25 +65,25 @@ def _as_dict(layer: EnrichmentMap | Any | None) -> EnrichmentMap | None:
 
 def resolve_enrichment(
     system: EnrichmentMap | Any | None = None,
-    org: EnrichmentMap | Any | None = None,
+    user: EnrichmentMap | Any | None = None,
     request_param: EnrichmentMap | Any | None = None,
 ) -> EnrichmentMap:
     """Merge enrichment layers, lowest → highest precedence.
 
-    Precedence: *system* < *org* < *request_param*.  Any key
+    Precedence: *system* < *user* < *request_param*.  Any key
     absent from every layer defaults to ``True``.  Unknown keys raise —
     they indicate a client/schema version skew that must not be absorbed.
 
     .. note:: A previous 4-layer signature carried a dead ``override``
        parameter that no caller ever set (always ``None``).  It was
        removed — the documented contract is 3 layers: the per-user
-       override IS the ``org`` layer (both read the same
+       override IS the ``user`` layer (both read the same
        ``users.config_override`` row).  ``BREAKING:`` positional callers
        passing four args must drop the third.
 
     Args:
         system: System root default enrichment dict (or config object).
-        org: Platform/user stored override (or config object).
+        user: Platform/user stored override (or config object).
         request_param: Per-ingest request param (highest precedence).
 
     Returns:
@@ -98,7 +96,7 @@ def resolve_enrichment(
             silently enable a toggle the caller tried to disable).
     """
     resolved: EnrichmentMap = dict(_ALL_ON)
-    for layer in (system, org, request_param):
+    for layer in (system, user, request_param):
         raw = _as_dict(layer)
         if not raw:
             continue
@@ -118,52 +116,6 @@ def resolve_enrichment(
     return resolved
 
 
-def validate_enrichment_combo(
-    enabled: EnrichmentMap,
-    graph_search_type: str | None = None,
-) -> None:
-    """Enforce cross-toggle dependencies; raises ``ValidationError`` (→ 422).
-
-    Rules:
-    - ``facts`` requires ``entities``.
-    - ``entity_links`` requires ``entities``.
-    - ``llm_invalidation`` requires ``facts``.
-    - ``embedding=False`` is incompatible with ``graph_search_type`` in
-      ``{"vector", "hybrid"}`` (retrieval would silently lose its vector leg).
-
-    Args:
-        enabled: Complete enrichment dict from :func:`resolve_enrichment`.
-        graph_search_type: Effective graph search type (org or system).
-
-    Raises:
-        ValidationError: On any violated dependency.
-    """
-    unknown = set(enabled) - set(ENRICHMENT_KEYS)
-    if unknown:
-        raise ValidationError(
-            f"Unknown enrichment keys: {sorted(unknown)}. "
-            f"Expected a subset of: {ENRICHMENT_KEYS}."
-        )
-    if enabled.get("facts") and not enabled.get("entities"):
-        raise ValidationError("enrichment 'facts' requires 'entities' to be enabled.")
-    if enabled.get("entity_links") and not enabled.get("entities"):
-        raise ValidationError(
-            "enrichment 'entity_links' requires 'entities' to be enabled."
-        )
-    if enabled.get("llm_invalidation") and not enabled.get("facts"):
-        raise ValidationError(
-            "enrichment 'llm_invalidation' requires 'facts' to be enabled."
-        )
-    if not enabled.get("embedding", True) and (graph_search_type or "").lower() in {
-        "vector",
-        "hybrid",
-    }:
-        raise ValidationError(
-            f"enrichment 'embedding' cannot be disabled when graph_search_type "
-            f"is {graph_search_type!r} — retrieval would lose its vector leg."
-        )
-
-
 GATE_DEFAULT_THRESHOLD: float = 0.5
 """Minimum should_enrich score to run the LLM; below it the episode skips."""
 
@@ -175,102 +127,17 @@ class EnrichmentGateConfig(TypedDict):
     """Effective enrichment gate (JSON-serializable ARQ payload).
 
     Runtime resolved config, distinct from stored Platform overrides schema
-    (``EnrichmentGatePlatformConfig``)."""
+    (``EnrichmentGatePlatformConfig``).
+    """
 
     enabled: bool
     threshold: float
     model: str
 
 
-def _as_org_gate_block(org: Any | None) -> dict[str, Any]:
-    """Unwrap the user gate to a plain ``{"enabled", "threshold"}`` dict.
-
-    Accepts ``None``, a legacy bool, a raw gate dict, the nested gate
-    object (``enabled`` / ``threshold`` attributes), or any object
-    carrying an ``enrichment_gate`` attribute (``PlatformConfigBase``).  A
-    ``model`` subkey is stripped here — the model is fixed to
-    GATE_DEFAULT_MODEL, never parsed from config.  A dict carrying an
-    ``enrichment_gate`` key is unwrapped one level (full stored config).
-    """
-    if org is None:
-        return {}
-    if isinstance(org, bool):
-        return {"enabled": org}
-    if isinstance(org, dict):
-        if "enrichment_gate" in org:
-            return _as_org_gate_block(org["enrichment_gate"])
-        return dict(org)
-    nested = getattr(org, "enrichment_gate", None)
-    if nested is None:
-        nested = org if hasattr(org, "enabled") else None
-    if nested is None:
-        return {}
-    if isinstance(nested, bool):
-        return {"enabled": nested}
-    if isinstance(nested, dict):
-        return dict(nested)
-    return {
-        key: getattr(nested, key)
-        for key in ("enabled", "threshold")
-        if hasattr(nested, key)
-    }
-
-
-def resolve_enrichment_gate(
-    org: Any | None = None,
-) -> EnrichmentGateConfig:
-    """Resolve the effective enrichment gate (org-only).
-
-    The gate is ON only when the org block enables it.  Threshold comes
-    from the org block alone — absent layers fall back to the documented
-    gate defaults (disabled, ``0.5``).  The model is always
-    GATE_DEFAULT_MODEL (fixed, not configurable).
-
-    Args:
-        org: Org gate block, ``PlatformConfigBase``, raw dict, or legacy bool.
-
-    Returns:
-        The effective ``{"enabled", "threshold", "model"}`` gate config
-        (``model`` is always the platform default).
-
-    Raises:
-        ValidationError: On non-boolean ``enabled`` or a non-numeric
-            or out-of-range threshold.
-    """
-    block = _as_org_gate_block(org)
-    block.pop("model", None)
-    unknown = set(block) - {"enabled", "threshold"}
-    if unknown:
-        raise ValidationError(
-            f"Unknown enrichment_gate keys: {sorted(unknown)}. "
-            f"Expected a subset of: ['enabled', 'threshold']."
-        )
-    enabled = block.get("enabled", False)
-    if not isinstance(enabled, bool):
-        raise ValidationError(
-            f"Enrichment gate 'enabled' must be a boolean, "
-            f"got {type(enabled).__name__}."
-        )
-    threshold = block.get("threshold", GATE_DEFAULT_THRESHOLD)
-    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
-        raise ValidationError(
-            f"Enrichment gate 'threshold' must be a number in [0, 1], "
-            f"got {type(threshold).__name__}."
-        )
-    threshold = float(threshold)
-    if not 0.0 <= threshold <= 1.0:
-        raise ValidationError(
-            f"Enrichment gate 'threshold' must be in [0, 1], got {threshold}."
-        )
-    return {
-        "enabled": enabled,
-        "threshold": threshold,
-        "model": GATE_DEFAULT_MODEL,
-    }
-
-
 def _assert_schema_key_parity() -> None:
     """Fail import when a ``schemas/`` toggle-key copy drifts from canonical.
+
     keeps a local ``ENRICHMENT_KEYS`` copy.  This check (run once at
     import time) makes drift loud instead of silent: a renamed/added key
     in one layer would otherwise 422-or-ignore across layers.

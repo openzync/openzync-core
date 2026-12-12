@@ -95,18 +95,17 @@ async def get_system_config(
     Raises:
         RuntimeError: If *db* is ``None`` on a cache miss.
     """
-    # Normalize once: skip_cache means "no cache client" for both the
-    # read gate below and the write-back gate after the DB read.
-    if skip_cache:
-        redis = None
+    # Resolve the cache client once: skip_cache means "no cache client"
+    # for both the read gate below and the write-back gate after the DB read.
+    effective_redis = None if skip_cache else redis
 
     # 1. Try cache
     # Stale-cache safety: extra="ignore" drops removed keys from cached
     # JSON instead of raising.  TTL self-heals; writers delete the key
     # outright on update.
-    if redis is not None:
+    if effective_redis is not None:
         try:
-            cached = await redis.get(CACHE_KEY)
+            cached = await effective_redis.get(CACHE_KEY)
             if cached:
                 return SystemConfigResponse.model_validate_json(cached)
         except Exception:
@@ -127,9 +126,9 @@ async def get_system_config(
     )
 
     # 3. Write to cache (best-effort)
-    if redis is not None:
+    if effective_redis is not None:
         try:
-            await redis.setex(
+            await effective_redis.setex(
                 CACHE_KEY,
                 SYSTEM_CONFIG_CACHE_TTL,
                 config.model_dump_json(),

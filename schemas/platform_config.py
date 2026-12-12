@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
 if TYPE_CHECKING:  # pragma: no cover — typing only, avoids a core import
     from core.llm import LLMConfig
@@ -138,6 +138,10 @@ def _coerce_enrichment_gate(v: Any) -> Any:
     return v
 
 
+# ⚠️ BREAKING: gate validation moved here from
+# ``core.enrichment_config.resolve_enrichment_gate`` (deleted) — strict
+# types and ``extra="forbid"`` now 422 at the schema boundary instead of
+# raising at ingest time.
 class EnrichmentGatePlatformConfig(BaseModel):
     """Per-user enrichment gate (non-secret tunables only).
 
@@ -145,17 +149,50 @@ class EnrichmentGatePlatformConfig(BaseModel):
     model is fixed to the platform default — a ``model`` subkey is
     stripped, never honored.  This endpoint serves unauthenticated
     defaults, so nothing secret belongs here.
+
+    Strict validation (formerly ``resolve_enrichment_gate``, now deleted):
+    ``enabled`` must be a real ``bool`` and ``threshold`` a real
+    ``int``/``float`` in ``[0, 1]`` (``int`` coerces to ``float``; ``bool``
+    never — ``True`` is not a threshold).  Unknown keys are rejected
+    (``extra="forbid"``); the legacy ``model`` subkey still passes only
+    because the parent validators (``_coerce_enrichment_gate`` on
+    ``PlatformConfigBase`` / ``UpdatePlatformConfigRequest``) strip it
+    from dicts before nested validation — constructing this model
+    directly with ``model=`` now 422s.
+
+    ⚠️ BREAKING: lax-coerced inputs (``"yes"``, ``1``, ``"0.8"``, a
+    ``bool`` threshold) that previously parsed now 422.  Stored configs
+    carrying unknown gate subkeys now fail read-parse until the gate is
+    reset via ``PATCH /v1/me/config {"enrichment_gate": null}`` and
+    re-added.
     """
 
-    model_config = {"extra": "ignore"}  # strip legacy ``model`` subkey
+    model_config = {"extra": "forbid"}
 
-    enabled: bool = False
+    enabled: StrictBool = False
     threshold: float = Field(
         default=0.5,
         ge=0.0,
         le=1.0,
         description="Minimum should_enrich score to run the LLM.",
     )
+
+    @field_validator("threshold", mode="before")
+    @classmethod
+    def _validate_threshold_type(cls, v: Any) -> Any:
+        """Reject ``bool`` / non-numeric thresholds before coercion (→ 422).
+
+        Mirrors the deleted core gate resolver exactly: ``bool`` is
+        rejected even though it subclasses ``int``; strings/``None``
+        never coerce.  ``int`` passes here and pydantic converts it to
+        ``float`` (JSON ``1`` must pass — hence no ``StrictFloat``).
+        """
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(
+                f"Enrichment gate 'threshold' must be a number in [0, 1], "
+                f"got {type(v).__name__}."
+            )
+        return v
 
 
 class PromptCachingPlatformConfig(BaseModel):
@@ -257,9 +294,7 @@ class PlatformConfigBase(BaseModel):
         default=None,
         description="Per-episode enrichment toggles (entities, embedding, "
         "facts, entity_links, classification, structured, observations, "
-        "blob_text, llm_invalidation). Unset keys default to True. "
-        "Validated on ingest: facts/entity_links require entities, "
-        "llm_invalidation requires facts.",
+        "blob_text, llm_invalidation). Unset keys default to True.",
     )
     enrichment_gate: EnrichmentGatePlatformConfig | None = Field(
         default=None,
@@ -495,9 +530,7 @@ class UpdatePlatformConfigRequest(BaseModel):
         "facts, entity_links, classification, structured, observations, "
         "blob_text, llm_invalidation). Unset keys default to True. "
         "Set a toggle to null to reset it (removes the stored override, "
-        "restoring the default True). "
-        "Validated on ingest: facts/entity_links require entities, "
-        "llm_invalidation requires facts.",
+        "restoring the default True).",
     )
     enrichment_gate: EnrichmentGatePlatformConfig | None = Field(
         default=None,

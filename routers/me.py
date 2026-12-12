@@ -89,7 +89,9 @@ async def update_my_config(
     Returns:
         The updated override and the merged effective config.
     """
-    override = await service.update_override(UUID(user_id), payload.config)
+    override = await service.update_override(
+        UUID(user_id), payload.config.model_dump(exclude_unset=True)
+    )
     effective = await service.get_effective_config(UUID(user_id))
     return UserConfigResponse(
         override=override,

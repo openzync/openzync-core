@@ -159,28 +159,6 @@ async def ingest_messages(
     # joint-invalid requests surface the payload 422 first.
     await validate_upload_batch(blobs)
 
-    # Validate blob reference integrity
-    referenced_ids: set[int] = set()
-    for msg in payload.messages:
-        for bm in msg.blobs:
-            referenced_ids.add(bm.blob_id)
-
-    if blobs:
-        # Every referenced blob must have a corresponding uploaded file
-        max_allowed = len(blobs) - 1
-        if any(bid > max_allowed for bid in referenced_ids):
-            raise DomainValidationError(
-                f"blob_id out of range: max is {max_allowed} "
-                f"but referenced IDs include {referenced_ids}",
-            )
-
-        # Every uploaded file must be referenced by at least one message
-        for i, _ in enumerate(blobs):
-            if i not in referenced_ids:
-                raise DomainValidationError(
-                    f"Uploaded file blob_{i} is not referenced by any message",
-                )
-
     # Canonical body hash — only needed when an Idempotency-Key is present.
     # The RAW form string is hashed, not the validated model: Pydantic
     # applies defaults, so two equivalent-but-differently-shaped bodies

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -20,20 +21,18 @@ if TYPE_CHECKING:
     from fastapi import UploadFile
 
     from models.session import Session
-    from models.user import User
 
 logger = logging.getLogger(__name__)
 
 
 class IngestMixin:
-    """Ingest orchestration plus session/user resolution."""
+    """Ingest orchestration plus session resolution."""
 
     _db: Any
     _redis: Any
     _webhook_service: Any
     _idem: Any
     _session_repo: Any
-    _user_repo: Any
     _project_repo: Any
 
     async def ingest(
@@ -52,9 +51,9 @@ class IngestMixin:
 
         Flow:
         1. Reject archived/missing projects (404, before any state).
-        2. Resolve + validate the effective enrichment toggles
+        2. Resolve the effective enrichment toggles
            (org < per-ingest param, all-ON by default) — 422
-           on unknown keys or violated dependencies, before any state.
+           on unknown keys or non-boolean values, before any state.
         3. Idempotency check (Redis) — replay or 409 on key reuse.
         4. Resolve the session (never auto-created).
         5. Atomically claim the batch (Redis Lua + ``ingest_dedup``
@@ -94,9 +93,28 @@ class IngestMixin:
             NotFoundError: Project missing/archived, or session unknown.
             PIIUnavailableError: PII policy fetch/redaction failed (503).
             ExternalServiceError: Blob storage config unreadable (502).
-            ValidationError: Unknown enrichment keys or violated
-                toggle dependencies (422).
+            ValidationError: Unknown enrichment keys, non-boolean
+                toggle values, or blob reference integrity failures
+                (out-of-range ``blob_id`` / unreferenced upload) (422).
         """
+        # Blob reference integrity — pure pre-state validation at the single
+        # entry point, before any project/DB/Redis state is touched.
+        uploaded = uploaded_blobs or []
+        referenced_ids: set[int] = set()
+        for msg in messages:
+            for meta in msg.blobs:
+                if meta.blob_id >= len(uploaded):
+                    raise ValidationError(
+                        f"blob_id {meta.blob_id} out of range: "
+                        f"only {len(uploaded)} files uploaded"
+                    )
+                referenced_ids.add(meta.blob_id)
+        for i in range(len(uploaded)):
+            if i not in referenced_ids:
+                raise ValidationError(
+                    f"Uploaded file blob_{i} is not referenced by any message"
+                )
+
         # ── Step 0: Block ingests to archived projects ───────────────────
         project = await self._project_repo.get_by_id(user_id, project_id)
         if project is None:
@@ -105,28 +123,31 @@ class IngestMixin:
                 detail={"project_id": str(project_id)},
             )
 
-        # ── Step 0b: Resolve + validate enrichment toggles ──────────────
+        # ── Step 0b: Resolve enrichment toggles ─────────────────────────
         # No system layer at ingest: org stored override < per-ingest param,
-        # unset keys all-ON. Dependency violations 422 before any state
-        # (never claims/inserts/enqueues); one platform-config read shared
-        # by toggles + gate.
+        # unset keys all-ON. Unknown keys/non-bool toggles 422 before any
+        # state (never claims/inserts/enqueues); one platform-config read
+        # shared by toggles + gate.
         from core.platform_config import get_platform_config
 
-        org_cfg = await get_platform_config(user_id, redis=self._redis, db=self._db)
+        user_cfg = await get_platform_config(user_id, redis=self._redis, db=self._db)
 
         from core.enrichment_config import (
+            GATE_DEFAULT_MODEL,
+            GATE_DEFAULT_THRESHOLD,
+            EnrichmentGateConfig,
             resolve_enrichment,
-            resolve_enrichment_gate,
-            validate_enrichment_combo,
         )
 
         effective_enrichments = resolve_enrichment(
-            None, org_cfg.enrichment, enrichments
+            None, user_cfg.enrichment, enrichments
         )
-        validate_enrichment_combo(
-            effective_enrichments, graph_search_type=org_cfg.graph_search_type
-        )
-        enrichment_gate = dict(resolve_enrichment_gate(org_cfg))
+        gate = user_cfg.enrichment_gate
+        enrichment_gate: EnrichmentGateConfig = {
+            "enabled": gate.enabled if gate is not None else False,
+            "threshold": gate.threshold if gate is not None else GATE_DEFAULT_THRESHOLD,
+            "model": GATE_DEFAULT_MODEL,
+        }
 
         # ── Steps 1–2: Idempotency check + session resolve ───────────────
         if idempotency_key is not None:
@@ -194,13 +215,6 @@ class IngestMixin:
                     uploaded_blobs=uploaded_blobs,
                 )
                 uploaded_keys = [b.storage_key for b in blob_records if b.storage_key]
-            elif any(msg.blobs for msg in messages):
-                # Fail loud — the router only validates blob_ids when files
-                # are present, so metadata-without-files would otherwise
-                # ingest as text-only and silently drop attachments.
-                raise ValidationError(
-                    "messages reference blobs but no files were uploaded"
-                )
 
             # ── Commit so workers see episodes + blobs before tasks ──────
             # The error-handling block ends HERE. Everything below runs
@@ -231,28 +245,6 @@ class IngestMixin:
             body_hash=body_hash,
             enrichments=effective_enrichments,
             enrichment_gate=enrichment_gate,
-        )
-
-    async def _resolve_user(
-        self,
-        user_id: UUID,
-        external_id: str,
-    ) -> User:
-        """Resolve a user by external_id, creating one if it does not exist.
-
-        Thread-safe via the ``(user_id, external_id)`` unique
-        constraint — concurrent creates are handled with an IntegrityError
-        retry in the repository layer.
-
-        Args:
-            user_id: The user UUID.
-            external_id: The caller-defined user identifier.
-
-        Returns:
-            A ``User`` ORM instance (existing or newly created).
-        """
-        return await self._user_repo.create_or_get_by_external_id(
-            external_id=external_id,
         )
 
     async def _resolve_session(
@@ -288,14 +280,10 @@ class IngestMixin:
             # Fallback: try resolving as a raw UUID — the caller may
             # have passed the session's internal UUID rather than its
             # user-facing external_id.
-            try:
-                parsed = UUID(session_external_id)
-            except ValueError:
-                parsed = None
-            if parsed is not None:
+            with suppress(ValueError):
                 session = await self._session_repo.get_by_uuid(
                     user_id=user_id,
-                    session_id=parsed,
+                    session_id=UUID(session_external_id),
                     project_id=project_id,
                 )
         if session is None:

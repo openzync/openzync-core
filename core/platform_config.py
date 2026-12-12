@@ -145,15 +145,14 @@ async def get_platform_config(
         RuntimeError: If *db* is ``None`` on a cache miss.
     """
     cache_key = f"{CACHE_KEY_PREFIX}:{user_id}"
-    # Normalize once: skip_cache means "no cache client" for both the
-    # read gate below and the write-back gate after the DB read.
-    if skip_cache:
-        redis = None
+    # Resolve the cache client once: skip_cache means "no cache client"
+    # for both the read gate below and the write-back gate after the DB read.
+    effective_redis = None if skip_cache else redis
 
     # 1. Try cache
-    if redis is not None:
+    if effective_redis is not None:
         try:
-            cached = await redis.get(cache_key)
+            cached = await effective_redis.get(cache_key)
             if cached:
                 try:
                     return PlatformConfigBase.model_validate_json(cached)
@@ -168,7 +167,7 @@ async def get_platform_config(
                         },
                     )
                     try:
-                        await redis.delete(cache_key)
+                        await effective_redis.delete(cache_key)
                     except Exception:
                         logger.error(
                             "platform_config.cache_invalidation_failed",
@@ -198,9 +197,9 @@ async def get_platform_config(
     platform_config = _with_graph_default(dict(raw))
 
     # 3. Write to cache (best-effort)
-    if redis is not None:
+    if effective_redis is not None:
         try:
-            await redis.setex(
+            await effective_redis.setex(
                 cache_key, PLATFORM_CONFIG_CACHE_TTL, platform_config.model_dump_json()
             )
         except Exception:
