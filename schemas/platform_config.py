@@ -23,12 +23,14 @@ logger = logging.getLogger(__name__)
 LlmBackend = Literal["ollama", "openai", "openai_like", "azure", "anthropic"]
 GraphBackendLiteral = Literal["falkordb", "surrealdb"]
 GraphSearchType = Literal["hybrid", "bm25", "vector"]
+RerankerBackend = Literal["sentence_transformers"]
 
 # ⚠️ BREAKING: ``EmbeddingBackend`` was removed. Embeddings are produced by a
 # single local ONNX model (``core.embeddings``) with no provider routing, so
 # there is nothing left for a Literal to constrain.
 
-# System-managed field sets removed — graph connection details live only in .env with no per-user override.
+# System-managed field sets removed — graph connection details live only in .env
+# with no per-user override.
 
 #: Allowed per-episode enrichment toggle keys. Local copy — schemas must
 #: never import from ``core/`` (canonical home is
@@ -315,13 +317,18 @@ class PlatformConfigBase(BaseModel):
     )
 
     # ── Re-ranker (RET-05) ────────────────────────────────────────────────
-    reranker_backend: str | None = Field(
+    # ⚠️ BREAKING: the former remote-API reranker backend (and its API-key
+    # field) was removed — ``reranker_backend`` accepts only
+    # ``"sentence_transformers"`` (or null to disable). Stored configs are
+    # scrubbed by migration 0096.
+    reranker_backend: RerankerBackend | None = Field(
         default=None,
-        description="Re-ranker backend (sentence_transformers, cohere, or null to disable).",
+        description="Re-ranker backend (sentence_transformers, or null to disable).",
     )
     reranker_model: str | None = Field(
         default=None,
-        description="Model name for the re-ranker (e.g. cross-encoder/ms-marco-MiniLM-L-6-v2 or rerank-english-v3.0).",
+        description="Model name for the re-ranker "
+        "(e.g. cross-encoder/ms-marco-MiniLM-L-6-v2).",
     )
     reranker_top_k: int | None = Field(
         default=None,
@@ -334,10 +341,6 @@ class PlatformConfigBase(BaseModel):
         ge=1,
         le=100,
         description="Number of results to return after re-ranking (default 10).",
-    )
-    cohere_api_key: str | None = Field(
-        default=None,
-        description="Cohere API key for the Cohere Rerank backend.",
     )
 
     # ⚠️ BREAKING: per-user blob storage was removed — one global backend
@@ -371,9 +374,7 @@ class PlatformConfigBase(BaseModel):
 
     @field_validator("enrichment", mode="before")
     @classmethod
-    def _validate_enrichment(
-        cls, v: dict[str, bool] | None
-    ) -> dict[str, bool] | None:
+    def _validate_enrichment(cls, v: dict[str, bool] | None) -> dict[str, bool] | None:
         """Reject unknown toggle keys and non-boolean values (→ 422)."""
         _validate_enrichment_values(v)
         return _validate_enrichment_keys(v)
@@ -425,13 +426,14 @@ class PlatformConfigBase(BaseModel):
         Raises:
             LLMConfigurationError: If ``llm_backend`` is unset.
         """
-        from core.exceptions import LLMConfigurationError  # noqa: PLC0415 — lazy, schemas must not import core at module level
+        from core.exceptions import (
+            LLMConfigurationError,  # noqa: PLC0415 — lazy, schemas must not import core at module level
+        )
         from core.llm import LLMConfig, LLMProvider  # noqa: PLC0415 — lazy, same reason
 
         if self.llm_backend is None:
             raise LLMConfigurationError(
-                "No LLM backend configured.  Set llm_backend via "
-                "PATCH /v1/me/config."
+                "No LLM backend configured.  Set llm_backend via PATCH /v1/me/config."
             )
         return LLMConfig(
             provider=LLMProvider(self.llm_backend),
@@ -521,11 +523,12 @@ class UpdatePlatformConfigRequest(BaseModel):
 
     context_cache_ttl: int | None = Field(default=None, ge=1)
     audit_log_response_body: bool | None = None
-    reranker_backend: str | None = None
+    # ⚠️ BREAKING: former remote-API reranker backend / API-key field
+    # removed — see the note on ``PlatformConfigBase``.
+    reranker_backend: RerankerBackend | None = None
     reranker_model: str | None = None
     reranker_top_k: int | None = Field(default=None, ge=10, le=200)
     reranker_top_n: int | None = Field(default=None, ge=1, le=100)
-    cohere_api_key: str | None = None
     # ⚠️ BREAKING: blob_storage_backend / s3_* / max_blob_size_mb /
     # image_extraction removed — see the note on ``PlatformConfigBase``.
     pii_mode: str | None = Field(

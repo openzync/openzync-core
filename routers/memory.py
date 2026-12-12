@@ -102,7 +102,10 @@ def _measure_spooled_size(upload: UploadFile) -> int:
         401: {"description": "Missing or invalid authentication."},
         403: {"description": "Not a member of this project."},
         413: {"description": "Upload exceeds message, file, count, or total caps."},
-        422: {"description": "Validation error (e.g., empty messages list, invalid blob refs)."},
+        422: {
+            "description": "Validation error (e.g., empty messages list, "
+            "invalid blob refs)."
+        },
     },
 )
 @audit_action("memory.ingest", "episode", "Messages ingested")
@@ -110,7 +113,11 @@ async def ingest_messages(
     request: Request,
     response: Response,
     data: str = Form(..., description="JSON payload: IngestMemoryRequest"),
-    blobs: list[UploadFile] = File(default=[], description="Binary file attachments; send every file part under the field name 'blobs'"),
+    blobs: list[UploadFile] = File(
+        default=[],
+        description="Binary file attachments; send every file part "
+        "under the field name 'blobs'",
+    ),
     service: MemoryService = Depends(get_memory_service),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:write")),
@@ -135,7 +142,9 @@ async def ingest_messages(
         Content-Disposition: form-data; name="data"
         Content-Type: application/json
 
-        {"session_id": "abc", "messages": [{"role": "user", "content": "See attached", "blobs": [{"blob_id": 0, "mime_type": "image/png", "file_name": "shot.png"}]}]}
+        {"session_id": "abc", "messages": [{"role": "user",
+            "content": "See attached", "blobs": [{"blob_id": 0,
+            "mime_type": "image/png", "file_name": "shot.png"}]}]}
         --boundary
         Content-Disposition: form-data; name="blobs"; filename="shot.png"
         Content-Type: image/png
@@ -198,11 +207,15 @@ async def ingest_messages(
     except ValidationError as exc:
         # ctx["error"] holds the raw ValueError instance (not JSON
         # serializable) — str() it or the RFC 7807 renderer 500s on this 422.
+        # Strip "input" before it reaches detail: validation errors must
+        # never echo the rejected payload back (it may hold secrets) —
+        # same no-input-echo rule as core.exceptions' 422 handler.
         errors = exc.errors()
         for error in errors:
             ctx = error.get("ctx")
             if ctx and isinstance(ctx.get("error"), Exception):
                 ctx["error"] = str(ctx["error"])
+        errors = [{k: v for k, v in error.items() if k != "input"} for error in errors]
         raise DomainValidationError(
             "Invalid request payload",
             detail={"errors": errors},
@@ -274,7 +287,7 @@ async def ingest_messages(
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete all project memory",
     description="Soft-delete all episodes and facts for a project. Requires "
-    "a JSON body ``{\"confirm\": \"<project_id>\"}`` matching the path "
+    'a JSON body ``{"confirm": "<project_id>"}`` matching the path '
     "project — any other value is rejected with 422. This is "
     "the data wipe operation — all sessions are preserved, but all message "
     "history and extracted facts are invalidated.",
@@ -311,13 +324,16 @@ async def delete_project_memory(
     # rolls back the wipe in get_db teardown after 204 headers flush.
     user_id = UUID(request.state.user_id)
     project_id = UUID(request.path_params["project_id"])
-    episodes_deleted, facts_deleted, blobs_deleted, failed = (
-        await service.delete_project_memory(
-            user_id=user_id,
-            project_id=project_id,
-            confirm=body.confirm,
-            actor_id=UUID(actor),
-        )
+    (
+        episodes_deleted,
+        facts_deleted,
+        blobs_deleted,
+        failed,
+    ) = await service.delete_project_memory(
+        user_id=user_id,
+        project_id=project_id,
+        confirm=body.confirm,
+        actor_id=UUID(actor),
     )
     if failed:
         # Degraded, not fatal: rows are committed, leftovers stay

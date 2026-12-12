@@ -4,7 +4,6 @@ Tests cover all classes in ``packages/reranker/``:
 
 - ``CrossEncoderReranker`` (abstract interface contract)
 - ``SentenceTransformersReranker`` (local model wrapper)
-- ``CohereReranker`` (remote Cohere API wrapper)
 - ``RerankerFactory`` (config-driven construction)
 
 No real model loading or external API calls — all mocking via
@@ -14,6 +13,7 @@ No real model loading or external API calls — all mocking via
 from __future__ import annotations
 
 import builtins
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,15 +21,29 @@ import pytest
 
 pytest.importorskip("numpy", reason="reranker tests require numpy")
 import numpy as np
+from pydantic import ValidationError
 
+import packages.reranker.factory as reranker_factory
 from packages.reranker import (
-    CohereReranker,
     CrossEncoderReranker,
     RerankerFactory,
     SentenceTransformersReranker,
 )
 from packages.reranker.sentence_transformers import _MODEL_CACHE, _MODEL_LOCKS
 from schemas.platform_config import PlatformConfigBase
+
+
+@pytest.fixture(autouse=True)
+def _reset_factory_probe():
+    """Reset the factory's sentence-transformers import probe per test.
+
+    The probe is a process-global cached ``True``/``False``; without this
+    reset, an import-error test poisons later factory tests (order-dependent).
+    """
+    reranker_factory._SENTENCE_TRANSFORMERS_AVAILABLE = None
+    yield
+    reranker_factory._SENTENCE_TRANSFORMERS_AVAILABLE = None
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Shared test data
@@ -260,9 +274,7 @@ class TestSentenceTransformersReranker:
             await r2.rerank("q", [{"id": "2", "content": "test"}], top_n=1)
 
         # The cache should have exactly one entry
-        assert len(_MODEL_CACHE) == 1, (
-            "Expected exactly one model in the cache"
-        )
+        assert len(_MODEL_CACHE) == 1, "Expected exactly one model in the cache"
         # Both instances reference the same model object
         assert r1._model is r2._model, (
             "Both instances should share the same cached model"
@@ -270,11 +282,10 @@ class TestSentenceTransformersReranker:
         # run_in_executor is called for both model loading AND model.predict(),
         # so call_count is not a reliable check. Instead verify the model
         # was loaded only once by checking cache entry count.
-        assert _MODEL_CACHE[
-            SentenceTransformersReranker.DEFAULT_MODEL
-        ] is mock_model_instance, (
-            "Cached model should be the one returned by run_in_executor"
-        )
+        assert (
+            _MODEL_CACHE[SentenceTransformersReranker.DEFAULT_MODEL]
+            is mock_model_instance
+        ), "Cached model should be the one returned by run_in_executor"
 
     @pytest.mark.asyncio
     async def test_model_load_executor_used(self) -> None:
@@ -299,13 +310,10 @@ class TestSentenceTransformersReranker:
         # First call should be model loading; inference is the second call
         first_call = mock_loop.run_in_executor.await_args_list[0]
         args, _ = first_call
-        assert args[0] is None, (
-            "First argument should be None (default executor)"
-        )
+        assert args[0] is None, "First argument should be None (default executor)"
         # The callable should be loading a model (lambda wrapping CrossEncoder)
         assert callable(args[1]), (
-            "Expected a callable for model loading, "
-            f"got {type(args[1]).__name__}"
+            f"Expected a callable for model loading, got {type(args[1]).__name__}"
         )
         # Verify the second call is also run_in_executor (for predict call)
         assert mock_loop.run_in_executor.await_count >= 2, (
@@ -339,187 +347,6 @@ class TestSentenceTransformersReranker:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# CohereReranker
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-@pytest.mark.unit
-class TestCohereReranker:
-    """Remote Cohere API re-ranker tests."""
-
-    # ── Fixtures ──────────────────────────────────────────────────────────
-
-    @pytest.fixture
-    def mock_cohere_client(self) -> MagicMock:
-        """Simulate ``cohere.Client`` for API mocking."""
-        return MagicMock()
-
-    @pytest.fixture
-    def mock_cohere_response(self) -> MagicMock:
-        """Simulate ``cohere.Client.rerank()`` response.
-
-        Returns results with indices reversed relative to input order:
-        - Index 2 (FastAPI) → 0.95
-        - Index 0 (Python)  → 0.80
-        - Index 1 (JS)      → 0.30
-        """
-        response = MagicMock()
-        result_1 = MagicMock(index=2, relevance_score=0.95)
-        result_2 = MagicMock(index=0, relevance_score=0.80)
-        result_3 = MagicMock(index=1, relevance_score=0.30)
-        response.results = [result_1, result_2, result_3]
-        return response
-
-    @pytest.fixture
-    def reranker(self) -> CohereReranker:
-        """CohereReranker instance with pre-set API key.
-
-        The ``_client`` is NOT set here — individual tests set it via
-        ``reranker._client = mock_cohere_client`` to control per-test
-        behaviour.
-        """
-        return CohereReranker(api_key="test-key")
-
-    # ── Happy path ────────────────────────────────────────────────────────
-
-    @pytest.mark.asyncio
-    async def test_rerank_reorders_by_cohere_score(
-        self,
-        reranker: CohereReranker,
-        mock_cohere_client: MagicMock,
-        mock_cohere_response: MagicMock,
-        sample_candidates: list[dict[str, Any]],
-    ) -> None:
-        """Results are re-ordered by Cohere's relevance_score.
-
-        Cohere returns: index=2 (0.95), index=0 (0.80), index=1 (0.30).
-        Expected output order: id=3 (0.95), id=1 (0.80), id=2 (0.30).
-        """
-        mock_cohere_client.rerank.return_value = mock_cohere_response
-        reranker._client = mock_cohere_client
-
-        results = await reranker.rerank("python", sample_candidates, top_n=3)
-
-        assert len(results) == 3
-        assert results[0]["id"] == "3", "FastAPI (index 2, score 0.95) should rank first"
-        assert results[1]["id"] == "1", "Python (index 0, score 0.80) should rank second"
-        assert results[2]["id"] == "2", "JS (index 1, score 0.30) should rank third"
-
-        assert results[0]["reranker_score"] == 0.95
-        assert results[1]["reranker_score"] == 0.80
-        assert results[2]["reranker_score"] == 0.30
-
-    @pytest.mark.asyncio
-    async def test_rerank_preserves_rrf_score(
-        self,
-        reranker: CohereReranker,
-        mock_cohere_client: MagicMock,
-        mock_cohere_response: MagicMock,
-        sample_candidates: list[dict[str, Any]],
-    ) -> None:
-        """Original ``rrf_score`` is preserved after Cohere re-ranking."""
-        mock_cohere_client.rerank.return_value = mock_cohere_response
-        reranker._client = mock_cohere_client
-
-        results = await reranker.rerank("python", sample_candidates, top_n=3)
-
-        for result in results:
-            assert "rrf_score" in result
-
-    # ── Edge cases ────────────────────────────────────────────────────────
-
-    @pytest.mark.asyncio
-    async def test_rerank_empty_candidates(
-        self,
-        reranker: CohereReranker,
-        mock_cohere_client: MagicMock,
-    ) -> None:
-        """Empty candidate list returns an empty list."""
-        reranker._client = mock_cohere_client
-
-        results = await reranker.rerank("python", [], top_n=10)
-
-        assert results == []
-        mock_cohere_client.rerank.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_rerank_no_content_field(
-        self,
-        reranker: CohereReranker,
-        mock_cohere_client: MagicMock,
-    ) -> None:
-        """Candidates without ``content`` get 0.0 score and API is not called."""
-        reranker._client = mock_cohere_client
-
-        candidates = [
-            {"id": "1", "rrf_score": 0.8},
-            {"id": "2", "rrf_score": 0.6},
-        ]
-        results = await reranker.rerank("python", candidates, top_n=5)
-
-        assert len(results) == 2
-        for result in results:
-            assert result["reranker_score"] == 0.0
-        # API must NOT be called — nothing to re-rank
-        mock_cohere_client.rerank.assert_not_called()
-
-    # ── Error handling ────────────────────────────────────────────────────
-
-    @pytest.mark.asyncio
-    async def test_api_error_propagates(
-        self,
-        mock_cohere_client: MagicMock,
-        sample_candidates: list[dict[str, Any]],
-    ) -> None:
-        """Cohere API errors propagate — fallback is at ``hybrid_search()``."""
-        mock_cohere_client.rerank.side_effect = Exception("API timeout")
-        reranker = CohereReranker(api_key="test-key")
-        reranker._client = mock_cohere_client
-
-        with pytest.raises(Exception, match="API timeout"):
-            await reranker.rerank("query", sample_candidates, top_n=3)
-
-    # ── Import error ──────────────────────────────────────────────────────
-
-    @pytest.mark.asyncio
-    async def test_import_error_raised_when_not_installed(
-        self,
-    ) -> None:
-        """Without ``cohere`` package, a clear ``ImportError`` is raised."""
-        reranker = CohereReranker(api_key="test-key")
-
-        # _client is None, so _ensure_client will try to import cohere
-        orig_import = builtins.__import__
-
-        def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
-            if name == "cohere":
-                msg = "No module named 'cohere'"
-                raise ImportError(msg)
-            return orig_import(name, *args, **kwargs)
-
-        with patch("builtins.__import__", side_effect=mock_import):
-            with pytest.raises(
-                ImportError,
-                match="cohere is not installed",
-            ):
-                await reranker.rerank(
-                    "q",
-                    [{"id": "1", "content": "test"}],
-                    top_n=1,
-                )
-
-    @pytest.mark.asyncio
-    async def test_missing_api_key(
-        self,
-        sample_candidates: list[dict[str, Any]],
-    ) -> None:
-        """CohereReranker is creatable; the factory is responsible for None."""
-        # This is a valid object — it only fails at _ensure_client time
-        reranker = CohereReranker(api_key="")
-        assert reranker._api_key == ""
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
 # RerankerFactory
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -535,27 +362,35 @@ class TestRerankerFactory:
         return PlatformConfigBase(reranker_backend="sentence_transformers")
 
     @pytest.fixture
-    def org_config_with_cohere(self) -> PlatformConfigBase:
-        return PlatformConfigBase(reranker_backend="cohere", cohere_api_key="test-key")
-
-    @pytest.fixture
     def org_config_disabled(self) -> PlatformConfigBase:
         return PlatformConfigBase(reranker_backend=None)
 
     # ── Disabled / unknown backends ───────────────────────────────────────
 
-    def test_backend_null_returns_none(self, org_config_disabled: PlatformConfigBase) -> None:
+    def test_backend_null_returns_none(
+        self, org_config_disabled: PlatformConfigBase
+    ) -> None:
         """``reranker_backend=None`` returns ``None``."""
         assert RerankerFactory.create(org_config_disabled) is None
 
+    @pytest.mark.parametrize("invalid_backend", ["cohere", "", "some_unknown_backend"])
+    def test_invalid_backend_rejected_at_construction(
+        self, invalid_backend: str
+    ) -> None:
+        """Invalid ``reranker_backend`` values fail the Literal at construction."""
+        with pytest.raises(ValidationError):
+            PlatformConfigBase(reranker_backend=invalid_backend)  # type: ignore[arg-type]
+
     def test_backend_empty_string_returns_none(self) -> None:
-        """``reranker_backend=""`` returns ``None``."""
-        config = PlatformConfigBase(reranker_backend="")
+        """``reranker_backend=""`` returns ``None`` (via unchecked construct)."""
+        config = PlatformConfigBase.model_construct(reranker_backend="")
         assert RerankerFactory.create(config) is None
 
     def test_unknown_backend_returns_none(self) -> None:
-        """An unsupported backend string returns ``None``."""
-        config = PlatformConfigBase(reranker_backend="some_unknown_backend")
+        """An unsupported backend string returns ``None`` (via unchecked construct)."""
+        config = PlatformConfigBase.model_construct(
+            reranker_backend="some_unknown_backend"
+        )
         assert RerankerFactory.create(config) is None
 
     # ── SentenceTransformers ──────────────────────────────────────────────
@@ -611,59 +446,34 @@ class TestRerankerFactory:
 
         assert reranker is None
 
-    # ── Cohere ────────────────────────────────────────────────────────────
-
-    def test_cohere_returns_instance(
+    def test_sentence_transformers_import_failure_warns_once(
         self,
-        org_config_with_cohere: PlatformConfigBase,
+        org_config_with_sentence_transformers: PlatformConfigBase,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """With API key and import available, a ``CohereReranker`` is returned."""
-        with patch.dict("sys.modules", {"cohere": MagicMock()}):
-            reranker = RerankerFactory.create(org_config_with_cohere)
-
-        assert isinstance(reranker, CohereReranker)
-        assert reranker is not None
-        assert reranker._api_key == "test-key"
-
-    def test_cohere_custom_model_name(self) -> None:
-        """A custom ``reranker_model`` is passed through to Cohere."""
-        config = PlatformConfigBase(
-            reranker_backend="cohere",
-            cohere_api_key="test-key",
-            reranker_model="rerank-english-v2.0",
-        )
-        with patch.dict("sys.modules", {"cohere": MagicMock()}):
-            reranker = RerankerFactory.create(config)
-
-        assert reranker is not None
-        assert reranker._model_name == "rerank-english-v2.0"
-
-    def test_cohere_no_api_key_returns_none(self) -> None:
-        """Without a Cohere API key, the factory returns ``None``."""
-        config = PlatformConfigBase(reranker_backend="cohere", cohere_api_key=None)
-        reranker = RerankerFactory.create(config)
-        assert reranker is None
-
-    def test_cohere_empty_api_key_returns_none(self) -> None:
-        """With an empty Cohere API key, the factory returns ``None``."""
-        config = PlatformConfigBase(reranker_backend="cohere", cohere_api_key="")
-        reranker = RerankerFactory.create(config)
-        assert reranker is None
-
-    def test_cohere_import_error_returns_none(
-        self,
-        org_config_with_cohere: PlatformConfigBase,
-    ) -> None:
-        """When ``cohere`` package is not installed, returns ``None``."""
+        """Import failure warns exactly once across repeated create() calls."""
         orig_import = builtins.__import__
 
         def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
-            if name == "cohere":
-                msg = "No module named 'cohere'"
+            if name == "sentence_transformers":
+                msg = "No module named 'sentence_transformers'"
                 raise ImportError(msg)
             return orig_import(name, *args, **kwargs)
 
-        with patch("builtins.__import__", side_effect=mock_import):
-            reranker = RerankerFactory.create(org_config_with_cohere)
+        with (
+            patch("builtins.__import__", side_effect=mock_import),
+            caplog.at_level(logging.WARNING, logger="packages.reranker.factory"),
+        ):
+            results = [
+                RerankerFactory.create(org_config_with_sentence_transformers)
+                for _ in range(3)
+            ]
 
-        assert reranker is None
+        assert results == [None, None, None]
+        warnings = [
+            r
+            for r in caplog.records
+            if r.getMessage() == "reranker.sentence_transformers_not_installed"
+        ]
+        assert len(warnings) == 1
+        assert reranker_factory._SENTENCE_TRANSFORMERS_AVAILABLE is False

@@ -14,7 +14,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from schemas.platform_config import PlatformConfigBase
 
 
 class UserConfigUpdate(BaseModel):
@@ -32,6 +34,35 @@ class UserConfigUpdate(BaseModel):
         ...,
         description="Partial config keys to merge into the user's override.",
     )
+
+    @field_validator("config", mode="after")
+    @classmethod
+    def _validate_known_config_keys(cls, value: dict[str, Any]) -> dict[str, Any]:
+        """Reject top-level keys that are not ``PlatformConfigBase`` fields.
+
+        ⚠️ BREAKING: unknown keys were previously persisted verbatim into
+        ``users.config_override``; they now fail validation (422) —
+        null-valued unknown keys included, so stored stragglers are
+        scrubbed by migration, never by a null patch.  The message names
+        only the offending keys, never their values, which may be secrets.
+
+        Args:
+            value: The ``config`` dict from the request body.
+
+        Returns:
+            The config dict unchanged when every key is known.
+
+        Raises:
+            ValueError: Listing the sorted unknown field names.
+        """
+        unknown_keys = sorted(set(value) - set(PlatformConfigBase.model_fields))
+        if unknown_keys:
+            raise ValueError(
+                "Unknown config field(s): "
+                f"{', '.join(unknown_keys)}. "
+                "Only PlatformConfigBase fields may be patched."
+            )
+        return value
 
 
 class UserConfigResponse(BaseModel):

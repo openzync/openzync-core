@@ -15,7 +15,8 @@ from typing import Any
 
 import structlog
 from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 
 logger = structlog.get_logger(__name__)
@@ -584,7 +585,54 @@ def register_exception_handlers(app: FastAPI) -> None:
                 return _to_problem_json(request, inner)
             if isinstance(inner, ValueError) and _is_removed_backend_error(inner):
                 return _to_problem_json(request, GoneError(str(inner)))
-        # Fallback to FastAPI's default 422 behaviour.
+        # Fallback to FastAPI's default 422 behaviour — with every error's
+        # "input" stripped first: validation errors must never echo the
+        # rejected payload back, because values may be secrets (API keys,
+        # connection strings) — same rule as
+        # core.platform_config._invalid_field_names for stored configs.
         from fastapi.exception_handlers import request_validation_exception_handler
 
-        return await request_validation_exception_handler(request, exc)
+        stripped_errors = [
+            {k: v for k, v in err.items() if k != "input"} for err in exc.errors()
+        ]
+        return await request_validation_exception_handler(
+            request,
+            RequestValidationError(errors=stripped_errors, body=None),
+        )
+
+    # ── Response validation → 500, never echoing "input" ─────────────────
+    # Shape deliberately mirrors the 422 {"detail": [...]} body clients
+    # already parse (no default handler is registered for this error),
+    # with "input" stripped: payloads must not be echoed back either.
+    @app.exception_handler(ResponseValidationError)
+    async def response_validation_handler(
+        request: Request, exc: ResponseValidationError
+    ) -> JSONResponse:
+        """Return response-validation errors as a 500 without ``input``.
+
+        Args:
+            request: The incoming request that triggered the response.
+            exc: The response validation failure raised while serializing
+                the endpoint's return value.
+
+        Returns:
+            A 500 JSON response whose ``detail`` entries carry
+            ``loc``/``msg``/``type``/``ctx`` but never the rejected
+            ``input`` payload.
+        """
+        stripped_errors = [
+            {k: v for k, v in err.items() if k != "input"} for err in exc.errors()
+        ]
+        # Log path + loc/msg only — never "input"/ctx/body (may hold secrets).
+        logger.error(
+            "response_validation.failed",
+            path=str(request.url.path),
+            errors=[
+                {"loc": err.get("loc"), "msg": err.get("msg")}
+                for err in stripped_errors
+            ],
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": jsonable_encoder(stripped_errors)},
+        )
