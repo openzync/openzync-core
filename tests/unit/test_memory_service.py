@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.events import EventType
 from core.exceptions import ConflictError, NotFoundError, ValidationError
-from schemas.memory import IngestMemoryResponse, Message
+from schemas.memory import BlobMetadata, IngestMemoryResponse, Message
 from services.idempotency_service import (
     ContentHashClaim,
     IdempotencyResult,
@@ -57,7 +57,6 @@ class TestMemoryService:
         mock_episode_repo = AsyncMock()
         mock_episode_repo.batch_create.return_value = []
         mock_session_repo = AsyncMock()
-        mock_user_repo = AsyncMock()
         mock_fact_repo = AsyncMock()
 
         return MemoryService(
@@ -65,7 +64,6 @@ class TestMemoryService:
             redis_client=mock_redis,
             episode_repo=mock_episode_repo,
             session_repo=mock_session_repo,
-            user_repo=mock_user_repo,
             fact_repo=mock_fact_repo,
             idempotency_service=_mock_idempotency_service(),
             dedup_repo=AsyncMock(),
@@ -73,8 +71,7 @@ class TestMemoryService:
 
     def _sample_messages(self, count: int = 2) -> list[Message]:
         return [
-            Message(role="user" if i % 2 == 0 else "assistant",
-                    content=f"Message {i}")
+            Message(role="user" if i % 2 == 0 else "assistant", content=f"Message {i}")
             for i in range(count)
         ]
 
@@ -82,7 +79,8 @@ class TestMemoryService:
     async def test_ingest_resolves_user(self, service: MemoryService) -> None:
         """Ingest accepts a ``created_by`` UUID directly (no user look-up)."""
         service._session_repo.get_by_external_id.return_value = MagicMock(
-            id=uuid4(), external_id="session-abc",
+            id=uuid4(),
+            external_id="session-abc",
         )
 
         with (
@@ -102,7 +100,8 @@ class TestMemoryService:
 
     @pytest.mark.asyncio
     async def test_ingest_without_user_lookup_succeeds(
-        self, service: MemoryService,
+        self,
+        service: MemoryService,
     ) -> None:
         """Ingest does not look up the user when ``created_by`` is a UUID.
 
@@ -110,7 +109,8 @@ class TestMemoryService:
         session resolver — it no longer calls ``user_repo.get_by_uuid``.
         """
         service._session_repo.get_by_external_id.return_value = MagicMock(
-            id=uuid4(), external_id="session-abc",
+            id=uuid4(),
+            external_id="session-abc",
         )
 
         with (
@@ -127,11 +127,12 @@ class TestMemoryService:
                 messages=self._sample_messages(),
             )
         assert result.status == "accepted"
-        service._user_repo.get_by_uuid.assert_not_called()
+        assert not hasattr(service, "_user_repo")
 
     @pytest.mark.asyncio
     async def test_ingest_unknown_session_raises_not_found(
-        self, service: MemoryService,
+        self,
+        service: MemoryService,
     ) -> None:
         """Ingest raises NotFoundError when the session does not exist.
 
@@ -165,7 +166,12 @@ class TestMemoryService:
         service._resolve_storage_config = AsyncMock(return_value={})
 
         with patch.object(service, "_invalidate_context_cache"):
-            episodes, facts, blobs_deleted, failed = await service.delete_project_memory(
+            (
+                episodes,
+                facts,
+                blobs_deleted,
+                failed,
+            ) = await service.delete_project_memory(
                 user_id=self.ORG_ID,
                 project_id=self.PROJECT_ID,
                 confirm=str(self.PROJECT_ID),
@@ -219,10 +225,14 @@ class TestMemoryService:
             {"role": "assistant", "content": "Message 1"},
         ]
         h1 = IdempotencyService.compute_content_hash(
-            str(self.USER_ID), "session_1", msgs,
+            str(self.USER_ID),
+            "session_1",
+            msgs,
         )
         h2 = IdempotencyService.compute_content_hash(
-            str(self.USER_ID), "session_1", msgs,
+            str(self.USER_ID),
+            "session_1",
+            msgs,
         )
         assert h1 == h2
 
@@ -236,7 +246,9 @@ class TestMemoryService:
             {"role": "assistant", "content": "Message 1"},
         ]
         h3 = IdempotencyService.compute_content_hash(
-            str(self.USER_ID), "session_1", msgs_with_other_meta,
+            str(self.USER_ID),
+            "session_1",
+            msgs_with_other_meta,
         )
         assert h3 != h1  # different metadata → different hash
 
@@ -250,7 +262,8 @@ class TestMemoryService:
         and fail with EpisodeNotFoundError.
         """
         service._session_repo.get_by_external_id.return_value = MagicMock(
-            id=uuid4(), external_id="session-abc",
+            id=uuid4(),
+            external_id="session-abc",
         )
 
         # Make batch_create return a real-looking episode list
@@ -272,8 +285,10 @@ class TestMemoryService:
         service._db.commit.side_effect = _tracked_commit
 
         with patch.object(service, "_enqueue_arq_tasks") as mock_enqueue:
+
             def _tracked_enqueue(*args: object, **kwargs: object) -> None:
                 call_order.append("enqueue")
+
             mock_enqueue.side_effect = _tracked_enqueue
 
             with (
@@ -303,16 +318,21 @@ class TestMemoryService:
     async def test_ingest_idempotency_replay(self, service: MemoryService) -> None:
         """Ingest returns cached response when key check reports REPLAY."""
         cached = IngestMemoryResponse(
-            job_id="replayed-job", episode_count=2, blob_count=0,
-            status="accepted", message="Replayed",
+            job_id="replayed-job",
+            episode_count=2,
+            blob_count=0,
+            status="accepted",
+            message="Replayed",
         )
         service._idem.check_idempotency_key.return_value = IdempotencyResult(
             status=IdempotencyStatus.REPLAY,
             response_data=cached.model_dump(),
         )
 
-        with patch.object(service, "_enqueue_arq_tasks") as mock_enqueue, \
-             patch.object(service, "_invalidate_context_cache") as mock_invalidate:
+        with (
+            patch.object(service, "_enqueue_arq_tasks") as mock_enqueue,
+            patch.object(service, "_invalidate_context_cache") as mock_invalidate,
+        ):
             result = await service.ingest(
                 user_id=self.ORG_ID,
                 project_id=self.PROJECT_ID,
@@ -361,11 +381,13 @@ class TestMemoryService:
         winner's payload and ingest replays it.
         """
         service._session_repo.get_by_external_id.return_value = MagicMock(
-            id=uuid4(), external_id="session-abc",
+            id=uuid4(),
+            external_id="session-abc",
         )
         winner_job_id = str(uuid4())
         service._idem.claim_content_hash.return_value = ContentHashClaim(
-            won=False, winner=f"{winner_job_id}:2",
+            won=False,
+            winner=f"{winner_job_id}:2",
         )
 
         with (
@@ -402,11 +424,13 @@ class TestMemoryService:
         nothing is inserted twice.
         """
         service._session_repo.get_by_external_id.return_value = MagicMock(
-            id=uuid4(), external_id="session-abc",
+            id=uuid4(),
+            external_id="session-abc",
         )
         winner_job_id = uuid4()
         service._idem.claim_content_hash.return_value = ContentHashClaim(
-            won=True, winner="",
+            won=True,
+            winner="",
         )
         service._dedup_repo.insert_or_none.return_value = None
         service._dedup_repo.get_job_id.return_value = winner_job_id
@@ -437,7 +461,8 @@ class TestMemoryService:
     async def test_ingest_with_pii_redaction(self, service: MemoryService) -> None:
         """Ingest redacts content when org has PII masking enabled."""
         service._session_repo.get_by_external_id.return_value = MagicMock(
-            id=uuid4(), external_id="session-abc",
+            id=uuid4(),
+            external_id="session-abc",
         )
         mock_pii = AsyncMock()
         mock_pii.process_message.side_effect = [
@@ -472,12 +497,15 @@ class TestMemoryService:
         service._webhook_service = mock_webhook
 
         service._session_repo.get_by_external_id.return_value = MagicMock(
-            id=uuid4(), external_id="session-abc",
+            id=uuid4(),
+            external_id="session-abc",
         )
 
-        with patch.object(service, "_enqueue_arq_tasks"), \
-             patch.object(service, "_invalidate_context_cache"), \
-             patch.object(service, "_get_org_pii_config", return_value={}):
+        with (
+            patch.object(service, "_enqueue_arq_tasks"),
+            patch.object(service, "_invalidate_context_cache"),
+            patch.object(service, "_get_org_pii_config", return_value={}),
+        ):
             result = await service.ingest(
                 user_id=self.ORG_ID,
                 project_id=self.PROJECT_ID,
@@ -547,7 +575,8 @@ class TestMemoryService:
     async def test_ingest_with_blob_processing(self, service: MemoryService) -> None:
         """Ingest processes blobs when uploaded_blobs is provided."""
         service._session_repo.get_by_external_id.return_value = MagicMock(
-            id=uuid4(), external_id="session-abc",
+            id=uuid4(),
+            external_id="session-abc",
         )
         mock_blob_record = MagicMock()
         mock_blob_record.id = uuid4()
@@ -555,6 +584,10 @@ class TestMemoryService:
         mock_blob_record.mime_type = "text/plain"
         mock_blob_record.file_name = "test.txt"
         mock_blob_record.episode_id = uuid4()
+        messages = self._sample_messages()
+        messages[0].blobs = [
+            BlobMetadata(blob_id=0, mime_type="text/plain", file_name="test.txt")
+        ]
 
         with (
             patch.object(service, "_enqueue_arq_tasks"),
@@ -570,7 +603,7 @@ class TestMemoryService:
                 project_id=self.PROJECT_ID,
                 created_by=self.USER_ID,
                 session_external_id="session-abc",
-                messages=self._sample_messages(),
+                messages=messages,
                 uploaded_blobs=[MagicMock(spec=UploadFile)],
             )
         assert result.status == "accepted"
@@ -584,11 +617,14 @@ class TestMemoryService:
     async def test_ingest_without_idempotency_key(self, service: MemoryService) -> None:
         """Ingest succeeds when idempotency_key is None (no Redis check)."""
         service._session_repo.get_by_external_id.return_value = MagicMock(
-            id=uuid4(), external_id="session-abc",
+            id=uuid4(),
+            external_id="session-abc",
         )
-        with patch.object(service, "_enqueue_arq_tasks"), \
-             patch.object(service, "_invalidate_context_cache"), \
-             patch.object(service, "_get_org_pii_config", return_value={}):
+        with (
+            patch.object(service, "_enqueue_arq_tasks"),
+            patch.object(service, "_invalidate_context_cache"),
+            patch.object(service, "_get_org_pii_config", return_value={}),
+        ):
             result = await service.ingest(
                 user_id=self.ORG_ID,
                 project_id=self.PROJECT_ID,
@@ -611,14 +647,20 @@ class TestMemoryService:
 
     @pytest.mark.asyncio
     async def test_ingest_enqueues_blob_extraction_tasks(
-        self, service: MemoryService,
+        self,
+        service: MemoryService,
     ) -> None:
         """Ingest enqueues blob extraction tasks when blobs are processed."""
         service._session_repo.get_by_external_id.return_value = MagicMock(
-            id=uuid4(), external_id="session-abc",
+            id=uuid4(),
+            external_id="session-abc",
         )
         mock_blob = MagicMock()
         mock_blob.id = uuid4()
+        messages = self._sample_messages()
+        messages[0].blobs = [
+            BlobMetadata(blob_id=0, mime_type="text/plain", file_name="test.txt")
+        ]
 
         with (
             patch.object(service, "_enqueue_arq_tasks"),
@@ -636,7 +678,7 @@ class TestMemoryService:
                 project_id=self.PROJECT_ID,
                 created_by=self.USER_ID,
                 session_external_id="session-abc",
-                messages=self._sample_messages(),
+                messages=messages,
                 uploaded_blobs=[MagicMock(spec=UploadFile)],
             )
         assert result.status == "accepted"
@@ -663,7 +705,6 @@ class TestMemoryServiceInternal:
         mock_episode_repo = AsyncMock()
         mock_episode_repo.batch_create.return_value = []
         mock_session_repo = AsyncMock()
-        mock_user_repo = AsyncMock()
         mock_fact_repo = AsyncMock()
         mock_org_repo = AsyncMock()
 
@@ -672,7 +713,6 @@ class TestMemoryServiceInternal:
             redis_client=mock_redis,
             episode_repo=mock_episode_repo,
             session_repo=mock_session_repo,
-            user_repo=mock_user_repo,
             fact_repo=mock_fact_repo,
             org_repo=mock_org_repo,
             idempotency_service=_mock_idempotency_service(),
@@ -712,12 +752,14 @@ class TestMemoryServiceInternal:
 
     @pytest.mark.asyncio
     async def test_invalidate_context_cache_with_keys(
-        self, service: MemoryService,
+        self,
+        service: MemoryService,
     ) -> None:
         """_invalidate_context_cache bumps the ctxver generation counter."""
         service._redis.incr.return_value = 7
         await service._invalidate_context_cache(
-            str(self.ORG_ID), str(self.PROJECT_ID),
+            str(self.ORG_ID),
+            str(self.PROJECT_ID),
         )
         service._redis.incr.assert_awaited_once_with(
             f"ctxver:{self.ORG_ID}:{self.PROJECT_ID}"
@@ -727,12 +769,14 @@ class TestMemoryServiceInternal:
 
     @pytest.mark.asyncio
     async def test_invalidate_context_cache_empty(
-        self, service: MemoryService,
+        self,
+        service: MemoryService,
     ) -> None:
         """_invalidate_context_cache is a single INCR — no SCAN/DELETE."""
         service._redis.incr.return_value = 1
         await service._invalidate_context_cache(
-            str(self.ORG_ID), str(self.PROJECT_ID),
+            str(self.ORG_ID),
+            str(self.PROJECT_ID),
         )
         service._redis.incr.assert_awaited_once_with(
             f"ctxver:{self.ORG_ID}:{self.PROJECT_ID}"
@@ -761,7 +805,6 @@ class TestMemoryServiceInfrastructure:
         mock_episode_repo = AsyncMock()
         mock_episode_repo.batch_create.return_value = []
         mock_session_repo = AsyncMock()
-        mock_user_repo = AsyncMock()
         mock_fact_repo = AsyncMock()
         mock_org_repo = AsyncMock()
 
@@ -770,7 +813,6 @@ class TestMemoryServiceInfrastructure:
             redis_client=mock_redis,
             episode_repo=mock_episode_repo,
             session_repo=mock_session_repo,
-            user_repo=mock_user_repo,
             fact_repo=mock_fact_repo,
             org_repo=mock_org_repo,
             idempotency_service=_mock_idempotency_service(),
@@ -804,7 +846,8 @@ class TestMemoryServiceInfrastructure:
 
     @pytest.mark.asyncio
     async def test_enqueue_arq_tasks_pool_unavailable(
-        self, service: MemoryService,
+        self,
+        service: MemoryService,
     ) -> None:
         """_enqueue_arq_tasks re-raises when ARQ pool is unavailable."""
         with (
@@ -831,7 +874,8 @@ class TestMemoryServiceInfrastructure:
 
     @pytest.mark.asyncio
     async def test_enqueue_blob_extraction_tasks(
-        self, service: MemoryService,
+        self,
+        service: MemoryService,
     ) -> None:
         """_enqueue_blob_extraction_tasks enqueues extraction for each blob."""
         mock_pool = AsyncMock()
@@ -854,7 +898,8 @@ class TestMemoryServiceInfrastructure:
 
     @pytest.mark.asyncio
     async def test_enqueue_blob_extraction_kwargs_match_task_signature(
-        self, service: MemoryService,
+        self,
+        service: MemoryService,
     ) -> None:
         """Enqueue kwargs stay in lockstep with the extract_blob_text signature.
 
@@ -910,11 +955,13 @@ class TestMemoryServiceInfrastructure:
 
     @pytest.mark.asyncio
     async def test_ingest_with_idempotency_key(
-        self, service: MemoryService,
+        self,
+        service: MemoryService,
     ) -> None:
         """Happy path with key: stores idempotency entry, never content hash."""
         service._session_repo.get_by_external_id.return_value = MagicMock(
-            id=uuid4(), external_id="session-abc",
+            id=uuid4(),
+            external_id="session-abc",
         )
         service._episode_repo.batch_create.return_value = [
             MagicMock(id=uuid4(), content="msg"),
@@ -941,7 +988,10 @@ class TestMemoryServiceInfrastructure:
         )
         # Step 9: response cached under the key …
         service._idem.store_idempotency_key.assert_awaited_once_with(
-            "my-key", "", ANY, str(self.ORG_ID),
+            "my-key",
+            "",
+            ANY,
+            str(self.ORG_ID),
         )
         # … but the content hash is NEVER stored post-ingest: the Step 4
         # Lua claim already SET the Redis key atomically on win, and a
@@ -951,7 +1001,8 @@ class TestMemoryServiceInfrastructure:
 
     @pytest.mark.asyncio
     async def test_resolve_session_with_uuid_fallback(
-        self, service: MemoryService,
+        self,
+        service: MemoryService,
     ) -> None:
         """_resolve_session falls back to UUID lookup for valid UUID strings."""
         session_id = uuid4()
@@ -967,12 +1018,15 @@ class TestMemoryServiceInfrastructure:
 
         assert result == mock_session
         service._session_repo.get_by_uuid.assert_awaited_once_with(
-            user_id=self.ORG_ID, session_id=session_id, project_id=self.PROJECT_ID,
+            user_id=self.ORG_ID,
+            session_id=session_id,
+            project_id=self.PROJECT_ID,
         )
 
     @pytest.mark.asyncio
     async def test_resolve_session_uuid_not_found_raises(
-        self, service: MemoryService,
+        self,
+        service: MemoryService,
     ) -> None:
         """_resolve_session raises NotFoundError when session UUID lookup fails."""
         session_id = uuid4()

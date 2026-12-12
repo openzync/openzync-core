@@ -54,7 +54,6 @@ def _memory_service() -> MemoryService:
         redis_client=mock_redis,
         episode_repo=AsyncMock(),
         session_repo=AsyncMock(),
-        user_repo=AsyncMock(),
         fact_repo=AsyncMock(),
         idempotency_service=_mock_idempotency_service(),
         dedup_repo=AsyncMock(),

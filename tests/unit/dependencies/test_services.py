@@ -179,6 +179,7 @@ class TestGetAuthService:
         with pytest.raises(RuntimeError, match="Redis client not found"):
             await get_auth_service(request, db)
 
+
 # ── Fact Service ────────────────────────────────────────────────────────────────
 
 
@@ -282,7 +283,6 @@ class TestGetMemoryService:
                 redis_client=request.app.state.redis,
                 episode_repo=m1.return_value,
                 session_repo=m2.return_value,
-                user_repo=m3.return_value,
                 fact_repo=m4.return_value,
                 org_repo=m5.return_value,
                 webhook_service=webhook,

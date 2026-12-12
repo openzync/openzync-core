@@ -37,7 +37,6 @@ def _memory_service(**overrides: object) -> MemoryService:
         "redis_client": mock_redis,
         "episode_repo": AsyncMock(),
         "session_repo": AsyncMock(),
-        "user_repo": AsyncMock(),
         "fact_repo": AsyncMock(),
         "idempotency_service": idem,
         "dedup_repo": AsyncMock(),

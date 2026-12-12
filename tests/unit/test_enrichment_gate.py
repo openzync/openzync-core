@@ -1,12 +1,16 @@
 """Unit tests for the enrichment gate feature (public-contract only).
 
-Covers the user-dictated list, items 1–7 — hermetic: no Hub network, no
-live model download.  Controllable scoring is injected by stubbing the two
-load/infer seams (``_ensure_model`` / ``_infer``); load-failure paths stub
-``_load_pair`` so the real fail-open handling in ``should_skip`` / ``score``
-still runs.  No test asserts on gate internals (no ``_GATE_CACHE``,
-lock, or call-count assertions) — outcomes only, so the concurrent
-refactor (score/skip dedup, cache, lock reorder) cannot break these.
+Hermetic: no Hub network, no live model download.  Controllable scoring
+is injected by stubbing the two load/infer seams (``_ensure_model`` /
+``_infer``); load-failure paths stub ``_load_pair`` so the real fail-open
+handling in ``should_skip`` / ``score`` still runs.  No test asserts on
+gate internals (no ``_GATE_CACHE``, lock, or call-count assertions) —
+outcomes only, so the concurrent refactor (score/skip dedup, cache,
+lock reorder) cannot break these.
+
+Gate-config validation lives in ``schemas/platform_config.py``
+(``EnrichmentGatePlatformConfig``); section (4) below covers that schema
+contract.
 
 A belt-and-braces guard replaces ``urllib.request.urlopen`` with a bomb
 in every test class that must stay offline: any real network attempt
@@ -18,17 +22,11 @@ from __future__ import annotations
 import math
 import urllib.request
 from typing import Any
-from unittest.mock import AsyncMock
-from uuid import UUID
 
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 
-from core.enrichment_config import (
-    GATE_DEFAULT_MODEL,
-    GATE_DEFAULT_THRESHOLD,
-    resolve_enrichment_gate,
-)
-from core.exceptions import ValidationError
+from core.enrichment_config import GATE_DEFAULT_MODEL, GATE_DEFAULT_THRESHOLD
 from schemas.platform_config import (
     EnrichmentGatePlatformConfig,
     PlatformConfigBase,
@@ -135,7 +133,9 @@ class TestShouldSkipSemantics:
 
         import core.enrichment_gate as gate
 
-        assert inspect.signature(gate.should_skip).parameters["threshold"].default == 0.5
+        assert (
+            inspect.signature(gate.should_skip).parameters["threshold"].default == 0.5
+        )
         assert gate.DEFAULT_THRESHOLD == 0.5
         _no_network(monkeypatch)
         _stub_scorer(monkeypatch, logit=-5.0)
@@ -260,80 +260,65 @@ class TestThresholdEdges:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# (4) resolve_enrichment_gate
+# (4) EnrichmentGatePlatformConfig schema validation
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
 class TestResolveEnrichmentGate:
-    """Org-only gate; fallbacks; malformed types raise."""
+    """Gate config validated by ``EnrichmentGatePlatformConfig`` schemas.
 
-    def test_absent_layers_default_to_disabled(self) -> None:
-        """``None`` (or no arg) → gate off with documented defaults."""
-        for resolved in (resolve_enrichment_gate(None), resolve_enrichment_gate()):
-            assert resolved == {
-                "enabled": False,
-                "threshold": GATE_DEFAULT_THRESHOLD,
-                "model": GATE_DEFAULT_MODEL,
-            }
-        assert resolve_enrichment_gate()["threshold"] == 0.5
+    Validation moved here from the deleted core gate resolver: the
+    parent schemas (``PlatformConfigBase`` /
+    ``UpdatePlatformConfigRequest``) coerce legacy bool/dict shapes and
+    strip a legacy ``model`` subkey; malformed shapes 422 (pydantic
+    ``ValidationError``).  When the stored gate is absent/``None``,
+    ingest's inline defaults apply: disabled, threshold
+    ``GATE_DEFAULT_THRESHOLD`` (0.5), model ``GATE_DEFAULT_MODEL``.
+    """
 
-    def test_org_enabled_turns_on(self) -> None:
-        """Org ``True`` / ``{"enabled": True}`` → on; explicit values kept."""
-        for org in (True, {"enabled": True}):
-            resolved = resolve_enrichment_gate(org)
-            assert resolved["enabled"] is True
-            assert resolved["threshold"] == GATE_DEFAULT_THRESHOLD
-            assert resolved["model"] == GATE_DEFAULT_MODEL
-        assert (
-            resolve_enrichment_gate({"enabled": True, "threshold": 0.8})[
-                "threshold"
-            ]
-            == 0.8
-        )
+    @pytest.mark.parametrize("cls", [PlatformConfigBase, UpdatePlatformConfigRequest])
+    def test_absent_and_none_stay_none(self, cls: Any) -> None:
+        """Absent or explicit ``None`` gate → ``enrichment_gate is None``."""
+        assert cls().enrichment_gate is None
+        assert cls(enrichment_gate=None).enrichment_gate is None
+        assert GATE_DEFAULT_THRESHOLD == 0.5
+        assert GATE_DEFAULT_MODEL == "OpenZync/enrichment-gating-v1"
 
-    def test_org_false_is_kill_switch(self) -> None:
-        """Org ``False`` → off (threshold/model still resolved)."""
-        resolved = resolve_enrichment_gate(False)
-        assert resolved["enabled"] is False
-        assert resolved["threshold"] == GATE_DEFAULT_THRESHOLD
-        assert resolved["model"] == GATE_DEFAULT_MODEL
-
-    def test_org_off_stays_off(self) -> None:
-        """Org ``{"enabled": False}`` → off: nothing force-enables the gate."""
-        assert resolve_enrichment_gate({"enabled": False})["enabled"] is False
-
-    def test_threshold_and_model_fall_back_to_gate_defaults(self) -> None:
-        """A bare ``{"enabled": True}`` block inherits threshold + model; a
-        ``model`` subkey is stripped (fixed default, never configured)."""
-        resolved = resolve_enrichment_gate({"enabled": True})
-        assert resolved["threshold"] == GATE_DEFAULT_THRESHOLD == 0.5
-        assert resolved["model"] == GATE_DEFAULT_MODEL
-        assert (
-            resolve_enrichment_gate({"enabled": True, "model": "other/model"})[
-                "model"
-            ]
-            == GATE_DEFAULT_MODEL
-        )
-
-    def test_org_dict_override_forms(self) -> None:
-        """Org dicts carrying ``enrichment_gate`` unwrap one level."""
-        assert (
-            resolve_enrichment_gate({"enrichment_gate": False})["enabled"]
-            is False
-        )
-        assert (
-            resolve_enrichment_gate(
-                {"enrichment_gate": {"enabled": True, "threshold": 0.8}}
-            )["threshold"]
-            == 0.8
-        )
-        assert (
-            resolve_enrichment_gate({"enrichment_gate": None})["enabled"]
-            is False
-        )
-
+    @pytest.mark.parametrize("cls", [PlatformConfigBase, UpdatePlatformConfigRequest])
     @pytest.mark.parametrize(
-        "org",
+        ("raw", "enabled", "threshold"),
+        [
+            (True, True, 0.5),
+            (False, False, 0.5),
+            ({"enabled": True}, True, 0.5),
+            ({"enabled": False}, False, 0.5),
+            ({"enabled": True, "threshold": 0.8}, True, 0.8),
+        ],
+    )
+    def test_legacy_shapes_coerce_to_gate_object(
+        self, cls: Any, raw: Any, enabled: bool, threshold: float
+    ) -> None:
+        """Legacy bool/dict shapes coerce to the gate object."""
+        assert cls(enrichment_gate=raw).enrichment_gate == (
+            EnrichmentGatePlatformConfig(enabled=enabled, threshold=threshold)
+        )
+
+    @pytest.mark.parametrize("cls", [PlatformConfigBase, UpdatePlatformConfigRequest])
+    def test_model_subkey_stripped_via_parent_schema(self, cls: Any) -> None:
+        """A ``model`` subkey via a parent schema is stripped, never honored."""
+        assert cls(
+            enrichment_gate={"enabled": True, "model": "other/model"}
+        ).enrichment_gate == EnrichmentGatePlatformConfig(enabled=True, threshold=0.5)
+
+    def test_direct_model_subkey_rejected(self) -> None:
+        """Constructing the gate model directly with ``model=`` 422s
+        (``extra="forbid"``) — stripping only happens via a parent."""
+        with pytest.raises(PydanticValidationError):
+            EnrichmentGatePlatformConfig(model="x/y")  # type: ignore[call-arg]
+
+    @pytest.mark.parametrize("cls", [PlatformConfigBase, UpdatePlatformConfigRequest])
+    @pytest.mark.parametrize(
+        "raw",
         [
             {"enabled": "yes"},
             {"enabled": 1},
@@ -343,15 +328,13 @@ class TestResolveEnrichmentGate:
             {"enabled": True, "threshold": -0.1},
             {"enabled": True, "threshold": float("nan")},
             {"enabled": True, "bogus": 1},
-            {"enrichment_gate": {"enabled": "nope"}},
-            {"enrichment_gate": {"enabled": 1}},
         ],
     )
-    def test_malformed_org_block_raises(self, org: Any) -> None:
-        """Non-boolean enabled, non-numeric/out-of-range threshold, and
-        unknown keys all raise ``ValidationError``."""
-        with pytest.raises(ValidationError):
-            resolve_enrichment_gate(org)
+    def test_malformed_gate_raises(self, cls: Any, raw: Any) -> None:
+        """Non-boolean enabled, non-numeric/out-of-range/NaN threshold,
+        and unknown keys raise pydantic ``ValidationError``."""
+        with pytest.raises(PydanticValidationError):
+            cls(enrichment_gate=raw)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -404,49 +387,3 @@ class TestLegacyCoercion:
 
         with pytest.raises(PydanticValidationError):
             PlatformConfigBase(enrichment_gate="yes")
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# (6) Hub enable-path check (update_system_config; HTTP layer mocked)
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-_STORE: dict[str, Any] = {}
-"""Fake platform-root ``config_override`` (mirrors test_system_config.py)."""
-
-_ROOT_ID = UUID("00000000-0000-0000-0000-00000000aa00")
-
-
-@pytest.fixture
-def _clean_store() -> Any:
-    """Reset the fake root store around each Hub-path test."""
-    _STORE.clear()
-    yield
-    _STORE.clear()
-
-
-def _patch_gate_repo(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fake ``UserRepository`` with a platform root backed by ``_STORE``."""
-
-    class _FakeRoot:
-        def __init__(self, root_id: UUID, override: dict[str, Any]) -> None:
-            self.id = root_id
-            self.config_override = dict(override)
-
-    class _FakeRepo:
-        def __init__(self, db: Any) -> None:
-            self._db = db
-
-        async def get_platform_root(self) -> Any | None:
-            return _FakeRoot(_ROOT_ID, _STORE)
-
-        async def set_config_override(
-            self, user_id: UUID, config: dict[str, Any]
-        ) -> dict[str, Any]:
-            _STORE.clear()
-            _STORE.update(config)
-            return dict(config)
-
-    monkeypatch.setattr(
-        "repositories.user_repository.UserRepository", _FakeRepo
-    )

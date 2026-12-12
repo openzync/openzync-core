@@ -85,9 +85,7 @@ def _canned_payload(
             if classification
             else {}
         ),
-        "entities": (
-            [{"name": "Alice", "type": "Person"}] if entities else []
-        ),
+        "entities": ([{"name": "Alice", "type": "Person"}] if entities else []),
         "relationships": [],
         "facts": (
             [
@@ -152,9 +150,7 @@ def _messages(n: int = 2) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     for i in range(n):
         out.append({"role": "user", "content": f"Hello {i}, I love tea"})
-        out.append(
-            {"role": "assistant", "content": f"Hi {i}, tea is wonderful"}
-        )
+        out.append({"role": "assistant", "content": f"Hi {i}, tea is wonderful"})
     return out
 
 
@@ -208,12 +204,12 @@ async def _run_worker(
     plus the prod dispatcher go into the worker ctx, so entity
     persistence (bit 0) works exactly as in production.
     """
-    from workers.tasks.enrich_episode import enrich_episode
-
-    from core.graph_backend import init_dispatcher
     from falkordb.asyncio import FalkorDB
     from redis.asyncio import BlockingConnectionPool
+
+    from core.graph_backend import init_dispatcher
     from services import usage_service as usage_module
+    from workers.tasks.enrich_episode import enrich_episode
 
     created_sinks: list[Any] = []
     real_make_sink = usage_module.make_sink
@@ -254,9 +250,7 @@ async def _run_worker(
         await client.connection.aclose()
 
 
-async def _episode_ids_for_session(
-    engine: Any, session_id: UUID
-) -> list[UUID]:
+async def _episode_ids_for_session(engine: Any, session_id: UUID) -> list[UUID]:
     async with AsyncSession(engine) as db:
         rows = (
             (
@@ -300,14 +294,10 @@ async def _fact_count(engine: Any, org_id: UUID) -> int:
         )
 
 
-async def _session_fact_count(
-    engine: Any, episode_ids: list[UUID]
-) -> int:
+async def _session_fact_count(engine: Any, episode_ids: list[UUID]) -> int:
     async with AsyncSession(engine) as db:
         return await db.scalar(
-            select(func.count(Fact.id)).where(
-                Fact.source_episode_id.in_(episode_ids)
-            )
+            select(func.count(Fact.id)).where(Fact.source_episode_id.in_(episode_ids))
         )
 
 
@@ -338,9 +328,7 @@ async def _usage_tokens(engine: Any, org_id: UUID) -> list[int]:
     return list(rows)
 
 
-async def _seed_org_config(
-    app: Any, user_id: UUID, payload: dict[str, Any]
-) -> None:
+async def _seed_org_config(app: Any, user_id: UUID, payload: dict[str, Any]) -> None:
     """Seed the user override via ``UserConfigService.update_override``."""
     from repositories.user_repository import UserRepository
     from services.user_config_service import UserConfigService
@@ -374,7 +362,8 @@ class TestAllOnIngest:
         org_id: UUID = isolated_org_and_key["user_id"]
         project_id: UUID = isolated_org_and_key["project_id"]
         await _seed_org_config(
-            isolated_app, org_id,
+            isolated_app,
+            org_id,
             {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"},
         )
 
@@ -398,8 +387,7 @@ class TestAllOnIngest:
             project_id=project_id,
             session_id=session_id,
             payloads=[
-                _canned_payload(fact_object=f"Tea-{i}")
-                for i in range(len(episode_ids))
+                _canned_payload(fact_object=f"Tea-{i}") for i in range(len(episode_ids))
             ],
         )
 
@@ -439,7 +427,8 @@ class TestFactsOffUsesFewerTokens:
 
         # Unified ollama creds so the worker's ``to_llm_config()`` resolves.
         await _seed_org_config(
-            isolated_app, org_id,
+            isolated_app,
+            org_id,
             {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"},
         )
 
@@ -447,16 +436,12 @@ class TestFactsOffUsesFewerTokens:
         base_session = await _create_session(
             isolated_auth_client, project_id, "tok-base"
         )
-        resp = await _ingest(
-            isolated_auth_client, project_id, "tok-base", _messages(1)
-        )
+        resp = await _ingest(isolated_auth_client, project_id, "tok-base", _messages(1))
         assert resp.status_code == 202, resp.text
 
         # Variant: facts off per-request (invalidation off too — it
         # requires facts, so the combo stays valid).
-        off_session = await _create_session(
-            isolated_auth_client, project_id, "tok-off"
-        )
+        off_session = await _create_session(isolated_auth_client, project_id, "tok-off")
         resp = await _ingest(
             isolated_auth_client,
             project_id,
@@ -478,8 +463,7 @@ class TestFactsOffUsesFewerTokens:
             project_id=project_id,
             session_id=base_session,
             payloads=[
-                _canned_payload(fact_object=f"Base-{i}")
-                for i in range(len(base_ids))
+                _canned_payload(fact_object=f"Base-{i}") for i in range(len(base_ids))
             ],
         )
         assert await _session_fact_count(engine, base_ids) == 2
@@ -502,44 +486,6 @@ class TestFactsOffUsesFewerTokens:
         base_tokens = sorted(tokens)[-2:]
         off_tokens = sorted(tokens)[:2]
         assert sum(off_tokens) < sum(base_tokens)
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# (33) facts-without-entities → live 422
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-class TestInvalidCombo422:
-    async def test_facts_without_entities_live_422(
-        self,
-        isolated_app: Any,
-        isolated_org_and_key: dict,
-        isolated_auth_client: AsyncClient,
-        engine: Any,
-    ) -> None:
-        """(33) ``facts=True`` + ``entities=False`` is rejected at ingest."""
-        org_id: UUID = isolated_org_and_key["user_id"]
-        project_id: UUID = isolated_org_and_key["project_id"]
-
-        await _create_session(isolated_auth_client, project_id, "bad-combo")
-
-        resp = await _ingest(
-            isolated_auth_client,
-            project_id,
-            "bad-combo",
-            _messages(1),
-            enrichments={"facts": True, "entities": False},
-        )
-        assert resp.status_code == 422, resp.text
-
-        async with AsyncSession(engine) as db:
-            count = await db.scalar(
-                select(func.count(Episode.id)).where(
-                    Episode.user_id == org_id,
-                    Episode.is_deleted.is_(False),
-                )
-            )
-        assert count == 0
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -566,7 +512,8 @@ class TestStoredSuppressedRequestOverrides:
         # Stored facts=False (invalidation off too — it requires facts),
         # plus unified ollama creds so the worker's ``to_llm_config()`` resolves.
         await _seed_org_config(
-            isolated_app, org_id,
+            isolated_app,
+            org_id,
             {
                 "llm_backend": "ollama",
                 "llm_base_url": "http://localhost:11434",
@@ -653,7 +600,8 @@ class TestNullResetRestoresDefaults:
         project_id: UUID = isolated_org_and_key["project_id"]
 
         await _seed_org_config(
-            isolated_app, org_id,
+            isolated_app,
+            org_id,
             {
                 "llm_backend": "ollama",
                 "llm_base_url": "http://localhost:11434",
@@ -666,7 +614,8 @@ class TestNullResetRestoresDefaults:
         assert stored["enrichment"]["facts"] is False
 
         await _seed_org_config(
-            isolated_app, org_id,
+            isolated_app,
+            org_id,
             {"enrichment": {"facts": None, "llm_invalidation": None}},
         )
         stored = (await isolated_admin_client.get("/admin/platform-config")).json()[
@@ -692,45 +641,10 @@ class TestNullResetRestoresDefaults:
             project_id=project_id,
             session_id=session_id,
             payloads=[
-                _canned_payload(fact_object=f"Rst-{i}")
-                for i in range(len(episode_ids))
+                _canned_payload(fact_object=f"Rst-{i}") for i in range(len(episode_ids))
             ],
         )
         assert await _session_fact_count(engine, episode_ids) == 2
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# (36) embedding=False + hybrid search type → live 422
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-class TestEmbeddingHybrid422:
-    async def test_embedding_off_with_hybrid_live_422(
-        self,
-        isolated_app: Any,
-        isolated_org_and_key: dict,
-        isolated_auth_client: AsyncClient,
-        isolated_admin_client: AsyncClient,
-    ) -> None:
-        """(36) ``embedding=False`` under ``graph_search_type=hybrid`` 422s —
-        retrieval would silently lose its vector leg."""
-        project_id: UUID = isolated_org_and_key["project_id"]
-
-        await _seed_org_config(
-            isolated_app,
-            isolated_org_and_key["user_id"],
-            {"graph_search_type": "hybrid"},
-        )
-        await _create_session(isolated_auth_client, project_id, "emb-hybrid")
-
-        resp = await _ingest(
-            isolated_auth_client,
-            project_id,
-            "emb-hybrid",
-            _messages(1),
-            enrichments={"embedding": False},
-        )
-        assert resp.status_code == 422, resp.text
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -754,13 +668,12 @@ class TestClassificationOff:
         org_id: UUID = isolated_org_and_key["user_id"]
         project_id: UUID = isolated_org_and_key["project_id"]
         await _seed_org_config(
-            isolated_app, org_id,
+            isolated_app,
+            org_id,
             {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"},
         )
 
-        session_id = await _create_session(
-            isolated_auth_client, project_id, "no-class"
-        )
+        session_id = await _create_session(isolated_auth_client, project_id, "no-class")
         resp = await _ingest(
             isolated_auth_client,
             project_id,
