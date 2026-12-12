@@ -145,9 +145,13 @@ async def get_platform_config(
         RuntimeError: If *db* is ``None`` on a cache miss.
     """
     cache_key = f"{CACHE_KEY_PREFIX}:{user_id}"
+    # Normalize once: skip_cache means "no cache client" for both the
+    # read gate below and the write-back gate after the DB read.
+    if skip_cache:
+        redis = None
 
-    # 1. Try cache (unless skip_cache is set)
-    if not skip_cache and redis is not None:
+    # 1. Try cache
+    if redis is not None:
         try:
             cached = await redis.get(cache_key)
             if cached:
@@ -194,7 +198,7 @@ async def get_platform_config(
     platform_config = _with_graph_default(dict(raw))
 
     # 3. Write to cache (best-effort)
-    if not skip_cache and redis is not None:
+    if redis is not None:
         try:
             await redis.setex(
                 cache_key, PLATFORM_CONFIG_CACHE_TTL, platform_config.model_dump_json()
