@@ -12,12 +12,87 @@ graph traversal is possible.
 from __future__ import annotations
 
 import asyncio
+import re
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 from core.sorting import SortSpec
+
+EDGE_TYPE_MAX_LENGTH: int = 100
+"""Cap on normalized edge-type length (table/relationship-type names stay short)."""
+
+_SAFE_EDGE_TYPE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+"""Already-safe edge types (identity path: returned byte-identical)."""
+
+_NON_EDGE_CHARS_RE = re.compile(r"[^A-Za-z0-9_]+")
+"""Runs of characters unsafe in a Cypher relationship type / SurrealDB table name."""
+
+_REPEATED_UNDERSCORES_RE = re.compile(r"_+")
+
+
+def normalize_edge_type(name: str) -> str:
+    """Normalize an arbitrary predicate into a safe edge-type name.
+
+    Edge types are interpolated into Cypher patterns (``[r:TYPE]``) and
+    SurrealQL (``RELATE -> TYPE ->``, table names), so the result is
+    guaranteed to match ``[A-Za-z0-9_]+`` and start with a letter or
+    underscore.  Normalization — not rejection — is the sanitization
+    for names carrying usable characters: LLM-extracted multi-word
+    predicates such as ``"fixed on"`` become ``"fixed_on"`` instead of
+    being dropped.  Names with no usable characters (``""``, ``"!!!"``,
+    ``"_"``) cannot be normalized into anything meaningful and raise.
+
+    Args:
+        name: The raw predicate / relationship type, possibly multi-word
+            or containing punctuation.
+
+    Returns:
+        The edge type.  A name that already matches
+        ``[A-Za-z_][A-Za-z0-9_]*`` (with non-underscore content) is
+        returned byte-identical — case, leading/trailing underscores,
+        repeated underscores, and length over the cap are all preserved
+        so legacy types stay reachable.  Otherwise the name is
+        lowercased, stripped, every run of non-``[A-Za-z0-9_]``
+        collapsed to a single ``_``, repeated underscores collapsed,
+        leading/trailing underscores removed, ``rel_``-prefixed when
+        digit-led, and capped at :data:`EDGE_TYPE_MAX_LENGTH`
+        characters (trailing ``_`` trimmed after the cap).
+
+    Raises:
+        ValueError: If the name contains no usable characters after
+            stripping (empty, punctuation-only, or underscores-only).
+
+    Examples:
+        >>> normalize_edge_type("fixed on")
+        'fixed_on'
+        >>> normalize_edge_type("Fixed on")
+        'fixed_on'
+        >>> normalize_edge_type("added idempotency-key check to")
+        'added_idempotency_key_check_to'
+        >>> normalize_edge_type("added regression test for")
+        'added_regression_test_for'
+        >>> normalize_edge_type("_private")
+        '_private'
+        >>> normalize_edge_type("123 backlog")
+        'rel_123_backlog'
+        >>> normalize_edge_type("!!!")
+        Traceback (most recent call last):
+        ...
+        ValueError: Edge type '!!!' has no usable characters
+    """
+    # Identity path: already-safe legacy names stay byte-identical.
+    # All-underscore names have no usable characters -> fall through to raise.
+    if _SAFE_EDGE_TYPE_RE.fullmatch(name) and name.strip("_"):
+        return name
+    normalized = _NON_EDGE_CHARS_RE.sub("_", name.strip().lower())
+    normalized = _REPEATED_UNDERSCORES_RE.sub("_", normalized).strip("_")
+    if not normalized:
+        raise ValueError(f"Edge type {name!r} has no usable characters")
+    if normalized[0].isdigit():
+        normalized = f"rel_{normalized}"
+    return normalized[:EDGE_TYPE_MAX_LENGTH].rstrip("_")
 
 
 class GraphBackend(ABC):
@@ -143,8 +218,13 @@ class GraphBackend(ABC):
             source_id: UUID of the source entity.
             target_id: UUID of the target entity.
             relationship_type: Label for the edge (e.g. ``"mentions"``,
-                ``"authored_by"``).
+                ``"authored_by"``). Normalized via
+                :func:`normalize_edge_type` — multi-word predicates become
+                single snake_case tokens; when normalization rewrites the
+                label, the original text is stored in
+                ``properties["predicate_label"]``.
             properties: Optional key-value metadata attached to the edge.
+            confidence: Confidence score 0.0-1.0.
             valid_from: Optional temporal validity start (ISO-8601).
             valid_to: Optional temporal validity end (ISO-8601).
 
@@ -673,7 +753,8 @@ class GraphBackend(ABC):
         construction.
 
         Upsert uses a functional unique index on
-        ``(subject_entity_id, observation_type, COALESCE(related_entity_id, '00000000-0000-0000-0000-000000000000'))``.
+        ``(subject_entity_id, observation_type,
+            COALESCE(related_entity_id, '00000000-0000-0000-0000-000000000000'))``.
 
         Args:
             user_id: User scope.
@@ -930,7 +1011,6 @@ class GraphBackend(ABC):
             Number of edges invalidated by this call.
 
         Raises:
-            ValueError: If ``relationship_type`` contains unsafe characters.
             ExternalServiceError: If the backend fails to expire the edges.
         """
         ...

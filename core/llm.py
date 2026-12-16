@@ -16,19 +16,24 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
 import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Literal, Protocol
-from uuid import UUID
 
 import orjson
 from pydantic import BaseModel, ValidationError
 
-from core.exceptions import LLMStructuredOutputError
+from core.exceptions import (
+    LLMConfigurationError as LLMConfigurationError,
+)
+from core.exceptions import (
+    LLMStructuredOutputError,
+)
 from domain.events.usage_record import UsageRecord
 
 logger = logging.getLogger(__name__)
@@ -39,7 +44,7 @@ logger = logging.getLogger(__name__)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-class LLMProvider(str, Enum):
+class LLMProvider(StrEnum):
     """Supported LLM provider identifiers."""
 
     OLLAMA = "ollama"
@@ -100,6 +105,7 @@ class TokenUsage:
     def total_tokens(self) -> int:
         """Sum of prompt and completion tokens."""
         return self.prompt_tokens + self.completion_tokens
+
 
 @dataclass
 class PromptCachingConfig:
@@ -183,7 +189,7 @@ def build_cache_config(
         platform_config: Optional per-user config dict (from DB JSONB column).
             May contain a ``"prompt_caching"`` key with ``enabled``,
             ``anthropic_min_tokens``, ``anthropic_cache_ttl``.
-        session_id: Optional session ID for provider-side sticky routing.
+        session_id: Optional session ID.  Currently unused by built-in backends.
 
     Returns:
         A ``PromptCachingConfig`` instance.
@@ -635,7 +641,8 @@ class LLMBackendRegistry:
         """
         if name in cls._backends:
             raise ValueError(
-                f"LLM backend '{name}' is already registered as {cls._backends[name].__name__}"
+                f"LLM backend '{name}' is already registered as "
+                f"{cls._backends[name].__name__}"
             )
         cls._backends[name] = backend_cls
         logger.debug(
@@ -674,17 +681,12 @@ class LLMBackendRegistry:
 # Use lazy import to avoid circular dependency: llm.py imports llm_backends.py
 # which imports llm.py.  importlib breaks the cycle by not requiring specific
 # names from the partially-initialised module.
-import importlib
-
 importlib.import_module("core.llm_backends")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Resolution
 # ═══════════════════════════════════════════════════════════════════════════════
-
-
-from core.exceptions import LLMConfigurationError as LLMConfigurationError
 
 
 #: Caller context for :func:`resolve_backend` — selects which base URL /
@@ -814,7 +816,9 @@ async def _create_backend(
         )
     try:
         provider_name = (
-            provider.value if isinstance(provider, LLMProvider) else LLMProvider(provider).value
+            provider.value
+            if isinstance(provider, LLMProvider)
+            else LLMProvider(provider).value
         )
     except ValueError:
         raise LLMConfigurationError(
@@ -828,7 +832,9 @@ async def _create_backend(
         )
 
     # Fail-closed requirements gate — named error, never a bare ValueError.
-    from core.llm_backends import validate_llm_config  # noqa: PLC0415 — lazy, avoids import cycle
+    from core.llm_backends import (
+        validate_llm_config,  # noqa: PLC0415 — lazy, avoids import cycle
+    )
 
     effective = (
         config if config is not None else LLMConfig(provider=LLMProvider(provider_name))

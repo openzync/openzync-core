@@ -6,8 +6,9 @@ also be triggered manually per-user.
 Two modes:
 
 * **Scheduled / user-discovery** (``user_id=None``): discovers all
-  user IDs via ``select(Organization.id)`` and processes each user
-  independently, collecting per-user failures into a summary dict.
+  user IDs via ``select(User.id)`` (active, non-deleted) and processes
+  each user independently, collecting per-user failures into a summary
+  dict.
 * **Manual / single-user** (``user_id`` provided): processes exactly one user
   and returns the number of blobs cleaned (legacy contract).
 
@@ -23,7 +24,7 @@ from uuid import UUID
 import structlog
 from sqlalchemy import select
 
-from models.organization import Organization
+from models.user import User
 from workers.tasks.base import with_retry, with_task_metrics
 
 if TYPE_CHECKING:
@@ -145,7 +146,8 @@ async def cleanup_orphan_blobs(
                 blobs = await blob_repo.get_by_episode(episode_uuid)
             else:
                 blobs = await blob_repo.get_orphaned_blobs(
-                    user_uuid, limit=batch_size,
+                    user_uuid,
+                    limit=batch_size,
                 )
 
             if not blobs:
@@ -201,7 +203,12 @@ async def cleanup_orphan_blobs(
                 # survives the per-user commit); the per-user work drops it
                 # again and binds the tenant instead.
                 await rls.set_bypass_rls(db, True)
-                result = await db.execute(select(Organization.id))
+                result = await db.execute(
+                    select(User.id).where(
+                        User.is_active.is_(True),
+                        User.is_deleted.is_(False),
+                    )
+                )
                 user_ids = [r[0] for r in result.all()]
 
                 if not user_ids:
@@ -218,7 +225,8 @@ async def cleanup_orphan_blobs(
                 for user_uuid in user_ids:
                     try:
                         cleaned = await _cleanup_for_user(
-                            db, user_uuid,
+                            db,
+                            user_uuid,
                         )
                         total_cleaned += cleaned
                     except Exception as exc:
@@ -243,7 +251,8 @@ async def cleanup_orphan_blobs(
 
             # ── Manual mode: single user, legacy int contract ─────────────
             return await _cleanup_for_user(
-                db, UUID(user_id),
+                db,
+                UUID(user_id),
             )
 
     except Exception:

@@ -18,6 +18,7 @@ Every test uses a mocked ``AsyncSurreal`` so no SurrealDB instance is needed.
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -94,13 +95,17 @@ def setup_traverse(mock_surreal: AsyncMock) -> Callable[..., None]:
     _entities: dict[str, dict] = {}
     _neighbors: dict[str, list[str]] = {}
 
-    def configure(*, entities: dict[str, dict], neighbors: dict[str, list[str]]) -> None:
+    def configure(
+        *, entities: dict[str, dict], neighbors: dict[str, list[str]]
+    ) -> None:
         _entities.clear()
         _entities.update(entities)
         _neighbors.clear()
         _neighbors.update(neighbors)
 
-        async def side_effect(query: str, params: dict[str, Any] | None = None) -> list[Any]:
+        async def side_effect(
+            query: str, params: dict[str, Any] | None = None
+        ) -> list[Any]:
             if not params:
                 return []
 
@@ -150,6 +155,25 @@ def make_entity_record(
     }
 
 
+def make_edge_record(
+    edge_type: str = "likes",
+    properties: dict[str, Any] | None = None,
+    edge_id: UUID | None = None,
+) -> dict[str, Any]:
+    """Build a dict that mimics a SurrealDB edge-table row."""
+    return {
+        "id": RecordID(edge_type, str(edge_id or uuid4())),
+        "in": RecordID("entity", str(ENTITY_ID)),
+        "out": RecordID("entity", str(TARGET_ID)),
+        "properties": properties or {},
+        "fact": "",
+        "confidence": 1.0,
+        "valid_from": None,
+        "valid_to": None,
+        "created_at": "2024-01-01T00:00:00",
+    }
+
+
 # ── Test Cases ───────────────────────────────────────────────────────────────
 
 
@@ -165,17 +189,19 @@ class TestSurrealGraphBackendSanitize:
 
     @staticmethod
     def test_sanitize_edge_type_invalid() -> None:
-        """Invalid names: spaces, dashes, leading digits, empty."""
-        for bad in ("two words", "dash-ed", "123abc", ""):
-            with pytest.raises(ValueError, match="Unsafe edge type"):
-                SurrealGraphBackend._sanitize_edge_type(bad)
+        """Unusable names normalize to snake_case; empty still raises."""
+        assert SurrealGraphBackend._sanitize_edge_type("two words") == "two_words"
+        assert SurrealGraphBackend._sanitize_edge_type("dash-ed") == "dash_ed"
+        assert SurrealGraphBackend._sanitize_edge_type("123abc") == "rel_123abc"
+        with pytest.raises(ValueError, match="has no usable characters"):
+            SurrealGraphBackend._sanitize_edge_type("")
 
     @staticmethod
     def test_sanitize_edge_type_sql_injection() -> None:
-        """Known SQL-like patterns are rejected."""
-        for bad in ("DROP TABLE", "1; SELECT *", "'; DELETE"):
-            with pytest.raises(ValueError, match="Unsafe edge type"):
-                SurrealGraphBackend._sanitize_edge_type(bad)
+        """Injection-shaped names are neutralized into safe tokens, not kept."""
+        assert SurrealGraphBackend._sanitize_edge_type("DROP TABLE") == "drop_table"
+        assert SurrealGraphBackend._sanitize_edge_type("1; SELECT *") == "rel_1_select"
+        assert SurrealGraphBackend._sanitize_edge_type("'; DELETE") == "delete"
 
 
 @pytest.mark.unit
@@ -519,16 +545,146 @@ class TestSurrealGraphBackendRelationships:
     @staticmethod
     async def test_create_relationship_invalid_type(
         backend: SurrealGraphBackend,
+        mock_surreal: AsyncMock,
     ) -> None:
-        """Invalid edge type name raises ``ValueError``."""
-        with pytest.raises(ValueError, match="Unsafe edge type"):
-            await backend.create_relationship(
-                user_id=ORG_ID,
-                project_id=PROJ_ID,
-                source_id=ENTITY_ID,
-                target_id=TARGET_ID,
-                relationship_type="bad type with spaces",
-            )
+        """Multi-word type normalizes; original label kept in properties."""
+        edge_record = make_edge_record(
+            "bad_type_with_spaces",
+            properties={"predicate_label": "bad type with spaces"},
+        )
+        mock_surreal.query_raw.return_value = {
+            "result": [
+                {"status": "OK", "result": []},
+                {"status": "OK", "result": [edge_record]},
+            ],
+            "time": "1ms",
+        }
+
+        result = await backend.create_relationship(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="bad type with spaces",
+        )
+
+        query = mock_surreal.query_raw.call_args[0][0]
+        assert "FROM bad_type_with_spaces" in query
+        assert "RELATE $source_id -> bad_type_with_spaces -> $target_id" in query
+        params = mock_surreal.query_raw.call_args[0][1]
+        assert params["properties"] == {"predicate_label": "bad type with spaces"}
+        assert result["type"] == "bad_type_with_spaces"
+        assert result["properties"]["predicate_label"] == "bad type with spaces"
+
+    @staticmethod
+    async def test_create_relationship_multiword_predicate_label(
+        backend: SurrealGraphBackend,
+        mock_surreal: AsyncMock,
+    ) -> None:
+        """``fixed on`` is stored as ``fixed_on`` with the label preserved."""
+        edge_record = make_edge_record(
+            "fixed_on", properties={"predicate_label": "fixed on"}
+        )
+        mock_surreal.query_raw.return_value = {
+            "result": [
+                {"status": "OK", "result": []},
+                {"status": "OK", "result": [edge_record]},
+            ],
+            "time": "1ms",
+        }
+
+        result = await backend.create_relationship(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="fixed on",
+        )
+
+        query = mock_surreal.query_raw.call_args[0][0]
+        assert "RELATE $source_id -> fixed_on -> $target_id" in query
+        params = mock_surreal.query_raw.call_args[0][1]
+        assert params["properties"]["predicate_label"] == "fixed on"
+        assert result["type"] == "fixed_on"
+        assert result["properties"]["predicate_label"] == "fixed on"
+
+    @staticmethod
+    async def test_create_relationship_valid_type_no_predicate_label(
+        backend: SurrealGraphBackend,
+        mock_surreal: AsyncMock,
+    ) -> None:
+        """Already-valid type is unchanged and gains no ``predicate_label``."""
+        edge_record = make_edge_record("fixed_on", properties={})
+        mock_surreal.query_raw.return_value = {
+            "result": [
+                {"status": "OK", "result": []},
+                {"status": "OK", "result": [edge_record]},
+            ],
+            "time": "1ms",
+        }
+
+        result = await backend.create_relationship(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="fixed_on",
+        )
+
+        query = mock_surreal.query_raw.call_args[0][0]
+        assert "RELATE $source_id -> fixed_on -> $target_id" in query
+        params = mock_surreal.query_raw.call_args[0][1]
+        assert params["properties"] == {}
+        assert "predicate_label" not in result["properties"]
+
+    @staticmethod
+    async def test_create_relationship_hyphenated_reupsert_merges(
+        backend: SurrealGraphBackend,
+        mock_surreal: AsyncMock,
+    ) -> None:
+        """``fixed-on`` normalizes to the same edge table as ``fixed on``.
+
+        Collision semantics pinned: both spellings address the
+        ``fixed_on`` table (and its existing-edge UPDATE branch), so the
+        second upsert hits the first edge instead of creating a parallel
+        one.
+        """
+        shared_edge_id = uuid4()
+        edge_record = make_edge_record(
+            "fixed_on",
+            properties={"predicate_label": "fixed on"},
+            edge_id=shared_edge_id,
+        )
+        mock_surreal.query_raw.return_value = {
+            "result": [
+                {"status": "OK", "result": []},
+                {"status": "OK", "result": [edge_record]},
+            ],
+            "time": "1ms",
+        }
+
+        await backend.create_relationship(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="fixed on",
+        )
+        await backend.create_relationship(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="fixed-on",
+        )
+
+        queries = [call[0][0] for call in mock_surreal.query_raw.call_args_list]
+        assert len(queries) == 2
+        for query in queries:
+            assert "FROM fixed_on" in query
+            assert "RELATE $source_id -> fixed_on -> $target_id" in query
+        second_params = mock_surreal.query_raw.call_args_list[1][0][1]
+        assert second_params["properties"]["predicate_label"] == "fixed-on"
 
     @staticmethod
     async def test_create_relationship_error(
@@ -546,6 +702,27 @@ class TestSurrealGraphBackendRelationships:
                 target_id=TARGET_ID,
                 relationship_type="likes",
             )
+
+    @staticmethod
+    async def test_expire_relationships_matching_multiword_type(
+        backend: SurrealGraphBackend,
+        mock_surreal: AsyncMock,
+    ) -> None:
+        """``fixed on`` expires the ``fixed_on`` edge created from it."""
+        mock_surreal.query.return_value = [make_edge_record("fixed_on")]
+
+        result = await backend.expire_relationships_matching(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="fixed on",
+            at_time=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+
+        assert result == 1
+        query = mock_surreal.query.call_args[0][0]
+        assert "UPDATE fixed_on" in query
 
 
 @pytest.mark.unit
@@ -614,21 +791,50 @@ class TestSurrealGraphBackendTraversal:
         assert "valid_to" in query
 
     @staticmethod
+    async def test_traverse_multiword_edge_type_normalizes(
+        backend: SurrealGraphBackend,
+        setup_traverse: Callable[..., None],
+        mock_surreal: AsyncMock,
+    ) -> None:
+        """``fixed on`` traverses the ``fixed_on`` edge created from it."""
+        setup_traverse(
+            entities={
+                str(ENTITY_ID): make_entity_record(entity_id=ENTITY_ID, name="Start"),
+                str(NEIGHBOR_ID): make_entity_record(
+                    entity_id=NEIGHBOR_ID, name="Neighbor"
+                ),
+            },
+            neighbors={str(ENTITY_ID): [str(NEIGHBOR_ID)]},
+        )
+
+        await backend.traverse(
+            ORG_ID,
+            PROJ_ID,
+            ENTITY_ID,
+            max_depth=2,
+            edge_types=["fixed on"],
+        )
+
+        queries = [call[0][0] for call in mock_surreal.query.call_args_list]
+        assert any("->fixed_on[" in query for query in queries)
+
+    @staticmethod
     async def test_traverse_empty_edge_types(
         backend: SurrealGraphBackend,
     ) -> None:
         """Empty edge_types list returns just the start node (no BFS)."""
         # We need to mock get_entity — it is called inside the empty edge_types branch
         bk = backend
-        start_record = make_entity_record(entity_id=ENTITY_ID, name="Start")
-        bk.get_entity = AsyncMock(return_value={
-            "id": str(ENTITY_ID),
-            "name": "Start",
-            "type": "Person",
-            "summary": "",
-            "attributes": {},
-            "created_at": "2024-01-01T00:00:00",
-        })
+        bk.get_entity = AsyncMock(
+            return_value={
+                "id": str(ENTITY_ID),
+                "name": "Start",
+                "type": "Person",
+                "summary": "",
+                "attributes": {},
+                "created_at": "2024-01-01T00:00:00",
+            }
+        )
 
         result = await bk.traverse(
             ORG_ID,
@@ -759,7 +965,9 @@ class TestSurrealGraphBackendSearchAndListing:
     ) -> None:
         """More items than limit → overflow detected, cursor returned."""
         records = [
-            make_entity_record(entity_id=UUID(f"00000000-0000-0000-0000-{i:012d}"), name=f"E{i}")
+            make_entity_record(
+                entity_id=UUID(f"00000000-0000-0000-0000-{i:012d}"), name=f"E{i}"
+            )
             for i in range(6)
         ]
         mock_surreal.query.return_value = records  # 6 items, limit=5 → overflow
@@ -814,6 +1022,40 @@ class TestSurrealGraphBackendSearchAndListing:
         assert len(result["items"]) == 1
         assert result["items"][0]["source_id"] == str(ENTITY_ID)
         assert result["items"][0]["target_id"] == str(TARGET_ID)
+
+    @staticmethod
+    async def test_list_entity_edges_multiword_predicate(
+        backend: SurrealGraphBackend,
+        mock_surreal: AsyncMock,
+    ) -> None:
+        """``fixed on`` lists the ``fixed_on`` edge created from it."""
+        record = make_edge_record(
+            "fixed_on", properties={"predicate_label": "fixed on"}
+        )
+        record["edge_table_name"] = "fixed_on"
+        mock_surreal.query.return_value = [record]
+
+        result = await backend.list_entity_edges(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            entity_id=ENTITY_ID,
+            predicate="fixed on",
+        )
+
+        query = mock_surreal.query.call_args[0][0]
+        assert "->fixed_on[" in query
+        assert len(result["items"]) == 1
+        assert result["items"][0]["type"] == "fixed_on"
+        assert result["items"][0]["properties"]["predicate_label"] == "fixed on"
+
+        # A predicate with no usable characters still fails validation.
+        with pytest.raises(ValidationError, match="Invalid predicate"):
+            await backend.list_entity_edges(
+                user_id=ORG_ID,
+                project_id=PROJ_ID,
+                entity_id=ENTITY_ID,
+                predicate="!!!",
+            )
 
 
 @pytest.mark.unit

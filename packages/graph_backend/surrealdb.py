@@ -19,13 +19,15 @@ Usage::
     await surreal.use("openzync", "openzync")
 
     backend = SurrealGraphBackend(surreal=surreal)
-    entity = await backend.create_entity(UUID(...), UUID(...), name="Acme", entity_type="company")
+    entity = await backend.create_entity(
+        UUID(...), UUID(...), name="Acme", entity_type="company"
+    )
 """
 
 from __future__ import annotations
 
 import base64
-import re
+import contextlib
 from collections import deque
 from datetime import UTC, datetime
 from typing import Any
@@ -50,7 +52,11 @@ from core.exceptions import (
     ValidationError,
 )
 from core.sorting import SortSpec
-from packages.graph_backend.interface import GraphBackend, bfs_dedupe_sort
+from packages.graph_backend.interface import (
+    GraphBackend,
+    bfs_dedupe_sort,
+    normalize_edge_type,
+)
 
 SURREAL_NODE_SORTABLE = {
     "name": "name",
@@ -100,9 +106,6 @@ def _resolve_surreal_sort(
 logger = structlog.get_logger(__name__)
 
 # ── Constants ──────────────────────────────────────────────────────────────
-
-_SAFE_EDGE_TYPE_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
-"""Regex that accepts only safe SurrealDB table-name characters."""
 
 MAX_TRAVERSAL_DEPTH: int = 5
 """Hard cap on BFS depth to prevent unbounded queries."""
@@ -170,7 +173,8 @@ DEFINE FIELD observation_metadata ON observation TYPE object FLEXIBLE DEFAULT {}
 DEFINE FIELD created_at ON observation TYPE datetime DEFAULT time::now();
 DEFINE FIELD updated_at ON observation TYPE datetime VALUE time::now();
 DEFINE INDEX idx_observation_dedup ON observation
-    FIELDS user_id, project_id, subject_entity_id, observation_type, related_entity_id UNIQUE;
+    FIELDS user_id, project_id, subject_entity_id, observation_type,
+        related_entity_id UNIQUE;
 """
 
 # ── Pagination helpers ────────────────────────────────────────────────────
@@ -241,26 +245,22 @@ class SurrealGraphBackend(GraphBackend):
 
     @staticmethod
     def _sanitize_edge_type(name: str) -> str:
-        """Validate and return a SurrealDB-safe edge type name.
+        """Return a SurrealDB-safe edge type by normalizing ``name``.
 
-        Edge type names become SurrealDB table names via ``RELATE``.
-        Only alphanumeric characters and underscores are allowed.
-
-        Args:
-            name: The edge type name to validate.
-
-        Returns:
-            The same name if valid.
-
-        Raises:
-            ValueError: If the name contains unsafe characters.
+        Thin wrapper over the shared
+        :func:`packages.graph_backend.interface.normalize_edge_type` —
+        normalization is the sanitization (multi-word LLM predicates
+        become single ``snake_case`` tokens instead of raising), and
+        pre-checks and creation both route through here so they always
+        agree on the type.
         """
-        if not _SAFE_EDGE_TYPE_RE.match(name):
-            raise ValueError(
-                f"Unsafe edge type name: {name!r}. "
-                "Only [a-zA-Z0-9_] characters are allowed."
+        normalized = normalize_edge_type(name)
+        if normalized != name:
+            logger.info(
+                "surreal_graph.edge_type_normalized",
+                extra={"original": name, "normalized": normalized},
             )
-        return name
+        return normalized
 
     async def _ensure_schema(self) -> None:
         """Idempotently create the SurrealDB schema on first use.
@@ -387,9 +387,13 @@ class SurrealGraphBackend(GraphBackend):
             "source_id": cls._record_id_to_str(row.get("in")),
             "target_id": cls._record_id_to_str(row.get("out")),
             "type": edge_type,
-            "properties": row.get("properties") if row.get("properties") is not None else {},
+            "properties": row.get("properties")
+            if row.get("properties") is not None
+            else {},
             "fact": row.get("fact") if row.get("fact") is not None else "",
-            "confidence": float(row["confidence"]) if row.get("confidence") is not None else 1.0,
+            "confidence": float(row["confidence"])
+            if row.get("confidence") is not None
+            else 1.0,
             "valid_from": cls._to_iso(row.get("valid_from")),
             "valid_to": cls._to_iso(row.get("valid_to")),
             "created_at": cls._to_iso(row.get("created_at")),
@@ -411,14 +415,18 @@ class SurrealGraphBackend(GraphBackend):
             "related_entity_id": row.get("related_entity_id") or None,
             "observation_type": row.get("observation_type", ""),
             "content": row.get("content", ""),
-            "confidence": float(row["confidence"]) if row.get("confidence") is not None else 0.0,
+            "confidence": float(row["confidence"])
+            if row.get("confidence") is not None
+            else 0.0,
             "supporting_fact_ids": (
                 [str(fid) for fid in row["supporting_fact_ids"]]
-                if row.get("supporting_fact_ids") else []
+                if row.get("supporting_fact_ids")
+                else []
             ),
             "supporting_relationship_ids": (
                 [str(rid) for rid in row["supporting_relationship_ids"]]
-                if row.get("supporting_relationship_ids") else []
+                if row.get("supporting_relationship_ids")
+                else []
             ),
             "valid_from": cls._to_iso(row.get("valid_from")),
             "valid_to": cls._to_iso(row.get("valid_to")),
@@ -468,14 +476,10 @@ class SurrealGraphBackend(GraphBackend):
         # Inline response validation (avoids calling SDK methods that are
         # mocked as async in tests, causing unawaited-coroutine warnings).
         if not isinstance(response, dict) or response.get("error"):
-            raise SurrealError(
-                str(response.get("error", "Invalid query response"))
-            )
+            raise SurrealError(str(response.get("error", "Invalid query response")))
         results: list[dict[str, Any]] = response.get("result", [])
         if not results:
-            raise SurrealError(
-                "Query returned no result statements"
-            )
+            raise SurrealError("Query returned no result statements")
         for stmt in results:
             if stmt.get("status") == "ERR":
                 raise parse_query_error(stmt)
@@ -766,7 +770,7 @@ class SurrealGraphBackend(GraphBackend):
                   AND user_id = $user_id
                   AND project_id = $project_id
                 RETURN AFTER;
-                """,
+                """,  # noqa: S608 - set_clause internal literals; values $-bound
                 params,
             )
             rows = result
@@ -807,19 +811,21 @@ class SurrealGraphBackend(GraphBackend):
         valid_from: datetime | None = None,
         valid_to: datetime | None = None,
     ) -> dict:
-        """Create or update a directed relationship between two entities.
+        r"""Create or update a directed relationship between two entities.
 
         Uses the ``LET + IF/THEN/ELSE`` pattern for an atomic upsert on the
-        edge table named after ``relationship_type`` (validated via
+        edge table named after ``relationship_type`` (normalized via
         :meth:`_sanitize_edge_type`).  If the edge already exists (same
         ``in`` and ``out``), its properties, confidence (max), and temporal
         fields are updated.  Otherwise a new edge is ``RELATE``\\ d.
+        When normalization changes the label, the original predicate is
+        preserved inside ``properties`` as ``predicate_label``
+        (additive; valid labels unchanged).
 
         Returns:
             The created or updated relationship dict.
 
         Raises:
-            ValueError: If ``relationship_type`` contains unsafe characters.
             ExternalServiceError: If the SurrealQL upsert fails.
         """
         await self._ensure_schema()
@@ -829,12 +835,20 @@ class SurrealGraphBackend(GraphBackend):
         source_rid = RecordID("entity", str(source_id))
         target_rid = RecordID("entity", str(target_id))
 
+        effective_properties: dict[str, Any] = (
+            dict(properties) if properties is not None else {}
+        )
+        if safe_type != relationship_type:
+            # Unconditional: the stored original must win over any
+            # caller-supplied predicate_label.
+            effective_properties["predicate_label"] = relationship_type
+
         params: dict[str, Any] = {
             "user_id": str(user_id),
             "project_id": str(project_id),
             "source_id": source_rid,
             "target_id": target_rid,
-            "properties": properties if properties is not None else {},
+            "properties": effective_properties,
             "confidence": confidence if confidence is not None else 1.0,
             "valid_from": valid_from.isoformat() if valid_from else None,
             "valid_to": valid_to.isoformat() if valid_to else None,
@@ -868,7 +882,7 @@ class SurrealGraphBackend(GraphBackend):
                 updated_at: time::now()
             }})
         END;
-        """
+        """  # noqa: S608 - safe_type sanitized; values $-bound
 
         try:
             result = await self._query_last(query, params)
@@ -934,6 +948,10 @@ class SurrealGraphBackend(GraphBackend):
         ``[valid_from, valid_to]`` window at ``as_of``, are followed.
 
         Args:
+            user_id: User scope.
+            project_id: Project scope.
+            start_node_id: UUID of the node to begin traversal from.
+            max_depth: Maximum number of edge hops (default 2).
             edge_types: ``None`` = all edge types; empty list = no edges
                 (returns just the start node); specific list = filter by type.
             as_of: Effective-at timestamp (UTC).  ``None`` means now.
@@ -992,8 +1010,12 @@ class SurrealGraphBackend(GraphBackend):
                     for et in edge_types:
                         safe_et = self._sanitize_edge_type(et)
                         et_result = await self._surreal.query(
-                            f"SELECT VALUE ->{safe_et}[WHERE {edge_filter}]->entity.id FROM $current_id;",
-                            {"current_id": RecordID("entity", current_id), "as_of": as_of_str},
+                            f"SELECT VALUE ->{safe_et}"  # noqa: S608 - et sanitized
+                            f"[WHERE {edge_filter}]->entity.id FROM $current_id;",
+                            {
+                                "current_id": RecordID("entity", current_id),
+                                "as_of": as_of_str,
+                            },
                         )
                         # SDK 2.0 returns a graph-traversal VALUE as a nested
                         # array ([[RecordID, ...]]); older shapes were flat.
@@ -1003,12 +1025,16 @@ class SurrealGraphBackend(GraphBackend):
                             if et_result and isinstance(et_result[0], list)
                             else et_result
                         )
-                        for row in (rows if rows is not None else []):
+                        for row in rows if rows is not None else []:
                             neighbour_ids.add(self._record_id_to_str(row))
                 else:
                     et_result = await self._surreal.query(
-                        f"SELECT VALUE ->?[WHERE {edge_filter}]->entity.id FROM $current_id;",
-                        {"current_id": RecordID("entity", current_id), "as_of": as_of_str},
+                        f"SELECT VALUE ->?"  # noqa: S608 - internal filter lit.
+                        f"[WHERE {edge_filter}]->entity.id FROM $current_id;",
+                        {
+                            "current_id": RecordID("entity", current_id),
+                            "as_of": as_of_str,
+                        },
                     )
                     neighbour_ids = set()
                     rows = (
@@ -1016,7 +1042,7 @@ class SurrealGraphBackend(GraphBackend):
                         if et_result and isinstance(et_result[0], list)
                         else et_result
                     )
-                    for row in (rows if rows is not None else []):
+                    for row in rows if rows is not None else []:
                         neighbour_ids.add(self._record_id_to_str(row))
 
                 for nid in neighbour_ids:
@@ -1032,7 +1058,8 @@ class SurrealGraphBackend(GraphBackend):
                     exc_info=True,
                 )
                 raise GraphBackendUnavailableError(
-                    f"SurrealDB graph traversal neighbour fetch failed for entity {current_id}."
+                    f"SurrealDB graph traversal neighbour fetch failed "
+                    f"for entity {current_id}."
                 ) from exc
 
         return nodes
@@ -1079,14 +1106,16 @@ class SurrealGraphBackend(GraphBackend):
                   AND ($entity_types_null OR entity_type IN $entity_types)
                 ORDER BY score DESC
                 LIMIT {limit} START {offset};
-                """,
+                """,  # noqa: S608 - limit/offset ints; values $-bound
                 params,
             )
             rows = result if result is not None else []
             entities = []
             for row in rows:
                 entity = self._row_to_entity(row)
-                entity["score"] = float(row.get("score") if row.get("score") is not None else 0.0)
+                entity["score"] = float(
+                    row.get("score") if row.get("score") is not None else 0.0
+                )
                 entities.append(entity)
             return entities
         except Exception as exc:
@@ -1144,9 +1173,7 @@ class SurrealGraphBackend(GraphBackend):
             "project_id": str(project_id),
         }
 
-        where_clause = (
-            "user_id = $user_id AND project_id = $project_id"
-        )
+        where_clause = "user_id = $user_id AND project_id = $project_id"
 
         if entity_type:
             where_clause += " AND entity_type = $entity_type"
@@ -1159,7 +1186,7 @@ class SurrealGraphBackend(GraphBackend):
                 WHERE {where_clause}
                 ORDER BY {order_clause}, id ASC
                 LIMIT {limit + 1} START {offset};
-                """,
+                """,  # noqa: S608 - where/order allowlisted; limit/offset ints
                 params,
             )
             rows = result if result is not None else []
@@ -1227,7 +1254,8 @@ class SurrealGraphBackend(GraphBackend):
         }
 
         safe_pred = ""
-        # ValidationError sources must stay above the try (ValidationError is not a ValueError; in-try raises would 502).
+        # ValidationError sources must stay above the try (ValidationError is
+        # not a ValueError; in-try raises would 502).
         if predicate:
             try:
                 safe_pred = self._sanitize_edge_type(predicate)
@@ -1244,10 +1272,11 @@ class SurrealGraphBackend(GraphBackend):
                 result = await self._surreal.query(
                     f"""
                     SELECT *, meta::tb(id) AS edge_table_name
-                    FROM (SELECT VALUE ->{safe_pred}[WHERE invalid_at IS NONE] FROM $eid)
+                    FROM (SELECT VALUE ->{safe_pred}[WHERE invalid_at IS NONE]
+                        FROM $eid)
                     ORDER BY {order_clause}, id ASC
                     LIMIT {limit + 1} START {offset};
-                    """,
+                    """,  # noqa: S608 - pred sanitized; order allowlist; ints
                     params,
                 )
             else:
@@ -1257,7 +1286,7 @@ class SurrealGraphBackend(GraphBackend):
                     FROM (SELECT VALUE <->?[WHERE invalid_at IS NONE] FROM $eid)
                     ORDER BY {order_clause}, id ASC
                     LIMIT {limit + 1} START {offset};
-                    """,
+                    """,  # noqa: S608 - order allowlisted; limit/offset ints
                     params,
                 )
 
@@ -1270,7 +1299,8 @@ class SurrealGraphBackend(GraphBackend):
                 next_cursor = _encode_offset_cursor(offset + len(items))
 
             return {"items": items, "next_cursor": next_cursor, "has_more": has_more}
-        # ValidationError sources must stay above the try (ValidationError is not a ValueError; in-try raises would 502).
+        # ValidationError sources must stay above the try (ValidationError is
+        # not a ValueError; in-try raises would 502).
         except ValueError:
             raise
         except Exception as exc:
@@ -1327,6 +1357,12 @@ class SurrealGraphBackend(GraphBackend):
           4. Sort by distance ascending and limit.
 
         Args:
+            user_id: User scope.
+            project_id: Project scope.
+            query: Free-text search string.
+            match_limit: Max entities to match before traversal.
+            max_depth: Max BFS depth from each matched entity.
+            max_results: Max total results to return.
             as_of: Effective-at timestamp (UTC) for edge filtering — only
                 edges valid at ``as_of`` are traversed.  ``None`` = now.
 
@@ -1382,7 +1418,8 @@ class SurrealGraphBackend(GraphBackend):
                         exc_info=True,
                     )
                     raise GraphBackendUnavailableError(
-                        f"SurrealDB traverse failed for entity {entity_id_str} during retrieve_graph."
+                        f"SurrealDB traverse failed for entity {entity_id_str} "
+                        f"during retrieve_graph."
                     ) from exc
 
             return bfs_dedupe_sort(matched_entities, related_by_id, max_results)
@@ -1486,7 +1523,8 @@ class SurrealGraphBackend(GraphBackend):
                 },
             )
             raise ExternalServiceError(
-                message=f"Failed to link entity {entity_id} to episode {episode_id}: {exc}",
+                message=f"Failed to link entity {entity_id} to episode "
+                f"{episode_id}: {exc}",
                 detail={
                     "user_id": str(user_id),
                     "episode_id": str(episode_id),
@@ -1730,7 +1768,7 @@ class SurrealGraphBackend(GraphBackend):
         project_id: UUID,
         min_co_count: int = 2,
     ) -> list[dict[str, Any]]:
-        """Find entity pairs that co-appear in episodes above a threshold.
+        r"""Find entity pairs that co-appear in episodes above a threshold.
 
         SurrealDB does not support self-joins on edge tables in a single
         SurrealQL statement, so this is implemented as a **two-step** approach:
@@ -1763,7 +1801,9 @@ class SurrealGraphBackend(GraphBackend):
                 """,
                 params,
             )
-            episode_rids: list[Any] = episode_result if episode_result is not None else []
+            episode_rids: list[Any] = (
+                episode_result if episode_result is not None else []
+            )
 
             if not episode_rids:
                 return []
@@ -1782,7 +1822,9 @@ class SurrealGraphBackend(GraphBackend):
                     """,
                     {"ep_rid": ep_rid},
                 )
-                entity_rids: list[Any] = entity_result if entity_result is not None else []
+                entity_rids: list[Any] = (
+                    entity_result if entity_result is not None else []
+                )
                 # Skip episodes with fewer than 2 entities
                 if len(entity_rids) < 2:
                     continue
@@ -1791,8 +1833,12 @@ class SurrealGraphBackend(GraphBackend):
                 for er in entity_rids:
                     eid_str = self._record_id_to_str(er)
                     if eid_str and eid_str not in entity_name_cache:
-                        entity = await self.get_entity(user_id, project_id, UUID(eid_str))
-                        entity_name_cache[eid_str] = entity.get("name", eid_str) if entity else eid_str
+                        entity = await self.get_entity(
+                            user_id, project_id, UUID(eid_str)
+                        )
+                        entity_name_cache[eid_str] = (
+                            entity.get("name", eid_str) if entity else eid_str
+                        )
 
                 # Build all pairs within this episode
                 eid_strs = sorted(
@@ -1807,13 +1853,15 @@ class SurrealGraphBackend(GraphBackend):
             results: list[dict[str, Any]] = []
             for (a_id, b_id), count in pair_counts.items():
                 if count >= min_co_count:
-                    results.append({
-                        "entity_a_id": a_id,
-                        "entity_a_name": entity_name_cache.get(a_id, a_id),
-                        "entity_b_id": b_id,
-                        "entity_b_name": entity_name_cache.get(b_id, b_id),
-                        "co_count": count,
-                    })
+                    results.append(
+                        {
+                            "entity_a_id": a_id,
+                            "entity_a_name": entity_name_cache.get(a_id, a_id),
+                            "entity_b_id": b_id,
+                            "entity_b_name": entity_name_cache.get(b_id, b_id),
+                            "co_count": count,
+                        }
+                    )
 
             results.sort(key=lambda x: x["co_count"], reverse=True)
             return results
@@ -1940,7 +1988,8 @@ class SurrealGraphBackend(GraphBackend):
                 rid_str = self._record_id_to_str(row.get("id"))
                 if rid_str in seen:
                     continue
-                # Skip has_entity edges — they are episode-entity links, not graph relationships
+                # Skip has_entity edges — they are episode-entity links,
+                # not graph relationships
                 edge_table = row.get("edge_table_name") or ""
                 if edge_table == "has_entity":
                     continue
@@ -2043,7 +2092,7 @@ class SurrealGraphBackend(GraphBackend):
         canonical_id: UUID,
         merged_ids: list[UUID],
     ) -> dict[str, Any]:
-        """Merge duplicate entities: rewire all edges to canonical, soft-delete merged.
+        r"""Merge duplicate entities: rewire all edges to canonical, soft-delete merged.
 
         SurrealDB cannot atomically rewire edge ``in``/``out`` RecordID fields
         in a single statement.  The implementation uses a **multi-step Python
@@ -2100,10 +2149,14 @@ class SurrealGraphBackend(GraphBackend):
                         "project_id": str(project_id),
                     },
                 )
-                for edge_row in (out_result if out_result is not None else []):
+                for edge_row in out_result if out_result is not None else []:
                     edge_table = edge_row.get("edge_table_name", "")
                     if not edge_table or edge_table == "has_entity":
                         continue  # skip episode-entity links
+                    # DB-derived name is interpolated below — sanitize for
+                    # parity with the FalkorDB merge path (already-normalized
+                    # names pass through the identity path unchanged).
+                    edge_table = self._sanitize_edge_type(edge_table)
                     target_rid = edge_row.get("out")
                     properties = edge_row.get("properties") or {}
                     confidence = edge_row.get("confidence") or 1.0
@@ -2151,10 +2204,11 @@ class SurrealGraphBackend(GraphBackend):
                         "project_id": str(project_id),
                     },
                 )
-                for edge_row in (in_result if in_result is not None else []):
+                for edge_row in in_result if in_result is not None else []:
                     edge_table = edge_row.get("edge_table_name", "")
                     if not edge_table or edge_table == "has_entity":
                         continue
+                    edge_table = self._sanitize_edge_type(edge_table)
                     source_rid = edge_row.get("in")
                     properties = edge_row.get("properties") or {}
                     confidence = edge_row.get("confidence") or 1.0
@@ -2203,13 +2257,15 @@ class SurrealGraphBackend(GraphBackend):
                         "project_id": str(project_id),
                     },
                 )
-                for edge_info in (out_del_result if out_del_result is not None else []):
+                for edge_info in out_del_result if out_del_result is not None else []:
                     eid = edge_info.get("id")
                     et = edge_info.get("edge_table_name", "")
                     if eid is None or not et or et == "has_entity":
                         continue
+                    # DB-derived name: sanitize (identity for valid names).
+                    et = self._sanitize_edge_type(et)
                     await self._surreal.query(
-                        f"DELETE FROM {et} WHERE id = $eid;",
+                        f"DELETE FROM {et} WHERE id = $eid;",  # noqa: S608 - sanitized
                         {"eid": eid},
                     )
                     deleted_count += 1
@@ -2226,13 +2282,15 @@ class SurrealGraphBackend(GraphBackend):
                         "project_id": str(project_id),
                     },
                 )
-                for edge_info in (in_del_result if in_del_result is not None else []):
+                for edge_info in in_del_result if in_del_result is not None else []:
                     eid = edge_info.get("id")
                     et = edge_info.get("edge_table_name", "")
                     if eid is None or not et or et == "has_entity":
                         continue
+                    # DB-derived name: sanitize (identity for valid names).
+                    et = self._sanitize_edge_type(et)
                     await self._surreal.query(
-                        f"DELETE FROM {et} WHERE id = $eid;",
+                        f"DELETE FROM {et} WHERE id = $eid;",  # noqa: S608 - sanitized
                         {"eid": eid},
                     )
                     deleted_count += 1
@@ -2260,7 +2318,8 @@ class SurrealGraphBackend(GraphBackend):
             # Step 4: Delete duplicate relationships (same source, target, type)
             # Iterate each edge table that had rewires and remove dups
             # This is done by querying for duplicate edges and keeping only the first
-            # ⚠️ Performance: this iterates edge tables, which is acceptable for batch merge
+            # ⚠️ Performance: this iterates edge tables, which is acceptable
+            # for batch merge
 
             logger.info(
                 "surreal_graph.entities_merged",
@@ -2416,12 +2475,12 @@ class SurrealGraphBackend(GraphBackend):
         subject_id_str = str(subject_entity_id)
         related_id_str = str(related_entity_id) if related_entity_id is not None else ""
         fact_ids = (
-            [str(fid) for fid in supporting_fact_ids]
-            if supporting_fact_ids else []
+            [str(fid) for fid in supporting_fact_ids] if supporting_fact_ids else []
         )
         rel_ids = (
             [str(rid) for rid in supporting_relationship_ids]
-            if supporting_relationship_ids else []
+            if supporting_relationship_ids
+            else []
         )
 
         query = """
@@ -2555,9 +2614,7 @@ class SurrealGraphBackend(GraphBackend):
             "project_id": str(project_id),
         }
 
-        where_clause = (
-            "user_id = $user_id AND project_id = $project_id"
-        )
+        where_clause = "user_id = $user_id AND project_id = $project_id"
 
         if subject_entity_id is not None:
             where_clause += " AND subject_entity_id = $subject_id"
@@ -2573,7 +2630,7 @@ class SurrealGraphBackend(GraphBackend):
                 WHERE {where_clause}
                 ORDER BY {order_clause}, id ASC
                 LIMIT {limit + 1} START {offset};
-                """,
+                """,  # noqa: S608 - where/order allowlisted; limit/offset ints
                 params,
             )
             rows = result if result is not None else []
@@ -2591,7 +2648,9 @@ class SurrealGraphBackend(GraphBackend):
                 extra={
                     "user_id": str(user_id),
                     "project_id": str(project_id),
-                    "subject_entity_id": str(subject_entity_id) if subject_entity_id else None,
+                    "subject_entity_id": str(subject_entity_id)
+                    if subject_entity_id
+                    else None,
                     "observation_type": observation_type,
                     "error": str(exc),
                 },
@@ -2657,7 +2716,8 @@ class SurrealGraphBackend(GraphBackend):
                 },
             )
             raise ExternalServiceError(
-                message=f"Failed to get appearance timestamps for entity {entity_id}: {exc}",
+                message=f"Failed to get appearance timestamps for entity "
+                f"{entity_id}: {exc}",
                 detail={
                     "user_id": str(user_id),
                     "entity_id": str(entity_id),
@@ -2704,13 +2764,11 @@ class SurrealGraphBackend(GraphBackend):
                 },
             )
             ids: list[UUID] = []
-            for row in (result if result is not None else []):
+            for row in result if result is not None else []:
                 rid_str = self._record_id_to_str(row.get("id"))
                 if rid_str:
-                    try:
+                    with contextlib.suppress(ValueError, AttributeError):
                         ids.append(UUID(rid_str))
-                    except (ValueError, AttributeError):
-                        pass
 
             # Reverse direction: edges from B to A
             result_rev = await self._surreal.query(
@@ -2729,13 +2787,11 @@ class SurrealGraphBackend(GraphBackend):
                     "project_id": str(project_id),
                 },
             )
-            for row in (result_rev if result_rev is not None else []):
+            for row in result_rev if result_rev is not None else []:
                 rid_str = self._record_id_to_str(row.get("id"))
                 if rid_str:
-                    try:
+                    with contextlib.suppress(ValueError, AttributeError):
                         ids.append(UUID(rid_str))
-                    except (ValueError, AttributeError):
-                        pass
 
             return ids
         except Exception as exc:
@@ -2976,7 +3032,6 @@ class SurrealGraphBackend(GraphBackend):
             Number of edges invalidated by this call (0 on replay).
 
         Raises:
-            ValueError: If ``relationship_type`` contains unsafe characters.
             ExternalServiceError: If the UPDATE fails for any other reason.
         """
         await self._ensure_schema()
@@ -3006,7 +3061,7 @@ class SurrealGraphBackend(GraphBackend):
                   AND project_id = $project_id
                   AND invalid_at IS NONE
                 RETURN BEFORE;
-                """,
+                """,  # noqa: S608 - safe_type sanitized; values $-bound
                 params,
             )
             updated = result if result is not None else []

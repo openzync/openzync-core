@@ -17,7 +17,9 @@ needed.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
@@ -215,17 +217,19 @@ class TestFalkorGraphBackendSanitize:
 
     @staticmethod
     def test_sanitize_edge_type_invalid() -> None:
-        """Invalid names: spaces, dashes, leading digits, empty."""
-        for bad in ("two words", "dash-ed", "123abc", ""):
-            with pytest.raises(ValueError, match="Unsafe edge type"):
-                FalkorGraphBackend._sanitize_edge_type(bad)
+        """Unusable names normalize to snake_case; empty still raises."""
+        assert FalkorGraphBackend._sanitize_edge_type("two words") == "two_words"
+        assert FalkorGraphBackend._sanitize_edge_type("dash-ed") == "dash_ed"
+        assert FalkorGraphBackend._sanitize_edge_type("123abc") == "rel_123abc"
+        with pytest.raises(ValueError, match="has no usable characters"):
+            FalkorGraphBackend._sanitize_edge_type("")
 
     @staticmethod
     def test_sanitize_edge_type_sql_injection() -> None:
-        """Known SQL-like patterns are rejected."""
-        for bad in ("DROP TABLE", "1; SELECT *", "'; DELETE"):
-            with pytest.raises(ValueError, match="Unsafe edge type"):
-                FalkorGraphBackend._sanitize_edge_type(bad)
+        """Injection-shaped names are neutralized into safe tokens, not kept."""
+        assert FalkorGraphBackend._sanitize_edge_type("DROP TABLE") == "drop_table"
+        assert FalkorGraphBackend._sanitize_edge_type("1; SELECT *") == "rel_1_select"
+        assert FalkorGraphBackend._sanitize_edge_type("'; DELETE") == "delete"
 
 
 @pytest.mark.unit
@@ -661,16 +665,143 @@ class TestFalkorGraphBackendRelationships:
     @staticmethod
     async def test_create_relationship_invalid_type(
         backend: FalkorGraphBackend,
+        mock_graph: AsyncMock,
     ) -> None:
-        """Invalid edge type name raises ``ValueError``."""
-        with pytest.raises(ValueError, match="Unsafe edge type"):
-            await backend.create_relationship(
-                user_id=ORG_ID,
-                project_id=PROJ_ID,
-                source_id=ENTITY_ID,
-                target_id=TARGET_ID,
-                relationship_type="bad type with spaces",
-            )
+        """Multi-word type normalizes; original label kept in properties."""
+        mock_graph.query.return_value = MockQueryResult(
+            [
+                make_relationship_row(
+                    source_id=ENTITY_ID,
+                    target_id=TARGET_ID,
+                    rel_type="bad_type_with_spaces",
+                    properties='{"predicate_label": "bad type with spaces"}',
+                )
+            ]
+        )
+
+        result = await backend.create_relationship(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="bad type with spaces",
+        )
+
+        query = mock_graph.query.call_args[0][0]
+        assert "MERGE (s)-[r:bad_type_with_spaces]->(t)" in query
+        params = mock_graph.query.call_args[0][1]
+        assert json.loads(params["properties"]) == {
+            "predicate_label": "bad type with spaces"
+        }
+        assert result["type"] == "bad_type_with_spaces"
+        assert result["properties"]["predicate_label"] == "bad type with spaces"
+
+    @staticmethod
+    async def test_create_relationship_multiword_predicate_label(
+        backend: FalkorGraphBackend,
+        mock_graph: AsyncMock,
+    ) -> None:
+        """``fixed on`` is stored as ``fixed_on`` with the label preserved."""
+        mock_graph.query.return_value = MockQueryResult(
+            [
+                make_relationship_row(
+                    source_id=ENTITY_ID,
+                    target_id=TARGET_ID,
+                    rel_type="fixed_on",
+                    properties='{"predicate_label": "fixed on"}',
+                )
+            ]
+        )
+
+        result = await backend.create_relationship(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="fixed on",
+        )
+
+        query = mock_graph.query.call_args[0][0]
+        assert "MERGE (s)-[r:fixed_on]->(t)" in query
+        params = mock_graph.query.call_args[0][1]
+        assert json.loads(params["properties"])["predicate_label"] == "fixed on"
+        assert result["type"] == "fixed_on"
+        assert result["properties"]["predicate_label"] == "fixed on"
+
+    @staticmethod
+    async def test_create_relationship_valid_type_no_predicate_label(
+        backend: FalkorGraphBackend,
+        mock_graph: AsyncMock,
+    ) -> None:
+        """Already-valid type is unchanged and gains no ``predicate_label``."""
+        mock_graph.query.return_value = MockQueryResult(
+            [
+                make_relationship_row(
+                    source_id=ENTITY_ID,
+                    target_id=TARGET_ID,
+                    rel_type="fixed_on",
+                    properties="{}",
+                )
+            ]
+        )
+
+        result = await backend.create_relationship(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="fixed_on",
+        )
+
+        query = mock_graph.query.call_args[0][0]
+        assert "MERGE (s)-[r:fixed_on]->(t)" in query
+        params = mock_graph.query.call_args[0][1]
+        assert json.loads(params["properties"]) == {}
+        assert "predicate_label" not in result["properties"]
+
+    @staticmethod
+    async def test_create_relationship_hyphenated_reupsert_merges(
+        backend: FalkorGraphBackend,
+        mock_graph: AsyncMock,
+    ) -> None:
+        """``fixed-on`` normalizes to the same MERGE type as ``fixed on``.
+
+        Collision semantics pinned: both spellings MERGE the identical
+        ``[r:fixed_on]`` edge, so the second upsert hits the first edge
+        instead of creating a parallel one.
+        """
+        mock_graph.query.return_value = MockQueryResult(
+            [
+                make_relationship_row(
+                    source_id=ENTITY_ID,
+                    target_id=TARGET_ID,
+                    rel_type="fixed_on",
+                    properties='{"predicate_label": "fixed-on"}',
+                )
+            ]
+        )
+
+        await backend.create_relationship(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="fixed on",
+        )
+        await backend.create_relationship(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="fixed-on",
+        )
+
+        queries = [call[0][0] for call in mock_graph.query.call_args_list]
+        assert len(queries) == 2
+        for query in queries:
+            assert "MERGE (s)-[r:fixed_on]->(t)" in query
+        second_params = mock_graph.query.call_args_list[1][0][1]
+        assert json.loads(second_params["properties"])["predicate_label"] == "fixed-on"
 
     @staticmethod
     async def test_create_relationship_no_client() -> None:
@@ -809,6 +940,27 @@ class TestFalkorGraphBackendRelationships:
         with pytest.raises(ExternalServiceError, match="expire failed"):
             await backend.expire_relationship(ORG_ID, PROJ_ID, REL_ID)
 
+    @staticmethod
+    async def test_expire_relationships_matching_multiword_type(
+        backend: FalkorGraphBackend,
+        mock_graph: AsyncMock,
+    ) -> None:
+        """``fixed on`` expires the ``fixed_on`` edge created from it."""
+        mock_graph.query.return_value = MockQueryResult([(1,)])
+
+        result = await backend.expire_relationships_matching(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            source_id=ENTITY_ID,
+            target_id=TARGET_ID,
+            relationship_type="fixed on",
+            at_time=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+
+        assert result == 1
+        query = mock_graph.query.call_args[0][0]
+        assert "type(r) = 'fixed_on'" in query
+
 
 @pytest.mark.unit
 class TestFalkorGraphBackendTraversal:
@@ -898,6 +1050,34 @@ class TestFalkorGraphBackendTraversal:
             0
         ]  # second query = neighbor discovery
         assert ":likes]" in query
+
+    @staticmethod
+    async def test_traverse_multiword_edge_type_normalizes(
+        backend: FalkorGraphBackend,
+        setup_traverse: Callable[..., None],
+        mock_graph: AsyncMock,
+    ) -> None:
+        """``fixed on`` traverses the ``fixed_on`` edge created from it."""
+        setup_traverse(
+            entities={
+                str(ENTITY_ID): make_entity_row(entity_id=ENTITY_ID, name="Start"),
+                str(NEIGHBOR_ID): make_entity_row(
+                    entity_id=NEIGHBOR_ID, name="Neighbor"
+                ),
+            },
+            neighbors={str(ENTITY_ID): [str(NEIGHBOR_ID)]},
+        )
+
+        await backend.traverse(
+            ORG_ID,
+            PROJ_ID,
+            ENTITY_ID,
+            max_depth=2,
+            edge_types=["fixed on"],
+        )
+
+        query = mock_graph.query.call_args_list[1][0][0]
+        assert ":fixed_on]" in query
         assert "invalid_at" in query
         assert "valid_from" in query
         assert "valid_to" in query
@@ -1241,15 +1421,59 @@ class TestFalkorGraphBackendSearchAndListing:
     @staticmethod
     async def test_list_entity_edges_invalid_predicate(
         backend: FalkorGraphBackend,
+        mock_graph: AsyncMock,
     ) -> None:
-        """Invalid predicate type raises ``ValidationError``."""
+        """Multi-word predicate normalizes to the stored edge type."""
+        mock_graph.query.return_value = MockQueryResult([])
+
+        await backend.list_entity_edges(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            entity_id=ENTITY_ID,
+            predicate="bad pred",
+        )
+
+        query = mock_graph.query.call_args[0][0]
+        assert "type(r) = 'bad_pred'" in query
+
+        # A predicate with no usable characters still fails validation.
         with pytest.raises(ValidationError, match="Invalid predicate"):
             await backend.list_entity_edges(
                 user_id=ORG_ID,
                 project_id=PROJ_ID,
                 entity_id=ENTITY_ID,
-                predicate="bad pred",
+                predicate="!!!",
             )
+
+    @staticmethod
+    async def test_list_entity_edges_multiword_predicate(
+        backend: FalkorGraphBackend,
+        mock_graph: AsyncMock,
+    ) -> None:
+        """``fixed on`` lists the ``fixed_on`` edge created from it."""
+        mock_graph.query.return_value = MockQueryResult(
+            [
+                make_relationship_row(
+                    source_id=ENTITY_ID,
+                    target_id=TARGET_ID,
+                    rel_type="fixed_on",
+                    properties='{"predicate_label": "fixed on"}',
+                )
+            ]
+        )
+
+        result = await backend.list_entity_edges(
+            user_id=ORG_ID,
+            project_id=PROJ_ID,
+            entity_id=ENTITY_ID,
+            predicate="fixed on",
+        )
+
+        query = mock_graph.query.call_args[0][0]
+        assert "type(r) = 'fixed_on'" in query
+        assert len(result["items"]) == 1
+        assert result["items"][0]["type"] == "fixed_on"
+        assert result["items"][0]["properties"]["predicate_label"] == "fixed on"
 
     @staticmethod
     async def test_list_entity_edges_no_client() -> None:

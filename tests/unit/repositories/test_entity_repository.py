@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.exceptions import GraphBackendUnavailableError
+from packages.graph_backend.interface import normalize_edge_type
 from repositories.entity_repository import EntityRepository
 
 pytestmark = pytest.mark.unit
@@ -30,16 +31,12 @@ class TestEntityRepository:
         return AsyncMock()
 
     @pytest.fixture
-    def repo(
-        self, mock_db: AsyncMock, mock_backend: AsyncMock
-    ) -> EntityRepository:
+    def repo(self, mock_db: AsyncMock, mock_backend: AsyncMock) -> EntityRepository:
         return EntityRepository(db=mock_db, graph_backend=mock_backend)
 
     # ── Constructor ────────────────────────────────────────────────────────────
 
-    def test_init_without_backend_raises(
-        self, mock_db: AsyncMock
-    ) -> None:
+    def test_init_without_backend_raises(self, mock_db: AsyncMock) -> None:
         """EntityRepository raises GraphBackendUnavailableError without backend."""
         with pytest.raises(GraphBackendUnavailableError):
             EntityRepository(db=mock_db, graph_backend=None)
@@ -190,6 +187,80 @@ class TestEntityRepository:
 
         assert result is not None
         assert result["type"] == "knows"
+
+    async def test_upsert_relationship_multiword_predicate_created_flag(
+        self, repo: EntityRepository, mock_backend: AsyncMock
+    ) -> None:
+        """Multi-word predicate: pre-check and create agree on the type.
+
+        The stateful fake normalizes like both real backends (create and
+        ``list_entity_edges`` route through ``normalize_edge_type``), so a
+        replay of the same raw predicate must see the stored edge in the
+        pre-check and report ``created is False``.
+        """
+        subject = {"id": str(uuid4()), "name": "Alice", "type": "Person"}
+        obj = {"id": str(uuid4()), "name": "Bob", "type": "Person"}
+        stored_edges: dict[str, dict] = {}
+        list_predicates: list[str] = []
+        create_types: list[str] = []
+
+        async def _search(**kwargs: object) -> list[dict]:
+            return [subject] if kwargs.get("query") == "Alice" else [obj]
+
+        async def _list(**kwargs: object) -> dict:
+            predicate = str(kwargs["predicate"])
+            list_predicates.append(predicate)
+            edge = stored_edges.get(normalize_edge_type(predicate))
+            return {
+                "items": [edge] if edge is not None else [],
+                "next_cursor": None,
+                "has_more": False,
+            }
+
+        async def _create(**kwargs: object) -> dict:
+            raw_type = str(kwargs["relationship_type"])
+            create_types.append(raw_type)
+            normalized = normalize_edge_type(raw_type)
+            properties = {"predicate_label": raw_type} if normalized != raw_type else {}
+            edge = {
+                "id": str(uuid4()),
+                "source_id": subject["id"],
+                "target_id": obj["id"],
+                "type": normalized,
+                "properties": properties,
+            }
+            stored_edges[normalized] = edge
+            return dict(edge)
+
+        mock_backend.search_entities.side_effect = _search
+        mock_backend.list_entity_edges.side_effect = _list
+        mock_backend.create_relationship.side_effect = _create
+
+        first = await repo.upsert_relationship(
+            subject="Alice",
+            predicate="fixed on",
+            obj="Bob",
+            user_id=self.ORG_ID,
+            project_id=self.PROJECT_ID,
+        )
+        second = await repo.upsert_relationship(
+            subject="Alice",
+            predicate="fixed on",
+            obj="Bob",
+            user_id=self.ORG_ID,
+            project_id=self.PROJECT_ID,
+        )
+
+        assert first is not None
+        assert first["created"] is True
+        assert first["type"] == "fixed_on"
+        assert first["properties"]["predicate_label"] == "fixed on"
+        assert second is not None
+        assert second["created"] is False
+        # Pre-check and create both received the same raw predicate —
+        # that is what makes them agree once the backend normalizes.
+        assert list_predicates == ["fixed on", "fixed on"]
+        assert create_types == ["fixed on", "fixed on"]
 
     async def test_upsert_relationship_subject_not_found(
         self, repo: EntityRepository, mock_backend: AsyncMock
