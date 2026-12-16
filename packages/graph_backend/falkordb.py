@@ -28,7 +28,6 @@ Usage::
 from __future__ import annotations
 
 import base64
-import re
 from collections import deque
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -46,7 +45,11 @@ from core.exceptions import (
     ValidationError,
 )
 from core.sorting import SortSpec
-from packages.graph_backend.interface import GraphBackend, bfs_dedupe_sort
+from packages.graph_backend.interface import (
+    GraphBackend,
+    bfs_dedupe_sort,
+    normalize_edge_type,
+)
 
 FALKOR_NODE_SORTABLE = {
     "name": "n.name",
@@ -96,9 +99,6 @@ def _resolve_cypher_sort(
 logger = structlog.get_logger(__name__)
 
 # ── Constants ──────────────────────────────────────────────────────────────
-
-_SAFE_EDGE_TYPE_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
-"""Regex that accepts only safe Cypher relationship-type characters."""
 
 MAX_TRAVERSAL_DEPTH: int = 5
 """Hard cap on BFS depth to prevent unbounded traversals."""
@@ -324,27 +324,22 @@ class FalkorGraphBackend(GraphBackend):
 
     @staticmethod
     def _sanitize_edge_type(name: str) -> str:
-        """Validate and return a FalkorDB-safe edge type name.
+        """Return a FalkorDB-safe edge type by normalizing ``name``.
 
-        Edge type names become relationship types in Cypher patterns
-        (``[r:TYPE]``).  Only alphanumeric characters and underscores are
-        allowed.
-
-        Args:
-            name: The edge type name to validate.
-
-        Returns:
-            The same name if valid.
-
-        Raises:
-            ValueError: If the name contains unsafe characters.
+        Thin wrapper over the shared
+        :func:`packages.graph_backend.interface.normalize_edge_type` —
+        normalization is the sanitization (multi-word LLM predicates
+        become single ``snake_case`` tokens instead of raising), and
+        pre-checks and creation both route through here so they always
+        agree on the type.
         """
-        if not _SAFE_EDGE_TYPE_RE.match(name):
-            raise ValueError(
-                f"Unsafe edge type name: {name!r}. "
-                "Only [a-zA-Z0-9_] characters are allowed."
+        normalized = normalize_edge_type(name)
+        if normalized != name:
+            logger.info(
+                "falkordb_graph.edge_type_normalized",
+                extra={"original": name, "normalized": normalized},
             )
-        return name
+        return normalized
 
     @staticmethod
     def _parse_json_field(raw: Any) -> dict:
@@ -655,9 +650,11 @@ class FalkorGraphBackend(GraphBackend):
                         WHEN n.entity_type = 'Custom' AND $type <> 'Custom'
                         THEN $type ELSE n.entity_type
                     END,
-                    n.summary = CASE WHEN $summary <> '' THEN $summary ELSE n.summary END,
+                    n.summary = CASE WHEN $summary <> '' THEN $summary
+                        ELSE n.summary END,
                     n.updated_at = $now
-                RETURN n.id, n.name, n.entity_type, n.summary, n.attributes, n.created_at
+                RETURN n.id, n.name, n.entity_type, n.summary, n.attributes,
+                    n.created_at
                 """,
                 {
                     "name": name_lower,
@@ -720,7 +717,8 @@ class FalkorGraphBackend(GraphBackend):
             result = await graph.query(
                 """
                 MATCH (n:Entity {id: $id})
-                RETURN n.id, n.name, n.entity_type, n.summary, n.attributes, n.created_at
+                RETURN n.id, n.name, n.entity_type, n.summary, n.attributes,
+                    n.created_at
                 """,
                 {"id": str(entity_id)},
             )
@@ -860,7 +858,8 @@ class FalkorGraphBackend(GraphBackend):
                 f"""
                 MATCH (n:Entity {{id: $id}})
                 SET {set_clause}, n.updated_at = $now
-                RETURN n.id, n.name, n.entity_type, n.summary, n.attributes, n.created_at
+                RETURN n.id, n.name, n.entity_type, n.summary, n.attributes,
+                    n.created_at
                 """,
                 params,
             )
@@ -922,8 +921,11 @@ class FalkorGraphBackend(GraphBackend):
             project_id: Project scope (used to derive the graph key).
             source_id: UUID of the source entity.
             target_id: UUID of the target entity.
-            relationship_type: Edge label (sanitised to safe chars).
-            properties: Optional key-value metadata.
+            relationship_type: Edge label (normalized to safe chars via
+                :meth:`_sanitize_edge_type`).
+            properties: Optional key-value metadata. When normalization
+                changes the label, the original is preserved inside it as
+                ``predicate_label`` (additive; valid labels unchanged).
             confidence: Optional confidence score (default 1.0).
             valid_from: Optional temporal validity start.
             valid_to: Optional temporal validity end.
@@ -932,7 +934,6 @@ class FalkorGraphBackend(GraphBackend):
             The created or updated relationship dict.
 
         Raises:
-            ValueError: If the relationship type contains unsafe characters.
             NotFoundError: If either endpoint entity does not exist.
             ExternalServiceError: If the query fails.
         """
@@ -944,6 +945,16 @@ class FalkorGraphBackend(GraphBackend):
             )
 
         safe_type = self._sanitize_edge_type(relationship_type)
+        # Preserve the original predicate text when normalization rewrites
+        # it — the normalized type is the Cypher label, properties carry
+        # the human-readable original (additive, no return-shape change).
+        effective_properties: dict[str, Any] = (
+            dict(properties) if properties is not None else {}
+        )
+        if safe_type != relationship_type:
+            # Unconditional: the stored original must win over any
+            # caller-supplied predicate_label.
+            effective_properties["predicate_label"] = relationship_type
         rel_id = str(uuid4())
         now_str = datetime.now(UTC).isoformat()
 
@@ -953,9 +964,7 @@ class FalkorGraphBackend(GraphBackend):
             "rel_id": rel_id,
             "user_id": str(user_id),
             "project_id": str(project_id),
-            "properties": orjson.dumps(
-                properties if properties is not None else {}
-            ).decode("utf-8"),
+            "properties": orjson.dumps(effective_properties).decode("utf-8"),
             "confidence": confidence if confidence is not None else 1.0,
             "valid_from": valid_from.isoformat() if valid_from else None,
             "valid_to": valid_to.isoformat() if valid_to else None,
@@ -1318,7 +1327,6 @@ class FalkorGraphBackend(GraphBackend):
             Number of edges invalidated by this call (0 on replay).
 
         Raises:
-            ValueError: If ``relationship_type`` contains unsafe characters.
             ExternalServiceError: If the query fails.
         """
         graph = self._get_graph(user_id, project_id)
@@ -1495,7 +1503,8 @@ class FalkorGraphBackend(GraphBackend):
                     )
                     result = await graph.query(
                         f"""
-                        MATCH (n:Entity {{id: $eid}})-[r:{safe_types}]-(neighbour:Entity)
+                        MATCH (n:Entity {{id: $eid}})
+                            -[r:{safe_types}]-(neighbour:Entity)
                         WHERE {temporal_clause}
                         RETURN DISTINCT neighbour.id
                         """,
@@ -1528,7 +1537,8 @@ class FalkorGraphBackend(GraphBackend):
                     exc_info=True,
                 )
                 raise GraphBackendUnavailableError(
-                    f"FalkorDB graph traversal neighbour fetch failed for entity {current_id}."
+                    f"FalkorDB graph traversal neighbour fetch failed "
+                    f"for entity {current_id}."
                 ) from exc
 
         return nodes
@@ -1653,7 +1663,8 @@ class FalkorGraphBackend(GraphBackend):
                 f"""
                 MATCH (n:Entity)
                 WHERE {where_clause}
-                RETURN n.id, n.name, n.entity_type, n.summary, n.attributes, n.created_at
+                RETURN n.id, n.name, n.entity_type, n.summary, n.attributes,
+                    n.created_at
                 ORDER BY {order_clause}, n.id ASC
                 SKIP {int(offset)}
                 LIMIT {limit + 1}
@@ -1704,7 +1715,8 @@ class FalkorGraphBackend(GraphBackend):
             A dict with ``items`` (list of edge dicts), ``next_cursor``,
             and ``has_more``.
         """
-        # ValidationError sources must stay above the try (ValidationError is not a ValueError; in-try raises would 502).
+        # ValidationError sources must stay above the try (ValidationError is
+        # not a ValueError; in-try raises would 502).
         type_filter = ""
         if predicate:
             try:
@@ -1752,7 +1764,8 @@ class FalkorGraphBackend(GraphBackend):
                 next_cursor = _encode_offset_cursor(offset + len(items))
 
             return {"items": items, "next_cursor": next_cursor, "has_more": has_more}
-        # ValidationError sources must stay above the try (ValidationError is not a ValueError; in-try raises would 502).
+        # ValidationError sources must stay above the try (ValidationError is
+        # not a ValueError; in-try raises would 502).
         except ValueError:
             raise
         except Exception as exc:
@@ -1808,6 +1821,12 @@ class FalkorGraphBackend(GraphBackend):
         4. Sort by distance ascending and limit.
 
         Args:
+            user_id: User scope.
+            project_id: Project scope.
+            query: Free-text search string.
+            match_limit: Max entities to match before traversal.
+            max_depth: Max BFS depth from each matched entity.
+            max_results: Max total results to return.
             as_of: Effective-at timestamp (UTC) for edge filtering — only
                 edges valid at ``as_of`` are traversed.  ``None`` = now.
 
@@ -1862,7 +1881,8 @@ class FalkorGraphBackend(GraphBackend):
                         exc_info=True,
                     )
                     raise GraphBackendUnavailableError(
-                        f"FalkorDB graph traversal failed for entity {entity_id_str} during retrieve_graph."
+                        f"FalkorDB graph traversal failed for entity {entity_id_str} "
+                        f"during retrieve_graph."
                     ) from exc
 
             return bfs_dedupe_sort(matched_entities, related_by_id, max_results)
@@ -1965,7 +1985,8 @@ class FalkorGraphBackend(GraphBackend):
                 },
             )
             raise ExternalServiceError(
-                message=f"Failed to link entity {entity_id} to episode {episode_id}: {exc}",
+                message=f"Failed to link entity {entity_id} to episode "
+                f"{episode_id}: {exc}",
                 detail={
                     "user_id": str(user_id),
                     "episode_id": str(episode_id),
@@ -2624,7 +2645,8 @@ class FalkorGraphBackend(GraphBackend):
                     },
                 )
                 raise ExternalServiceError(
-                    message=f"Failed to rewire incoming '{rel_type}' edges during merge: {exc}",
+                    message=f"Failed to rewire incoming '{rel_type}' edges "
+                    f"during merge: {exc}",
                     detail={"user_id": str(user_id), "rel_type": rel_type},
                 ) from exc
 
@@ -2675,7 +2697,8 @@ class FalkorGraphBackend(GraphBackend):
                     },
                 )
                 raise ExternalServiceError(
-                    message=f"Failed to rewire outgoing '{rel_type}' edges during merge: {exc}",
+                    message=f"Failed to rewire outgoing '{rel_type}' edges "
+                    f"during merge: {exc}",
                     detail={"user_id": str(user_id), "rel_type": rel_type},
                 ) from exc
 
@@ -2949,7 +2972,8 @@ class FalkorGraphBackend(GraphBackend):
                 },
             )
             raise ExternalServiceError(
-                message=f"Failed to upsert observation for entity {subject_entity_id}: {exc}",
+                message=f"Failed to upsert observation for entity "
+                f"{subject_entity_id}: {exc}",
                 detail={
                     "user_id": str(user_id),
                     "subject_entity_id": str(subject_entity_id),
@@ -3108,7 +3132,8 @@ class FalkorGraphBackend(GraphBackend):
                 },
             )
             raise ExternalServiceError(
-                message=f"Failed to get appearance timestamps for entity {entity_id}: {exc}",
+                message=f"Failed to get appearance timestamps for entity "
+                f"{entity_id}: {exc}",
                 detail={
                     "user_id": str(user_id),
                     "entity_id": str(entity_id),
@@ -3170,7 +3195,8 @@ class FalkorGraphBackend(GraphBackend):
                 },
             )
             raise ExternalServiceError(
-                message=f"Failed to get relationship IDs between {entity_a_id} and {entity_b_id}: {exc}",
+                message=f"Failed to get relationship IDs between {entity_a_id} "
+                f"and {entity_b_id}: {exc}",
                 detail={
                     "user_id": str(user_id),
                     "entity_a_id": str(entity_a_id),

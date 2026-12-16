@@ -35,8 +35,8 @@ import structlog
 from sqlalchemy import select
 
 from core.rls import release_tenant_context
-from models.organization import Organization
 from models.project import Project
+from models.user import User
 from workers.backend import resolve_graph_backend
 from workers.tasks.base import with_retry, with_task_metrics
 
@@ -110,7 +110,7 @@ async def merge_duplicate_entities(
                 if user_id:
                     user_ids = [uuid.UUID(user_id)]
                 else:
-                    # Platform-wide sweep: the organization list is not
+                    # Platform-wide sweep: the user list is not
                     # tenant-scoped, so the scan runs under the RLS bypass.
                     # The bypass is transaction-scoped on purpose — end the
                     # transaction right after so the per-user work below runs
@@ -138,7 +138,9 @@ async def merge_duplicate_entities(
                     await rls.set_user_context(db, current_user_id)
                     try:
                         clusters = await _process_user(
-                            ctx, db, current_user_id,
+                            ctx,
+                            db,
+                            current_user_id,
                         )
                         total_clusters += clusters["clusters"]
                         total_merged += clusters["entities_merged"]
@@ -203,7 +205,12 @@ async def _find_eligible_users(db: AsyncSession) -> list[uuid.UUID]:
     Returns:
         List of all user UUIDs.
     """
-    result = await db.execute(select(Organization.id))
+    result = await db.execute(
+        select(User.id).where(
+            User.is_active.is_(True),
+            User.is_deleted.is_(False),
+        )
+    )
     return [r[0] for r in result.all()]
 
 
@@ -254,7 +261,10 @@ async def _process_user(
     for project_id in project_ids:
         try:
             result_counts = await _process_project(
-                db, backend, user_id, project_id,
+                db,
+                backend,
+                user_id,
+                project_id,
             )
             total_clusters += result_counts["clusters"]
             total_merged += result_counts["entities_merged"]
@@ -338,7 +348,7 @@ async def _process_project(
     if cluster_errors and len(cluster_errors) == len(clusters):
         raise RuntimeError(
             f"All {len(clusters)} clusters failed to merge for project "
-            f"{project_id} in org {user_id}: {', '.join(cluster_errors)}"
+            f"{project_id} for user {user_id}: {', '.join(cluster_errors)}"
         )
 
     return {
@@ -374,7 +384,9 @@ async def _find_duplicate_clusters(
         (``id``, ``name``, ``entity_type``, ``created_at``).
     """
     entities = await backend.get_all_entities(
-        user_id, project_id, include_merged=False,
+        user_id,
+        project_id,
+        include_merged=False,
     )
 
     if len(entities) < 2:
@@ -414,16 +426,12 @@ async def _find_duplicate_clusters(
 
         # Exclude self and entities already locked into exact-match clusters
         fuzzy_ids = [
-            r["id"]
-            for r in fuzzy_results
-            if r["id"] != eid and r["id"] not in seen_ids
+            r["id"] for r in fuzzy_results if r["id"] != eid and r["id"] not in seen_ids
         ]
 
         if fuzzy_ids:
             cluster_ids = [eid] + fuzzy_ids
-            cluster = [entity] + [
-                e for e in entities if e["id"] in fuzzy_ids
-            ]
+            cluster = [entity] + [e for e in entities if e["id"] in fuzzy_ids]
             clusters.append(cluster)
             processed_fuzzy.update(cluster_ids)
             seen_ids.update(cluster_ids)

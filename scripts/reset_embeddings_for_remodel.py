@@ -62,7 +62,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from core.config import settings
 from core.db import get_async_session, init_db_engine
 from core.rls import set_bypass_rls, set_tenant_context
-from models.organization import Organization
+from models.user import User
 from workers.tasks.base import ENRICHMENT_EMBEDDING
 
 logger = logging.getLogger("reset_embeddings_for_remodel")
@@ -71,10 +71,10 @@ logger = logging.getLogger("reset_embeddings_for_remodel")
 async def _list_user_ids(engine: AsyncEngine) -> list[UUID]:
     """Return every user ID for the per-user reset loop.
 
-    This is a read-only enumeration of ``organizations.id`` — the only
-    statement in this script that runs under ``bypass_rls``, and it
-    writes nothing. Every destructive statement below runs under a
-    per-user tenant context instead.
+    This is a read-only enumeration of active, non-deleted ``users.id``
+    — the only statement in this script that runs under ``bypass_rls``,
+    and it writes nothing. Every destructive statement below runs under
+    a per-user tenant context instead.
 
     Args:
         engine: An initialised async engine.
@@ -85,7 +85,12 @@ async def _list_user_ids(engine: AsyncEngine) -> list[UUID]:
     async with get_async_session(engine)() as db:
         await set_bypass_rls(db, True)
         try:
-            result = await db.execute(select(Organization.id))
+            result = await db.execute(
+                select(User.id).where(
+                    User.is_active.is_(True),
+                    User.is_deleted.is_(False),
+                )
+            )
             return [UUID(str(row_id)) for row_id in result.scalars().all()]
         finally:
             await db.rollback()

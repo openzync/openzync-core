@@ -147,22 +147,22 @@ Array of objects:
 {% endif %}
 {% if show_entities %}
 ### 3. relationships
-Array of subject-predicate-object triples. Both subject and object must appear in the entities list or in the known entities table above.
+Array of subject-predicate-object triples. Both subject and object must appear in the entities list or in the known entities table above. Predicates MUST be a single snake_case token matching `[a-z0-9_]` (e.g. `runs_on`, `fixed_on`, `added_regression_test_for`) — never spaces or hyphens.
 ```json
 {
   "subject": "<entity name>",
-  "predicate": "<present-tense verb, lowercase>",
+  "predicate": "<single snake_case token matching [a-z0-9_], e.g. runs_on, fixed_on, added_regression_test_for; never spaces or hyphens>",
   "object": "<entity name>"
 }
 ```
 {% endif %}
 {% if show_facts %}
 ### 4. facts
-Array of factual triples. Deduplicate against the existing facts table above.
+Array of factual triples. Deduplicate against the existing facts table above. Predicates MUST be a single snake_case token matching `[a-z0-9_]` (e.g. `runs_on`, `fixed_on`, `added_regression_test_for`) — never spaces or hyphens.
 ```json
 {
   "subject": "<entity name>",
-  "predicate": "<present-tense verb, lowercase>",
+  "predicate": "<single snake_case token matching [a-z0-9_], e.g. runs_on, fixed_on, added_regression_test_for; never spaces or hyphens>",
   "object": "<entity name>",
   "confidence": <float 0.0 to 1.0>,
   "subject_type": "<entity type or null>",

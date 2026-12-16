@@ -26,8 +26,8 @@ from uuid import UUID
 from sqlalchemy import select
 
 from core import rls
-from models.organization import Organization
 from models.project import Project
+from models.user import User
 from workers.backend import resolve_graph_backend
 from workers.tasks.base import with_task_metrics
 
@@ -92,11 +92,17 @@ async def summarise_community(ctx: dict, user_id: str | None = None) -> dict:
                 # per-user commit; the per-user work drops it again (see
                 # _process_user) and runs tenant-scoped.
                 await rls.set_bypass_rls(db, True)
-                # Discover eligible users via the Organization table — each
-                # user's resolved backend answers authoritatively for entity
-                # counts via get_all_entities().  Direct PG graph-ORM
-                # queries are incorrect for non-Postgres backends.
-                result = await db.execute(select(Organization.id))
+                # Discover eligible users via the User table (active,
+                # non-deleted) — each user's resolved backend answers
+                # authoritatively for entity counts via
+                # get_all_entities().  Direct PG graph-ORM queries are
+                # incorrect for non-Postgres backends.
+                result = await db.execute(
+                    select(User.id).where(
+                        User.is_active.is_(True),
+                        User.is_deleted.is_(False),
+                    )
+                )
                 all_user_ids = [r[0] for r in result.all()]
 
                 user_ids = []
@@ -436,9 +442,7 @@ async def _create_community(
             worker="community_summary",
             project_id=project_id,
         )
-        llm = await resolve_llm_backend(
-            config=platform_cfg.to_llm_config(), sink=sink
-        )
+        llm = await resolve_llm_backend(config=platform_cfg.to_llm_config(), sink=sink)
         response = await llm.chat(
             [
                 {
