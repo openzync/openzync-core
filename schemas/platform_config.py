@@ -278,7 +278,7 @@ class PlatformConfigBase(BaseModel):
         default=None,
         description="Base URL for the ollama backend (local instance), any "
         "OpenAI-compatible endpoint (openai_like: self-hosted vLLM, "
-        "OpenRouter, LiteLLM proxy, …), or the Azure OpenAI endpoint URL "
+        "LiteLLM proxy, …), or the Azure OpenAI endpoint URL "
         "(azure backend).",
     )
     azure_deployment: str | None = Field(

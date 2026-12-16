@@ -67,7 +67,9 @@ def validate_llm_config(cfg: LLMConfig) -> None:
             "pass core.llm.LLMConfig instead."
         )
     provider_name = (
-        cfg.provider.value if isinstance(cfg.provider, LLMProvider) else str(cfg.provider)
+        cfg.provider.value
+        if isinstance(cfg.provider, LLMProvider)
+        else str(cfg.provider)
     )
     try:
         required, _optional = PROVIDER_REQUIREMENTS[provider_name]
@@ -158,6 +160,7 @@ class OllamaBackend(LLMBackend):
 
     @property
     def model_name(self) -> str:
+        """The model identifier currently in use (e.g. ``"gpt-4o"``)."""
         return self._chat_model
 
     @property
@@ -296,6 +299,7 @@ class OpenAIBackend(LLMBackend):
 
     @property
     def model_name(self) -> str:
+        """The model identifier currently in use (e.g. ``"gpt-4o"``)."""
         return self._chat_model
 
     @property
@@ -461,6 +465,7 @@ class AzureBackend(LLMBackend):
 
     @property
     def model_name(self) -> str:
+        """The model identifier currently in use (e.g. ``"gpt-4o"``)."""
         return self._chat_model
 
     @property
@@ -527,7 +532,8 @@ class AzureBackend(LLMBackend):
                         )
                     else:
                         raise ValueError(
-                            "Azure OpenAI response content is None and no tool calls present"
+                            "Azure OpenAI response content is None "
+                            "and no tool calls present"
                         )
                 usage_data = response.usage
                 usage = _parse_openai_usage(usage_data)
@@ -571,7 +577,8 @@ class AzureBackend(LLMBackend):
                 raise
 
         raise RuntimeError(
-            f"Azure OpenAI chat failed after {self.MAX_RETRIES} retries: {last_exception}"
+            f"Azure OpenAI chat failed after {self.MAX_RETRIES} retries: "
+            f"{last_exception}"
         ) from last_exception
 
 
@@ -602,6 +609,7 @@ class AnthropicBackend(LLMBackend):
 
     @property
     def model_name(self) -> str:
+        """The model identifier currently in use (e.g. ``"gpt-4o"``)."""
         return self._model
 
     @property
@@ -744,7 +752,7 @@ class OpenAILikeBackend(LLMBackend):
     """LLM backend for any OpenAI-compatible HTTP endpoint.
 
     Uses the official ``openai`` library with ``AsyncOpenAI`` pointed at a
-    custom ``base_url`` (self-hosted vLLM, Ollama OpenAI endpoint, OpenRouter,
+    custom ``base_url`` (self-hosted vLLM, Ollama OpenAI endpoint,
     LiteLLM proxy, …).  API key is optional — providers without auth use the
     ``"not-needed"`` placeholder.
 
@@ -775,6 +783,7 @@ class OpenAILikeBackend(LLMBackend):
 
     @property
     def model_name(self) -> str:
+        """The model identifier currently in use (e.g. ``"gpt-4o"``)."""
         return self._chat_model
 
     @property
@@ -840,7 +849,8 @@ class OpenAILikeBackend(LLMBackend):
                         )
                     else:
                         raise ValueError(
-                            "OpenAI-like response content is None and no tool calls present"
+                            "OpenAI-like response content is None "
+                            "and no tool calls present"
                         )
                 usage_data = response.usage
                 usage = _parse_openai_usage(usage_data)
@@ -898,7 +908,8 @@ class OpenAILikeBackend(LLMBackend):
             extra={"model": model, "last_error": str(last_exception)},
         )
         raise RuntimeError(
-            f"OpenAI-like chat failed after {self.MAX_RETRIES} retries: {last_exception}"
+            f"OpenAI-like chat failed after {self.MAX_RETRIES} retries: "
+            f"{last_exception}"
         ) from last_exception
 
 
