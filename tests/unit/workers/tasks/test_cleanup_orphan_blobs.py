@@ -209,11 +209,11 @@ class TestCleanupOrphanBlobs:
             db = AsyncMock()
             db.__aenter__.return_value = db
             db.__aexit__.return_value = None
-            db.execute.side_effect = Exception("DB error")
+            db.execute.side_effect = ConnectionError("DB error")
 
             from workers.tasks.cleanup_orphan_blobs import cleanup_orphan_blobs
 
-            with pytest.raises(Exception):
+            with pytest.raises(ConnectionError, match="DB error"):
                 await cleanup_orphan_blobs(ctx=self._ctx(db), user_id=_ORG_ID)
 
     # ── Coverage gap: trace_id, engine, DB-config paths ───────────────────
@@ -420,6 +420,33 @@ class TestCleanupOrphanBlobs:
         }
         # 1 bypass_rls + 1 org-discovery execute.
         assert db.execute.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_discovery_selects_active_non_deleted_users(self) -> None:
+        """Cron discovery selects from users, active/non-deleted only.
+
+        Inactive and deleted users are excluded by the WHERE clause —
+        no per-user cleanup runs for them.
+        """
+        db = AsyncMock()
+        db.__aenter__.return_value = db
+        db.__aexit__.return_value = None
+        db.execute.return_value.all = MagicMock(return_value=[])
+
+        with patch(
+            "workers.tasks.cleanup_orphan_blobs.with_retry",
+            lambda **kw: lambda f: f,
+        ):
+            from workers.tasks.cleanup_orphan_blobs import cleanup_orphan_blobs
+
+            result = await cleanup_orphan_blobs(ctx=self._ctx(db))
+
+        assert result["status"] == "skipped"
+        discovery_sql = str(db.execute.call_args_list[1].args[0])
+        assert "SELECT users.id" in discovery_sql
+        assert "FROM users" in discovery_sql
+        assert "users.is_active IS true" in discovery_sql
+        assert "users.is_deleted IS false" in discovery_sql
 
     @pytest.mark.asyncio
     async def test_discovery_multiple_orgs_partial_on_failure(self) -> None:

@@ -31,8 +31,8 @@ class TestMergeDuplicateEntities:
         db.__aexit__.return_value = None
         user_id_tuples = [(oid,) for oid in (user_ids or [uuid4()])]
         proj_id_tuples = [(pid,) for pid in (project_ids or [uuid4()])]
-        org_result = MagicMock()
-        org_result.all.return_value = user_id_tuples
+        user_result = MagicMock()
+        user_result.all.return_value = user_id_tuples
         project_result = MagicMock()
         project_result.all.return_value = proj_id_tuples
 
@@ -42,9 +42,9 @@ class TestMergeDuplicateEntities:
             sql = str(statement)
             if "set_config" in sql:
                 return MagicMock()
-            if "organizations" in sql:
-                return org_result
-            if "projects" in sql:
+            if "FROM users" in sql:
+                return user_result
+            if "FROM projects" in sql:
                 return project_result
             raise AssertionError(f"unexpected statement: {sql}")
 
@@ -77,7 +77,7 @@ class TestMergeDuplicateEntities:
 
     @pytest.mark.asyncio
     async def test_no_eligible_orgs(self) -> None:
-        """No organizations exist → returns skipped."""
+        """No eligible users exist → returns skipped."""
         with patch(
             "workers.tasks.merge_duplicate_entities.with_retry",
             lambda **kw: lambda f: f,
@@ -233,11 +233,11 @@ class TestMergeDuplicateEntities:
             db = AsyncMock()
             db.__aenter__.return_value = db
             db.__aexit__.return_value = None
-            db.execute.side_effect = Exception("DB error")
+            db.execute.side_effect = ConnectionError("DB error")
 
             from workers.tasks.merge_duplicate_entities import merge_duplicate_entities
 
-            with pytest.raises(Exception):
+            with pytest.raises(ConnectionError, match="DB error"):
                 await merge_duplicate_entities(ctx=self._ctx(db))
 
     @pytest.mark.asyncio
@@ -318,12 +318,12 @@ class TestMergeDuplicateEntities:
 
     @pytest.mark.asyncio
     async def test_org_listing_runs_under_the_bypass_not_a_stale_tenant(self) -> None:
-        """The cross-org scan is not tenant-scoped — it runs under the bypass.
+        """The cross-user scan is not tenant-scoped — it runs under the bypass.
 
-        The organization list spans every tenant, so it cannot be read
-        under one org's context.  It is read under a transaction-scoped
+        The user list spans every tenant, so it cannot be read
+        under one user's context.  It is read under a transaction-scoped
         bypass instead, and the transaction is closed right after — so the
-        per-org work below runs under the tenant context, not under the
+        per-user work below runs under the tenant context, not under the
         bypass.
 
         The per-org binding goes through ``core.rls``, so it is remembered
@@ -353,10 +353,10 @@ class TestMergeDuplicateEntities:
         statements = [str(call.args[0]) for call in db.execute.call_args_list]
         # The bypass is enabled before anything else is read…
         assert statements[0] == "SELECT set_config('app.bypass_rls', 'true', true)"
-        # …the organization list is read while it is enabled…
-        org_list_index = next(
-            i for i, s in enumerate(statements) if "organizations" in s
-        )
+        # …the user list is read while it is enabled…
+        org_list_index = next(i for i, s in enumerate(statements) if "FROM users" in s)
+        assert "users.is_active IS true" in statements[org_list_index]
+        assert "users.is_deleted IS false" in statements[org_list_index]
         assert statements[org_list_index - 1] == (
             "SELECT set_config('app.bypass_rls', 'true', true)"
         )

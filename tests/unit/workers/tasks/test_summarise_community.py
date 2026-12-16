@@ -25,13 +25,13 @@ class TestSummariseCommunity:
         db.__aexit__.return_value = None
         user_id_tuples = [(oid,) for oid in (user_ids or [uuid4()])]
         proj_id_tuples = [(pid,) for pid in (project_ids or [uuid4()])]
-        org_result = MagicMock()
-        org_result.all.return_value = user_id_tuples
+        user_result = MagicMock()
+        user_result.all.return_value = user_id_tuples
         proj_result = MagicMock()
         proj_result.all.return_value = proj_id_tuples
 
         def _execute_side_effect(*args, **kwargs):
-            # Check if it's an Organization query or Project query
+            # Check if it's the User discovery query or Project query
             from sqlalchemy.sql.elements import TextClause
 
             stmt = args[0] if args else kwargs.get("statement")
@@ -41,8 +41,8 @@ class TestSummariseCommunity:
                 dummy.all.return_value = []
                 return dummy
             stmt_str = str(stmt) if stmt is not None else ""
-            if "organizations" in stmt_str.lower() or "Organization" in stmt_str:
-                return org_result
+            if "FROM users" in stmt_str:
+                return user_result
             return proj_result
 
         db.execute.side_effect = _execute_side_effect
@@ -114,7 +114,7 @@ class TestSummariseCommunity:
 
     @pytest.mark.asyncio
     async def test_no_eligible_orgs(self) -> None:
-        """No organizations exist → returns skipped."""
+        """No eligible users exist → returns skipped."""
         db = AsyncMock()
         db.__aenter__.return_value = db
         db.__aexit__.return_value = None
@@ -296,10 +296,10 @@ class TestSummariseCommunity:
 
     @pytest.mark.asyncio
     async def test_discovery_sets_bypass_rls_before_org_query(self) -> None:
-        """RLS bypass is set before the org-discovery query in cron mode.
+        """RLS bypass is set before the user-discovery query in cron mode.
 
-        Regression for the RLS fix: without the bypass the organizations
-        policy (migrations/0001) admits no rows under any RLS-enforced
+        Regression for the RLS fix: without the bypass the users
+        policy admits no rows under any RLS-enforced
         role, so the nightly run silently returns "skipped".
 
         The bypass is bound through ``core.rls``, so it is remembered on
@@ -327,7 +327,36 @@ class TestSummariseCommunity:
             "user_id": "",
             "bypass_rls": "true",
         }
-        assert "organizations" in str(calls[1].args[0]).lower()
+        discovery_sql = str(calls[1].args[0])
+        assert "FROM users" in discovery_sql
+        assert "users.is_active IS true" in discovery_sql
+        assert "users.is_deleted IS false" in discovery_sql
+
+    @pytest.mark.asyncio
+    async def test_discovery_selects_active_non_deleted_users(self) -> None:
+        """Cron discovery selects from users, active/non-deleted only.
+
+        Inactive and deleted users are excluded by the WHERE clause —
+        they never reach per-user backend resolution.
+        """
+        oid = uuid4()
+        db = self._make_db(user_ids=[oid], project_ids=[])
+
+        with patch(
+            "workers.tasks.summarise_community.resolve_graph_backend",
+            return_value=None,
+        ):
+            from workers.tasks.summarise_community import summarise_community
+
+            result = await summarise_community(ctx=self._ctx(db))
+
+        assert result["status"] == "skipped"
+        calls = db.execute.call_args_list
+        discovery_sql = str(calls[1].args[0])
+        assert "SELECT users.id" in discovery_sql
+        assert "FROM users" in discovery_sql
+        assert "users.is_active IS true" in discovery_sql
+        assert "users.is_deleted IS false" in discovery_sql
 
     @pytest.mark.asyncio
     async def test_process_org_sets_user_id_context(self) -> None:

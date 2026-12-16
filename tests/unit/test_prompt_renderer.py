@@ -11,6 +11,7 @@ Tests cover:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -1769,3 +1770,50 @@ class TestBuildEnrichmentPromptSandbox:
         )
         assert "orders_schema" in result
         assert "### 4. facts" not in result
+
+
+@pytest.mark.unit
+class TestEnrichEpisodePromptPredicateRule:
+    """v1+v2 templates require single snake_case predicate tokens.
+
+    The relationships and facts sections must both carry the rule
+    (prose and JSON placeholder), and the template placeholders must
+    still expand — a render that swallows ``{{ conversation }}`` or the
+    context tables would silently change extraction behaviour.
+    """
+
+    _PROMPTS_DIR: Path = (
+        Path(__file__).resolve().parents[2] / "services" / "worker" / "prompts"
+    )
+
+    @pytest.mark.parametrize("version", ["v1", "v2"])
+    def test_snake_case_rule_in_relationships_and_facts(self, version: str) -> None:
+        template = (self._PROMPTS_DIR / f"enrich_episode_{version}.jinja2").read_text(
+            encoding="utf-8"
+        )
+        ctx: dict[str, Any] = {
+            "conversation": "PLACEHOLDER_CONVERSATION_TEXT",
+            "known_entities": [{"name": "Bob", "entity_type": "Person"}],
+            "existing_facts": [
+                {"subject": "Alice", "predicate": "works_at", "object": "Acme"}
+            ],
+        }
+
+        result = build_enrichment_prompt(template, ctx)
+
+        relationships_section = result.split("### 3. relationships", 1)[1].split(
+            "### 4. facts", 1
+        )[0]
+        facts_section = result.split("### 4. facts", 1)[1]
+        rule = "single snake_case token matching [a-z0-9_]"
+        assert rule in relationships_section
+        assert "never spaces or hyphens" in relationships_section
+        assert rule in facts_section
+        assert "never spaces or hyphens" in facts_section
+
+        # Placeholders expanded: conversation, known entities, facts.
+        assert "PLACEHOLDER_CONVERSATION_TEXT" in result
+        assert "| Bob | Person |" in result
+        assert "| E1 | Alice | works_at | Acme |" in result
+        assert "{{" not in result
+        assert "{%" not in result
