@@ -47,7 +47,7 @@ groups:
       # threshold when ingestion outruns the workers (predicts 1000
       # within 10m).  Pair with OpenZyncQueueBacklog, don't replace it.
       - alert: OpenZyncQueueGrowing
-        expr: predict_linear(sum(openzync_worker_queue_depth)[15m], 600) > 1000
+        expr: sum(predict_linear(openzync_worker_queue_depth[15m], 600)) > 1000
         for: 10m
         labels:
           severity: warning
