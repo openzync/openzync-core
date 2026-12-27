@@ -1,4 +1,4 @@
-"""Rich terminal presentation for the LongMemEval benchmark harness.
+"""Rich terminal presentation for the benchmark harness (LongMemEval/LoCoMo).
 
 This is the ONLY module in ``benchmarks/`` that imports ``rich`` — all
 terminal presentation lives here so pipeline logic in
@@ -51,10 +51,13 @@ def print_run_header(
     resumed: bool,
     completed_count: int = 0,
     total_count: int = 0,
+    benchmark: str = "longmemeval",
 ) -> None:
     """Print the benchmark run header panel to stdout.
 
     Args:
+        benchmark: Benchmark key (``"longmemeval"`` or ``"locomo"``) —
+            selects the panel title.
         variant: Dataset variant key (``"s"``, ``"oracle"``, ...).
         limit: ``--benchmark-limit`` value (``None`` for all questions).
         reranker: Whether the reranker is enabled for this run.
@@ -81,7 +84,8 @@ def print_run_header(
     grid.add_row("Judge model", judge_model or "unknown")
     grid.add_row("Manifest", str(manifest_path))
     grid.add_row("Run", run_status)
-    console.print(Panel(grid, title="LongMemEval Benchmark"))
+    title = "LoCoMo Benchmark" if benchmark == "locomo" else "LongMemEval Benchmark"
+    console.print(Panel(grid, title=title))
 
 
 def format_progress_fields(
@@ -187,6 +191,7 @@ def print_results(
     judge_errors: int = 0,
     graded_accuracy: float = 0.0,
     total: int = 0,
+    benchmark: str = "longmemeval",
 ) -> None:
     """Print the final results report to stdout.
 
@@ -206,9 +211,16 @@ def print_results(
         judge_errors: Questions whose judge LLM call failed.
         graded_accuracy: Accuracy excluding judge-error entries.
         total: Total questions judged.
+        benchmark: Benchmark key (``"longmemeval"`` or ``"locomo"``) —
+            selects the results rule title.
     """
     console.print()
-    console.rule("LongMemEval Benchmark Results")
+    rule = (
+        "LoCoMo Benchmark Results"
+        if benchmark == "locomo"
+        else "LongMemEval Benchmark Results"
+    )
+    console.rule(rule)
     console.print()
 
     systems = Table("System", "Accuracy", "R@1", "R@5", "R@10", "Conditions")

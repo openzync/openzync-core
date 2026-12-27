@@ -1,10 +1,13 @@
-"""LongMemEval benchmark — measures retrieval quality.
+"""Benchmark harness — LongMemEval and LoCoMo retrieval quality.
 
 This harness queries a live OpenZync instance whose data is already
 ingested and enriched outside the harness, waits for no enrichment by
 default, runs the search and context endpoints, and evaluates both R@k
 (recall at k) and retrieval-judge accuracy. Every question is
 checkpointed, so an interrupted run resumes instead of restarting.
+LongMemEval runs against one project; LoCoMo (``--benchmark locomo``)
+runs one project per conversation, with category-5 adversarial
+questions judged by premise non-support and excluded from R@k.
 
 The harness is query-only by default: it reuses a project that already
 holds data and raises ``BenchmarkConfigError`` (exit 2) instead of
@@ -33,6 +36,10 @@ Usage:
     # Oracle variant:
     python -m benchmarks --variant oracle
 
+    # LoCoMo (first 2 conversations, global 20-question cap):
+    python -m benchmarks --benchmark locomo --limit-conversations 2 \
+        --benchmark-limit 20 --ingest
+
     # Resume an interrupted run (auto-resumes the newest matching
     # checkpoint, or points at one manifest explicitly):
     python -m benchmarks
@@ -46,6 +53,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -62,16 +70,19 @@ from benchmarks.checkpoint import RESULTS_DIR, Checkpoint
 from benchmarks.cli import (
     BenchmarkConfigError,
     build_fingerprint,
+    build_judge_kwargs,
     dataset_question_ids,
     get_git_info,
+    judge_env_settings,
     resolve_checkpoint,
 )
-from benchmarks.longmemeval_evaluator import EvaluationResult, evaluate_retrieval
-from benchmarks.longmemeval_utils import (
-    compute_accuracy,
-    compute_recall_at_k,
-    is_abstention,
+from benchmarks.dataset_adapter import BenchmarkData, QuestionEntry
+from benchmarks.longmemeval_evaluator import (
+    LOCOMO_ADVERSARIAL_JUDGE_SYSTEM_PROMPT,
+    EvaluationResult,
+    evaluate_retrieval,
 )
+from benchmarks.longmemeval_utils import compute_accuracy, compute_recall_at_k
 from core.llm import LLMStructuredOutputError
 
 if TYPE_CHECKING:
@@ -249,14 +260,6 @@ def _auth_header(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-BENCHMARK_PROJECT_PREFIX: str = "longmemeval-benchmark"
-"""Prefix for persistent benchmark project names.
-
-The full name is ``{prefix}-{variant}`` (e.g. ``longmemeval-benchmark-s``).
-Data persists across runs so enrichment is performed once and reused.
-"""
-
-
 async def _find_project_by_name(
     client: httpx.AsyncClient, token: str, name: str
 ) -> str | None:
@@ -316,11 +319,13 @@ async def _project_has_sessions(
 async def _ensure_project(
     client: httpx.AsyncClient,
     token: str,
-    variant: str,
+    project_name: str,
+    group_id: str,
     checkpoint: Checkpoint,
     allow_ingest: bool,
+    allow_legacy_fallback: bool,
 ) -> tuple[str, bool]:
-    """Get or create a persistent benchmark project.
+    """Get or create the persistent project for one benchmark group.
 
     The harness is query-only by default: backend data is fully
     ingested/enriched and managed outside the harness, so ingestion runs
@@ -329,22 +334,23 @@ async def _ensure_project(
     ``BenchmarkConfigError`` instead of ingesting or skipping silently.
 
     Resolution order:
-    0. Project id recorded in the checkpoint manifest (resumed runs) —
-       reused without ingestion only when the manifest's ``ingested``
-       flag is set; a manifest checkpointed mid-ingest re-runs ingest
-       into the same project (``is_new=True`` with the pinned id) when
-       ``allow_ingest``, else raises naming the manifest path and the
-       project id (re-run WITH ``--ingest`` to complete ingestion, or
-       ``--fresh`` to start over)
-    1. Look for project named ``longmemeval-benchmark-{variant}`` —
-       non-empty projects are trusted as complete (``is_new=False``);
-       empty projects raise without the flag, or ingest into the pinned
+    0. Project id pinned in the checkpoint for ``group_id`` (resumed
+       runs) — reused without ingestion only when that group's
+       ``ingested`` flag is set; a group checkpointed mid-ingest re-runs
+       ingest into the same project (``is_new=True`` with the pinned
+       id) when ``allow_ingest``, else raises naming the manifest path,
+       group, and project id (re-run WITH ``--ingest`` to complete
+       ingestion, or ``--fresh`` to start over)
+    1. Look for a project named exactly ``project_name`` — non-empty
+       projects are trusted as complete (``is_new=False``); empty
+       projects raise without the flag, or ingest into the pinned
        existing id with the flag
-    2. Fall back to any non-archived project with ``"longmemeval"`` in
-       name — same empty/non-empty rules as priority 1
+    2. Only when ``allow_legacy_fallback`` (LongMemEval only): any
+       non-archived project with ``"longmemeval"`` in name — same
+       empty/non-empty rules as priority 1
     3. Create a new project with the deterministic name — raises naming
-       ``longmemeval-benchmark-{variant}`` without the flag, creates
-       with it (``is_new=True``)
+       ``project_name`` without the flag, creates with it
+       (``is_new=True``)
 
     In no-flag mode the operator asserts pre-existing project data is
     complete — the harness trusts a non-empty project without verifying
@@ -353,17 +359,21 @@ async def _ensure_project(
     Args:
         client: Authenticated HTTP client.
         token: JWT access token.
-        variant: Dataset variant (``"s"``, ``"oracle"``, etc.).
-        checkpoint: Checkpoint manifest — supplies a known project id on
-            resume and records the resolved id for future resumes.
+        project_name: Deterministic project name for this group (the
+            caller appends ``-baseline`` for baseline runs).
+        group_id: Checkpoint key for the group's project pin.
+        checkpoint: Checkpoint manifest — supplies known project ids on
+            resume and records resolved ids for future resumes.
         allow_ingest: Whether ingestion is permitted (``--ingest``).
             False makes every ingestion-requiring branch a hard error.
+        allow_legacy_fallback: Whether priority 2 may reuse a legacy
+            ``"longmemeval"``-substring project.
 
     Returns:
         A tuple of ``(project_id, is_new)`` where ``is_new`` is ``True``
         if the project needs ingestion + enrichment (just created, an
         empty pre-existing project ingested into with the flag, or a
-        resumed manifest whose ingest never completed with the flag).
+        resumed group whose ingest never completed with the flag).
 
     Raises:
         BenchmarkConfigError: If ingestion would be required but
@@ -373,30 +383,32 @@ async def _ensure_project(
     # no project listing needed. The ingested flag decides whether the
     # data is complete: without it the run was killed mid-ingest and
     # must re-ingest into the same project, not skip to querying.
-    if checkpoint.project_id is not None:
-        if checkpoint.ingested:
+    pinned_project_id = checkpoint.project_for(group_id)
+    if pinned_project_id is not None:
+        if checkpoint.is_ingested(group_id):
             logger.info(
-                "Reusing project %s from checkpoint manifest — skipping lookup",
-                checkpoint.project_id,
+                "Reusing project %s (group %s) from checkpoint manifest "
+                "— skipping lookup",
+                pinned_project_id,
+                group_id,
             )
-            return checkpoint.project_id, False
+            return pinned_project_id, False
         if not allow_ingest:
             raise BenchmarkConfigError(
                 f"Checkpoint {checkpoint.path} pins project "
-                f"{checkpoint.project_id} but ingest never completed for "
-                "this project — re-run WITH --ingest to complete ingestion "
-                "(or --fresh to start over)."
+                f"{pinned_project_id} for group {group_id} but ingest "
+                "never completed for this project — re-run WITH --ingest "
+                "to complete ingestion (or --fresh to start over)."
             )
         logger.warning(
-            "Checkpoint %s pins project %s but ingest never completed "
-            "(interrupted mid-ingest) — re-running ingest into the same "
-            "project instead of querying partial data",
+            "Checkpoint %s pins project %s for group %s but ingest never "
+            "completed (interrupted mid-ingest) — re-running ingest into "
+            "the same project instead of querying partial data",
             checkpoint.path,
-            checkpoint.project_id,
+            pinned_project_id,
+            group_id,
         )
-        return checkpoint.project_id, True
-
-    project_name = f"{BENCHMARK_PROJECT_PREFIX}-{variant}"
+        return pinned_project_id, True
 
     # Priority 1: exact match by name
     existing = await _find_project_by_name(client, token, project_name)
@@ -408,14 +420,14 @@ async def _ensure_project(
                 project_name,
                 existing,
             )
-            checkpoint.set_project_id(existing)
+            checkpoint.set_project(group_id, existing)
             # ⚠️ Deliberate residual hole: --fresh on a partial project
             # re-trusts it here. Closed fully only by future per-entry
             # ingest tracking.
             # REQUIRED: without this, every questioning-phase kill on a
             # pre-existing project resumes with ingested=False and hits
             # the priority-0 hard error above.
-            checkpoint.mark_ingested()
+            checkpoint.mark_ingested(group_id)
             return existing, False
         if not allow_ingest:
             raise BenchmarkConfigError(
@@ -429,54 +441,57 @@ async def _ensure_project(
             project_name,
             existing,
         )
-        checkpoint.set_project_id(existing)
+        checkpoint.set_project(group_id, existing)
         return existing, True
 
-    # Priority 2: any non-archived project with "longmemeval" in its name
-    # (catches legacy project names like longmemeval-1783604743)
-    resp = await _request_with_retry(
-        client,
-        "GET",
-        "/v1/projects",
-        params={"limit": 200},
-        headers=_auth_header(token),
-    )
-    for project in resp.json():
-        if project.get("is_archived", False):
-            continue
-        name = project.get("name", "")
-        if "longmemeval" in name.lower():
-            pid = str(project["id"])
-            if await _project_has_sessions(client, token, pid):
+    # Priority 2 (LongMemEval legacy only): any non-archived project with
+    # "longmemeval" in its name (catches legacy project names like
+    # longmemeval-1783604743). Skipped entirely for LoCoMo groups, whose
+    # historical projects must never be borrowed across conversations.
+    if allow_legacy_fallback:
+        resp = await _request_with_retry(
+            client,
+            "GET",
+            "/v1/projects",
+            params={"limit": 200},
+            headers=_auth_header(token),
+        )
+        for project in resp.json():
+            if project.get("is_archived", False):
+                continue
+            name = project.get("name", "")
+            if "longmemeval" in name.lower():
+                pid = str(project["id"])
+                if await _project_has_sessions(client, token, pid):
+                    logger.warning(
+                        "Reusing existing project %s (%s) — trusting "
+                        "pre-existing data, completeness is operator-managed",
+                        name,
+                        pid,
+                    )
+                    checkpoint.set_project(group_id, pid)
+                    # ⚠️ Deliberate residual hole: --fresh on a partial
+                    # project re-trusts it here. Closed fully only by future
+                    # per-entry ingest tracking.
+                    # REQUIRED: without this, every questioning-phase kill on
+                    # a pre-existing project resumes with ingested=False and
+                    # hits the priority-0 hard error above.
+                    checkpoint.mark_ingested(group_id)
+                    return pid, False
+                if not allow_ingest:
+                    raise BenchmarkConfigError(
+                        f"Project {name} ({pid}) exists but holds no sessions "
+                        "— ingestion would be required. Re-run WITH --ingest "
+                        "to ingest into it."
+                    )
                 logger.warning(
-                    "Reusing existing project %s (%s) — trusting "
-                    "pre-existing data, completeness is operator-managed",
+                    "Project %s (%s) exists but is empty — ingesting into the "
+                    "existing project (zero sessions, no conflict risk)",
                     name,
                     pid,
                 )
-                checkpoint.set_project_id(pid)
-                # ⚠️ Deliberate residual hole: --fresh on a partial
-                # project re-trusts it here. Closed fully only by future
-                # per-entry ingest tracking.
-                # REQUIRED: without this, every questioning-phase kill on
-                # a pre-existing project resumes with ingested=False and
-                # hits the priority-0 hard error above.
-                checkpoint.mark_ingested()
-                return pid, False
-            if not allow_ingest:
-                raise BenchmarkConfigError(
-                    f"Project {name} ({pid}) exists but holds no sessions "
-                    "— ingestion would be required. Re-run WITH --ingest "
-                    "to ingest into it."
-                )
-            logger.warning(
-                "Project %s (%s) exists but is empty — ingesting into the "
-                "existing project (zero sessions, no conflict risk)",
-                name,
-                pid,
-            )
-            checkpoint.set_project_id(pid)
-            return pid, True
+                checkpoint.set_project(group_id, pid)
+                return pid, True
 
     # Priority 3: create new
     if not allow_ingest:
@@ -494,7 +509,7 @@ async def _ensure_project(
     data: dict = resp.json()
     project_id = str(data["id"])
     logger.info("Created new project %s (%s)", project_name, project_id)
-    checkpoint.set_project_id(project_id)
+    checkpoint.set_project(group_id, project_id)
     return project_id, True
 
 
@@ -553,6 +568,76 @@ async def _create_session(
     )
     data: dict = resp.json()
     return str(data["id"])
+
+
+async def _find_session_by_external_id(
+    client: httpx.AsyncClient,
+    token: str,
+    project_id: str,
+    external_id: str,
+) -> str | None:
+    """Look up a session by external id, paging the list endpoint.
+
+    Used to resolve a 409 on session create (resume re-ingest into a
+    project where a previous attempt already created the session).
+    Paginates with the endpoint's actual ``cursor`` query param and
+    ``next_cursor``/``has_more`` response fields (see
+    ``routers/sessions.py`` list endpoint), tolerating a bare-list
+    payload the same way ``_project_has_sessions`` does. Entries that
+    indicate deletion (``is_deleted`` truthy or ``status="deleted"``,
+    when present) are skipped in favor of a live match.
+
+    Args:
+        client: Authenticated HTTP client.
+        token: JWT access token.
+        project_id: Parent project UUID.
+        external_id: Session external id to find.
+
+    Returns:
+        The existing session's UUID as a string, or ``None`` when no
+        live session with that external id exists.
+    """
+    cursor: str | None = None
+    while True:
+        params: dict[str, Any] = {"limit": 200, "include_closed": "true"}
+        if cursor is not None:
+            params["cursor"] = cursor
+        resp = await _request_with_retry(
+            client,
+            "GET",
+            f"/v1/projects/{project_id}/sessions",
+            params=params,
+            headers=_auth_header(token),
+        )
+        payload: Any = resp.json()
+        if isinstance(payload, list):
+            items: list[Any] = payload
+            next_cursor: Any = None
+            has_more: Any = False
+        elif isinstance(payload, dict):
+            raw_items = payload.get("data", payload.get("items", []))
+            items = raw_items if isinstance(raw_items, list) else []
+            next_cursor = payload.get("next_cursor")
+            has_more = payload.get("has_more")
+        else:
+            return None
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("external_id") != external_id:
+                continue
+            if item.get("is_deleted") or str(item.get("status", "")).lower() == (
+                "deleted"
+            ):
+                continue
+            session_id = item.get("id")
+            if session_id is not None:
+                return str(session_id)
+
+        if not next_cursor or has_more is False or next_cursor == cursor:
+            return None
+        cursor = str(next_cursor)
 
 
 async def _ingest_memory(
@@ -745,6 +830,7 @@ def build_comparison_rows(
     metrics_baseline: dict[str, Any] | None,
     *,
     reranker: bool,
+    benchmark: str = "longmemeval",
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Build plain-data comparison rows for the benchmark results report.
 
@@ -757,7 +843,7 @@ def build_comparison_rows(
     provided AND contains a non-``None`` ``overall_accuracy`` — a bare
     ``{}`` or a dict without accuracy yields no baseline row.
 
-    Reference numbers (published):
+    Reference numbers (published, LongMemEval runs only):
         - Zep LongMemEval-S: 90.2% (451/500)
         - Zep LoCoMo: 94.7%
         - Mem0 LongMemEval: 94.4% (new algorithm; old: 67.8%)
@@ -768,14 +854,17 @@ def build_comparison_rows(
 
     These are vendor-published figures, measured with differing
     judge/reader stacks — not apples-to-apples with each other or with
-    this harness's own numbers.
+    this harness's own numbers. Vendor reference rows are emitted only
+    for LongMemEval runs; LoCoMo runs report OpenZync rows alone (the
+    published LoCoMo numbers use a reader LLM this harness does not run).
 
     Args:
         metrics_full: Results dict from the full pipeline run.
         metrics_baseline: Optional results dict from the baseline run.
         reranker: Whether the reranker was enabled — gates the
-            ``", RRF + reranker"`` suffix on the full-pipeline
-            conditions string.
+            reranker suffix on the full-pipeline conditions string.
+        benchmark: Benchmark key — selects the conditions string and
+            whether vendor reference rows are included.
 
     Returns:
         A ``(system_rows, category_rows)`` pair. System rows carry keys
@@ -789,6 +878,15 @@ def build_comparison_rows(
         metrics_baseline.get("overall_accuracy") if metrics_baseline else None
     )
 
+    if benchmark == "locomo":
+        full_conditions = "LoCoMo, retrieval-judge" + (
+            ", RRF + reranker (server-configured)" if reranker else ""
+        )
+    elif reranker:
+        full_conditions = "LongMemEval-S, RRF + reranker"
+    else:
+        full_conditions = "LongMemEval-S"
+
     system_rows = [
         {
             "system": "OpenZync (full)",
@@ -796,9 +894,7 @@ def build_comparison_rows(
             "r1": f"{metrics_full.get('r1', 0):.1%}",
             "r5": f"{metrics_full.get('r5', 0):.1%}",
             "r10": f"{metrics_full.get('r10', 0):.1%}",
-            "conditions": (
-                "LongMemEval-S, RRF + reranker" if reranker else "LongMemEval-S"
-            ),
+            "conditions": full_conditions,
         }
     ]
 
@@ -815,37 +911,39 @@ def build_comparison_rows(
             }
         )
 
-    # Published reference numbers
-    system_rows.append(
-        {
-            "system": "Zep",
-            "accuracy": "90.2%",
-            "r1": "—",
-            "r5": "—",
-            "r10": "—",
-            "conditions": "LongMemEval-S, reader gpt-5.4, cross-encoder",
-        }
-    )
-    system_rows.append(
-        {
-            "system": "Zep",
-            "accuracy": "94.7%",
-            "r1": "—",
-            "r5": "—",
-            "r10": "—",
-            "conditions": "LoCoMo",
-        }
-    )
-    system_rows.append(
-        {
-            "system": "Mem0",
-            "accuracy": "94.4%",
-            "r1": "—",
-            "r5": "—",
-            "r10": "—",
-            "conditions": "LongMemEval, new algorithm (old: 67.8%)",
-        }
-    )
+    # Published reference numbers — LongMemEval runs only; LoCoMo vendor
+    # figures come from reader-LLM stacks this harness does not run.
+    if benchmark == "longmemeval":
+        system_rows.append(
+            {
+                "system": "Zep",
+                "accuracy": "90.2%",
+                "r1": "—",
+                "r5": "—",
+                "r10": "—",
+                "conditions": "LongMemEval-S, reader gpt-5.4, cross-encoder",
+            }
+        )
+        system_rows.append(
+            {
+                "system": "Zep",
+                "accuracy": "94.7%",
+                "r1": "—",
+                "r5": "—",
+                "r10": "—",
+                "conditions": "LoCoMo",
+            }
+        )
+        system_rows.append(
+            {
+                "system": "Mem0",
+                "accuracy": "94.4%",
+                "r1": "—",
+                "r5": "—",
+                "r10": "—",
+                "conditions": "LongMemEval, new algorithm (old: 67.8%)",
+            }
+        )
 
     # Per-category breakdown — malformed entries are skipped with a
     # warning so one bad entry cannot KeyError a finished run.
@@ -885,6 +983,38 @@ def build_comparison_rows(
     return system_rows, category_rows
 
 
+def _recall_rates(
+    results: list[dict[str, Any]], *, exclude_adversarial: bool
+) -> tuple[float, float, float]:
+    """Compute (R@1, R@5, R@10) rates over per-question results.
+
+    LoCoMo category-5 adversarial questions carry no meaningful keyword
+    recall (their expected answer is a false premise), so with
+    ``exclude_adversarial`` they leave both numerator and denominator —
+    they still count in headline accuracy via ``compute_accuracy``.
+
+    Args:
+        results: Per-question result dicts with ``r1``/``r5``/``r10``
+            booleans and optionally ``adversarial``.
+        exclude_adversarial: Drop adversarial entries from the rates.
+
+    Returns:
+        ``(r1, r5, r10)`` rates in ``[0.0, 1.0]``; all-zero when no
+        considered entries remain.
+    """
+    considered = [
+        r
+        for r in results
+        if not (exclude_adversarial and bool(r.get("adversarial", False)))
+    ]
+    total = len(considered) if considered else 1
+    return (
+        sum(1 for r in considered if r.get("r1", False)) / total,
+        sum(1 for r in considered if r.get("r5", False)) / total,
+        sum(1 for r in considered if r.get("r10", False)) / total,
+    )
+
+
 def _save_results(
     results: list[dict[str, Any]],
     config: SimpleNamespace,
@@ -892,6 +1022,9 @@ def _save_results(
     version: str | None,
     checkpoint: Checkpoint,
     judge_model: str | None = None,
+    *,
+    benchmark: str = "longmemeval",
+    adapted: BenchmarkData | None = None,
 ) -> Path:
     """Save benchmark results to a timestamped JSON file.
 
@@ -906,6 +1039,11 @@ def _save_results(
         judge_model: Judge backend model name for the config label.
             Falls back to ``NVIDIA_MODEL`` env (default NVIDIA model)
             when not provided.
+        benchmark: Benchmark key — selects the filename prefix, the
+            ``benchmark`` config entry, and R@k denominators (LoCoMo
+            excludes adversarial entries).
+        adapted: Adapted dataset for this run (LoCoMo config records
+            its dataset file sha256).
 
     Returns:
         Path to the saved results file.
@@ -917,35 +1055,47 @@ def _save_results(
     # Compute aggregate metrics
     metrics = compute_accuracy(results)
 
-    # Compute R@k metrics
-    r1_count = sum(1 for r in results if r.get("r1", False))
-    r5_count = sum(1 for r in results if r.get("r5", False))
-    r10_count = sum(1 for r in results if r.get("r10", False))
-    total = len(results) if results else 1
+    metrics["r1"], metrics["r5"], metrics["r10"] = _recall_rates(
+        results, exclude_adversarial=(benchmark == "locomo")
+    )
 
-    metrics["r1"] = r1_count / total
-    metrics["r5"] = r5_count / total
-    metrics["r10"] = r10_count / total
+    judge_settings = judge_env_settings()
+    config_dict: dict[str, Any] = {
+        "variant": variant,
+        "benchmark": benchmark,
+        "reranker_enabled": config.reranker,
+        "baseline_mode": config.baseline,
+        "benchmark_limit": config.benchmark_limit,
+        "llm_judge_model": judge_model
+        or os.environ.get("NVIDIA_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
+        "judge_temperature": 0.0,
+        "judge_max_tokens": judge_settings.max_tokens,
+        "judge_thinking": judge_settings.thinking,
+        "judge_structured": judge_settings.structured,
+    }
+    if benchmark == "locomo":
+        config_dict.update(
+            {
+                "limit_conversations": getattr(config, "limit_conversations", None),
+                "dataset_sha256": adapted.dataset_sha256 if adapted else None,
+                "r_k_excludes_adversarial": True,
+            }
+        )
 
     output = {
         "version": version or "unknown",
         "git_commit": git_commit or "unknown",
         "date": datetime.now(UTC).isoformat(),
-        "config": {
-            "variant": variant,
-            "reranker_enabled": config.reranker,
-            "baseline_mode": config.baseline,
-            "benchmark_limit": config.benchmark_limit,
-            "llm_judge_model": judge_model
-            or os.environ.get("NVIDIA_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
-            "judge_temperature": 0.0,
-        },
+        "config": config_dict,
         "metrics": metrics,
         "per_question": results,
     }
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    filename = f"longmemeval_{variant}_{timestamp}.json"
+    if benchmark == "locomo":
+        filename = f"locomo_{timestamp}.json"
+    else:
+        filename = f"longmemeval_{variant}_{timestamp}.json"
     filepath = RESULTS_DIR / filename
 
     with open(filepath, "w") as f:
@@ -953,47 +1103,6 @@ def _save_results(
 
     logger.info("Results saved to %s", filepath)
     return filepath
-
-
-def _flatten_messages(
-    haystack_sessions: list[list[dict[str, Any]]],
-) -> list[dict[str, str]]:
-    """Flatten a list of sessions into a single message list.
-
-    LongMemEval stores conversations as a list of sessions, each session
-    being a list of ``{role, content}`` dicts.  This flattens them to a
-    single list for ingestion.
-
-    Args:
-        haystack_sessions: List of sessions, each session being a list of
-            message dicts.
-
-    Returns:
-        A single flat list of ``{"role": str, "content": str}`` dicts.
-    """
-    if not isinstance(haystack_sessions, list):
-        raise TypeError(
-            f"Expected list of sessions, got {type(haystack_sessions).__name__}. "
-            "LongMemEval shape: haystack_sessions = [[{role, content}, ...], ...]"
-        )
-
-    flat: list[dict[str, str]] = []
-    for session_idx, session in enumerate(haystack_sessions):
-        if not isinstance(session, list):
-            logger.warning(
-                "Session %d is %s, expected list — skipping",
-                session_idx,
-                type(session).__name__,
-            )
-            continue
-        for msg in session:
-            flat.append(
-                {
-                    "role": msg.get("role", "user"),
-                    "content": msg.get("content", ""),
-                }
-            )
-    return flat
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1006,16 +1115,16 @@ async def run_benchmark(
     llm_backend: LLMBackend,
     api_client: httpx.AsyncClient,
     checkpoint: Checkpoint,
-    dataset: list[dict[str, Any]],
+    adapted: BenchmarkData,
 ) -> None:
-    """Run the LongMemEval benchmark end-to-end.
+    """Run the benchmark end-to-end (LongMemEval or LoCoMo).
 
     This entry point:
-    1. Uses the caller-supplied dataset (already limit-sliced by
+    1. Uses the caller-supplied adapted data (already limit-sliced by
        ``cli.main`` — the single load for the whole run)
-    2. Resolves the persistent project query-only by default (ingests
-       only with ``--ingest``)
-    3. Waits for enrichment to complete (ingest path only)
+    2. Resolves each group's persistent project query-only by default
+       (ingests only with ``--ingest``)
+    3. Waits for enrichment to complete (ingest path only, per group)
     4. For each question: runs search (R@k) and judges the retrieved
        context directly against ground truth, checkpointing after every
        question
@@ -1023,23 +1132,28 @@ async def run_benchmark(
     6. Saves results as timestamped JSON and prints a comparison table
 
     Args:
-        cfg: Parsed CLI options — ``variant``, ``benchmark_limit``,
-            ``baseline``, ``reranker``, ``ingest``, and ``workers``.
+        cfg: Parsed CLI options — ``benchmark``, ``variant``,
+            ``benchmark_limit``, ``limit_conversations``, ``baseline``,
+            ``reranker``, ``ingest``, and ``workers``.
         llm_backend: LLM backend for retrieval judging.
         api_client: HTTP client configured with the benchmark API base URL.
         checkpoint: Checkpoint manifest for the full-pipeline run.
-        dataset: LongMemEval question entries, already sliced to
-            ``cfg.benchmark_limit`` by the caller.
+        adapted: Normalized dataset (groups + QA entries) from
+            ``dataset_adapter``.
     """
+    benchmark = getattr(cfg, "benchmark", "longmemeval")
+    limit_conversations = getattr(cfg, "limit_conversations", None)
     variant = cfg.variant or BENCHMARK_VARIANT
     limit = cfg.benchmark_limit
+    exclude_adversarial = benchmark == "locomo"
 
     logger.info(
-        "Starting LongMemEval benchmark: %d questions, variant=%s",
-        len(dataset),
+        "Starting %s benchmark: %d questions, variant=%s",
+        benchmark,
+        len(adapted.entries),
         variant,
     )
-    question_ids = dataset_question_ids(dataset)
+    question_ids = dataset_question_ids(adapted.entries)
 
     # ── Phase 1: Authenticate ──────────────────────────────────────────────
     token = await _login(api_client)
@@ -1059,21 +1173,22 @@ async def run_benchmark(
         manifest_path=checkpoint.path,
         resumed=bool(resumed_ids),
         completed_count=len(resumed_ids),
-        total_count=len(dataset),
+        total_count=len(adapted.entries),
+        benchmark=benchmark,
     )
 
     # ── Run full pipeline ──────────────────────────────────────────────────
     results_full = await _run_benchmark_pipeline(
         api_client=api_client,
         token=token,
-        dataset=dataset,
+        adapted=adapted,
         openai_backend=llm_backend,
         reranker=cfg.reranker,
-        variant=variant,
         label="full",
         checkpoint=checkpoint,
         allow_ingest=cfg.ingest,
         workers=cfg.workers,
+        baseline=False,
     )
 
     # ── Run baseline (if requested) ────────────────────────────────────────
@@ -1086,6 +1201,7 @@ async def run_benchmark(
         try:
             # Separate manifest (label "baseline") so the two runs never
             # cross-resume — the fingerprint includes the label.
+            judge_settings = judge_env_settings()
             baseline_fingerprint = build_fingerprint(
                 variant=variant,
                 label="baseline",
@@ -1094,6 +1210,15 @@ async def run_benchmark(
                 git_commit=git_commit,
                 question_ids=question_ids,
                 limit=limit,
+                benchmark=benchmark,
+                dataset_file_sha256=adapted.dataset_sha256,
+                adversarial_prompt_sha=hashlib.sha256(
+                    LOCOMO_ADVERSARIAL_JUDGE_SYSTEM_PROMPT.encode()
+                ).hexdigest(),
+                limit_conversations=limit_conversations,
+                judge_max_tokens=judge_settings.max_tokens,
+                judge_thinking=judge_settings.thinking,
+                judge_structured=judge_settings.structured,
             )
             # The user's --resume path (if any) names a full-run manifest
             # and can never match the baseline fingerprint — resolving with
@@ -1107,14 +1232,14 @@ async def run_benchmark(
             results_baseline = await _run_benchmark_pipeline(
                 api_client=api_client,
                 token=token,
-                dataset=dataset,
+                adapted=adapted,
                 openai_backend=llm_backend,
                 reranker=False,
-                variant=f"{variant}-baseline",
                 label="baseline",
                 checkpoint=baseline_checkpoint,
                 allow_ingest=cfg.ingest,
                 workers=cfg.workers,
+                baseline=True,
             )
         finally:
             # Restore graph backend
@@ -1122,26 +1247,16 @@ async def run_benchmark(
 
     # ── Compute metrics and output ─────────────────────────────────────────
     metrics_full = compute_accuracy(results_full)
-
-    # Compute R@k for full
-    r1_full = sum(1 for r in results_full if r.get("r1", False))
-    r5_full = sum(1 for r in results_full if r.get("r5", False))
-    r10_full = sum(1 for r in results_full if r.get("r10", False))
-    total_full = len(results_full) if results_full else 1
-    metrics_full["r1"] = r1_full / total_full
-    metrics_full["r5"] = r5_full / total_full
-    metrics_full["r10"] = r10_full / total_full
+    metrics_full["r1"], metrics_full["r5"], metrics_full["r10"] = _recall_rates(
+        results_full, exclude_adversarial=exclude_adversarial
+    )
 
     metrics_baseline = None
     if results_baseline:
         metrics_baseline = compute_accuracy(results_baseline)
-        r1_baseline = sum(1 for r in results_baseline if r.get("r1", False))
-        r5_baseline = sum(1 for r in results_baseline if r.get("r5", False))
-        r10_baseline = sum(1 for r in results_baseline if r.get("r10", False))
-        total_baseline = len(results_baseline) if results_baseline else 1
-        metrics_baseline["r1"] = r1_baseline / total_baseline
-        metrics_baseline["r5"] = r5_baseline / total_baseline
-        metrics_baseline["r10"] = r10_baseline / total_baseline
+        metrics_baseline["r1"], metrics_baseline["r5"], metrics_baseline["r10"] = (
+            _recall_rates(results_baseline, exclude_adversarial=exclude_adversarial)
+        )
 
     # Save results
     saved_path = _save_results(
@@ -1151,10 +1266,13 @@ async def run_benchmark(
         version,
         checkpoint,
         judge_model=llm_backend.model_name,
+        benchmark=benchmark,
+        adapted=adapted,
     )
     if results_baseline and baseline_checkpoint is not None:
         base_config = SimpleNamespace(
             benchmark_limit=cfg.benchmark_limit,
+            limit_conversations=limit_conversations,
             baseline=False,
             reranker=False,
             variant=cfg.variant,
@@ -1166,6 +1284,8 @@ async def run_benchmark(
             version,
             baseline_checkpoint,
             judge_model=llm_backend.model_name,
+            benchmark=benchmark,
+            adapted=adapted,
         )
         # Rename to include _baseline suffix for clarity
         baseline_renamed = baseline_path.with_stem(baseline_path.stem + "_baseline")
@@ -1180,7 +1300,7 @@ async def run_benchmark(
 
     # Print comparison report (stdout; logging on stderr is untouched)
     system_rows, category_rows = build_comparison_rows(
-        metrics_full, metrics_baseline, reranker=cfg.reranker
+        metrics_full, metrics_baseline, reranker=cfg.reranker, benchmark=benchmark
     )
     display.print_results(
         system_rows=system_rows,
@@ -1190,6 +1310,7 @@ async def run_benchmark(
         judge_errors=metrics_full["judge_errors"],
         graded_accuracy=metrics_full["graded_accuracy"],
         total=len(results_full),
+        benchmark=benchmark,
     )
 
 
@@ -1201,13 +1322,14 @@ async def run_benchmark(
 async def _judge_one_question(
     *,
     idx: int,
-    entry: dict[str, Any],
+    entry: QuestionEntry,
     question_id: str,
     api_client: httpx.AsyncClient,
     token: str,
     project_id: str,
     openai_backend: LLMBackend,
     label: str,
+    judge_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Judge a single benchmark question (search R@k + retrieval judge).
 
@@ -1217,13 +1339,17 @@ async def _judge_one_question(
 
     Args:
         idx: Dataset index of the question (logging context).
-        entry: LongMemEval question entry.
-        question_id: Stable question id.
+        entry: Adapted question entry.
+        question_id: Stable question id (``entry.question_id``).
         api_client: Authenticated HTTP client.
         token: JWT access token.
         project_id: Target project UUID.
         openai_backend: LLM backend for retrieval judging.
         label: Short label for logging (e.g. ``"full"``, ``"baseline"``).
+        judge_kwargs: Precomputed judge-call kwargs from
+            ``cli.build_judge_kwargs`` (``max_tokens`` plus optional
+            thinking ``extra_body``). ``None`` preserves the historical
+            default of ``max_tokens=512`` with no thinking override.
 
     Returns:
         Per-question result dict with keys: ``id``, ``question``,
@@ -1232,15 +1358,10 @@ async def _judge_one_question(
         is True when the judge LLM failed (fail-closed: ``correct`` stays
         False); False on a genuine graded verdict.
     """
-    question = entry.get("question", "")
-    # The LongMemEval-S dataset uses key "answer"; the oracle variant
-    # uses "expected_answer".  Try both for compatibility.
-    raw_answer = entry.get("answer", entry.get("expected_answer", ""))
-    # LongMemEval carries numeric answers as ints (32/500 in variant "s") —
-    # the judge prompt and R@k both require str.
-    expected_answer: str = "" if raw_answer is None else str(raw_answer)
-    qtype = entry.get("question_type", "unknown")
-    abstention = is_abstention(question_id)
+    question = entry.question
+    expected_answer = entry.expected_answer
+    qtype = entry.question_type
+    abstention = entry.abstention
 
     # R@k via search + retrieval context (independent idempotent GETs,
     # both retry internally).
@@ -1249,9 +1370,14 @@ async def _judge_one_question(
         _get_context(api_client, token, project_id, question, limit=20),
     )
 
-    r1 = compute_recall_at_k(search_results, expected_answer, k=1)
-    r5 = compute_recall_at_k(search_results, expected_answer, k=5)
-    r10 = compute_recall_at_k(search_results, expected_answer, k=10)
+    if entry.adversarial:
+        # Keyword recall against a false premise is meaningless; the
+        # entry is excluded from R@k denominators via _recall_rates.
+        r1 = r5 = r10 = False
+    else:
+        r1 = compute_recall_at_k(search_results, expected_answer, k=1)
+        r5 = compute_recall_at_k(search_results, expected_answer, k=5)
+        r10 = compute_recall_at_k(search_results, expected_answer, k=10)
 
     # The judge LLM grades the retrieved context directly against ground
     # truth — no intermediate model answer is generated.
@@ -1262,8 +1388,9 @@ async def _judge_one_question(
             expected_answer=expected_answer,
             context_text=context_text,
             is_abstention=abstention,
+            adversarial=entry.adversarial,
             temperature=0.0,
-            max_tokens=512,
+            **(judge_kwargs if judge_kwargs is not None else {"max_tokens": 512}),
         )
         correct = judge_result.correct
         reasoning = judge_result.reasoning
@@ -1285,6 +1412,8 @@ async def _judge_one_question(
         "question_type": qtype,
         "expected_answer": expected_answer,
         "abstention": abstention,
+        "group_id": entry.group_id,
+        "adversarial": entry.adversarial,
         "correct": correct,
         "reasoning": reasoning,
         "judge_error": judge_error,
@@ -1298,21 +1427,23 @@ async def _judge_one_question(
 async def _run_benchmark_pipeline(
     api_client: httpx.AsyncClient,
     token: str,
-    dataset: list[dict[str, Any]],
+    adapted: BenchmarkData,
     openai_backend: LLMBackend,
     reranker: bool,
-    variant: str,
     label: str,
     checkpoint: Checkpoint,
     allow_ingest: bool,
     workers: int = 1,
+    baseline: bool = False,
 ) -> list[dict[str, Any]]:
-    """Execute a single benchmark pipeline run (resolve → query, ingest if allowed).
+    """Execute one pipeline run over all groups (resolve → ingest → judge).
 
-    Uses a persistent project (``longmemeval-benchmark-{variant}``) whose
-    data is managed outside the harness. Query-only by default: existing
-    non-empty projects are trusted as complete and queried directly;
-    ingestion runs only when ``allow_ingest`` (``--ingest``) permits it.
+    Each ``ProjectGroup`` in ``adapted`` resolves its own persistent
+    project (``group.project_name``, plus ``-baseline`` for baseline
+    runs) whose data is managed outside the harness. Query-only by
+    default: existing non-empty projects are trusted as complete and
+    queried directly; ingestion runs only when ``allow_ingest``
+    (``--ingest``) permits it, per group.
 
     The question-judge phase runs under ``asyncio.TaskGroup`` bounded by
     a semaphore: ``workers=1`` judges strictly in dataset order
@@ -1328,22 +1459,23 @@ async def _run_benchmark_pipeline(
     Args:
         api_client: Authenticated HTTP client.
         token: JWT access token.
-        dataset: LongMemEval question entries.
+        adapted: Normalized dataset — project groups (with ingest
+            units) and QA entries in dataset order.
         openai_backend: LLM backend for retrieval judging.
         reranker: Whether the reranker is enabled for this run.
-        variant: Dataset variant (``"s"``, ``"oracle"``, etc.) — used
-            to derive the persistent project name.
         label: Short label for logging (e.g. ``"full"``, ``"baseline"``).
-        checkpoint: Checkpoint manifest for this run — supplies the
-            resumed project id, the set of already-answered questions,
-            and the per-question incremental persistence.
+        checkpoint: Checkpoint manifest for this run — supplies resumed
+            per-group project ids, the set of already-answered
+            questions, and per-question incremental persistence.
         allow_ingest: Whether ingestion is permitted (``--ingest``).
         workers: Max questions judged concurrently (``--workers``).
+        baseline: Baseline run — project names gain a ``-baseline``
+            suffix (the graph backend flip itself is the caller's job).
 
     Returns:
         List of per-question result dicts with keys: ``id``, ``question``,
-        ``question_type``, ``correct``, ``reasoning``, ``r1``, ``r5``, ``r10``,
-        ``search_result_count``.
+        ``question_type``, ``correct``, ``reasoning``, ``r1``, ``r5``,
+        ``r10``, ``search_result_count``, ``group_id``, ``adversarial``.
 
     Raises:
         BenchmarkConfigError: If ingestion would be required but
@@ -1352,85 +1484,12 @@ async def _run_benchmark_pipeline(
     """
     if workers < 1:
         raise BenchmarkConfigError(f"--workers must be between 1 and 32, got {workers}")
-    # ── Get or create persistent project ──────────────────────────────────
-    project_id, is_new = await _ensure_project(
-        api_client, token, variant, checkpoint, allow_ingest
-    )
+    # Judge-call kwargs (env-configurable max_tokens/thinking) are
+    # backend-dependent, so resolve them once here — a thinking setting
+    # on a non-openai_like backend fails loud before any ingest/query.
+    judge_kwargs = build_judge_kwargs(openai_backend)
 
-    # Invariant: is_new is True only when --ingest was passed — every
-    # ingestion-requiring branch in _ensure_project raises without it.
-    if is_new:
-        # ── Ingest all conversations ───────────────────────────────────────────
-        # Each dataset entry gets its own session so retrieval is measured
-        # across independent conversation contexts.
-        ingested_count = 0
-        with display.enrichment_status(f"[{label}] Ingesting conversations"):
-            for idx, entry in enumerate(dataset):
-                entry_id = entry.get("question_id", f"entry_{idx}")
-                haystack = entry.get("haystack_sessions", [])
-                messages = _flatten_messages(haystack)
-                if not messages:
-                    logger.warning(
-                        "[%s] Entry %s has empty messages — skipping",
-                        label,
-                        entry_id,
-                    )
-                    continue
-
-                # Create a session for this entry (existence guarantee —
-                # ingest below references the session by its external id).
-                session_external_id = f"longmemeval_{entry_id}"
-                await _create_session(
-                    api_client,
-                    token,
-                    project_id,
-                    external_id=session_external_id,
-                )
-
-                # LongMemEval conversations may have many messages; batch if needed
-                batch_size = 500
-                for i in range(0, len(messages), batch_size):
-                    batch = messages[i : i + batch_size]
-                    await _ingest_memory(
-                        api_client,
-                        token,
-                        project_id,
-                        batch,
-                        session_external_id=session_external_id,
-                    )
-                    ingested_count += len(batch)
-
-        logger.info(
-            "[%s] Ingested %d messages across %d entries (1 session per entry)",
-            label,
-            ingested_count,
-            len(dataset),
-        )
-
-        # ── Wait for enrichment ────────────────────────────────────────────
-        logger.info("[%s] Waiting for enrichment to complete...", label)
-        with display.enrichment_status(f"[{label}] Waiting for enrichment"):
-            try:
-                await _wait_for_enrichment(api_client, token, project_id)
-            except TimeoutError:
-                logger.warning(
-                    "[%s] Enrichment timed out — proceeding with partial data",
-                    label,
-                )
-        # Ingest phase is done (all messages sent, enrichment waited out):
-        # persist immediately so a resume never mistakes this project for
-        # mid-ingest partial data. Set even after a timeout — the timeout
-        # path knowingly proceeds to querying today.
-        checkpoint.mark_ingested()
-    else:
-        logger.info(
-            "[%s] Project %s already has data — skipping ingestion + enrichment",
-            label,
-            project_id,
-        )
-
-    # ── Query each question ────────────────────────────────────────────
-    question_ids = dataset_question_ids(dataset)
+    question_ids = dataset_question_ids(adapted.entries)
     completed = checkpoint.completed_ids()
     if completed:
         logger.info(
@@ -1438,14 +1497,15 @@ async def _run_benchmark_pipeline(
             label,
             checkpoint.path,
             len(completed),
-            len(dataset),
+            len(adapted.entries),
         )
     # Previously completed results lead the list so the running accuracy
     # and the saved file cover the whole run, not just this process.
     results: list[dict[str, Any]] = list(checkpoint.results)
     # Resumed manifests pre-fill the bar — skipped questions never advance
-    # it, so the position always reflects judged questions.
-    progress, task_id = display.make_question_progress(len(dataset))
+    # it, so the position always reflects judged questions. One bar shared
+    # across groups (total = all adapted entries).
+    progress, task_id = display.make_question_progress(len(adapted.entries))
     progress.update(task_id, completed=len(completed))
 
     # Bounded worker pool: one task per unanswered question, at most
@@ -1454,73 +1514,220 @@ async def _run_benchmark_pipeline(
     # completion handler under ``state_lock``.
     state_lock = asyncio.Lock()
     sem = asyncio.Semaphore(workers)
+    exclude_adversarial = adapted.benchmark == "locomo"
 
-    async def _run_one(idx: int, entry: dict[str, Any], question_id: str) -> None:
-        """Judge one question, then record it under the shared-state lock."""
-        async with sem:
-            result_entry = await _judge_one_question(
-                idx=idx,
-                entry=entry,
-                question_id=question_id,
-                api_client=api_client,
-                token=token,
-                project_id=project_id,
-                openai_backend=openai_backend,
-                label=label,
+    for group in adapted.groups:
+        indexed_entries = [
+            (idx, entry)
+            for idx, entry in enumerate(adapted.entries)
+            if entry.group_id == group.group_id
+        ]
+        if not indexed_entries:
+            continue
+
+        project_name = group.project_name + ("-baseline" if baseline else "")
+        project_id, is_new = await _ensure_project(
+            api_client,
+            token,
+            project_name=project_name,
+            group_id=group.group_id,
+            checkpoint=checkpoint,
+            allow_ingest=allow_ingest,
+            allow_legacy_fallback=group.allow_legacy_fallback,
+        )
+
+        # Invariant: is_new is True only when --ingest was passed — every
+        # ingestion-requiring branch in _ensure_project raises without it.
+        if is_new:
+            # ── Ingest this group's units ─────────────────────────────────
+            # Each unit gets its own session so retrieval is measured
+            # across independent conversation contexts.
+            ingested_count = 0
+            with display.enrichment_status(f"[{label}] Ingesting conversations"):
+                for unit in group.units:
+                    if not unit.messages:
+                        logger.warning(
+                            "[%s] Unit %s has empty messages — skipping",
+                            label,
+                            unit.external_id,
+                        )
+                        continue
+                    # Resume after a mid-ingest kill: units already fully
+                    # ingested have live sessions server-side — skip them
+                    # instead of re-creating (409) or re-sending batches.
+                    if unit.external_id in checkpoint.ingested_units(group.group_id):
+                        logger.info(
+                            "[%s] Skipping unit %s in group %s — already "
+                            "ingested in checkpoint",
+                            label,
+                            unit.external_id,
+                            group.group_id,
+                        )
+                        continue
+
+                    # Create a session for this unit (existence guarantee —
+                    # ingest below references it by its external id). A
+                    # 409 means a previous attempt already created it
+                    # (its batches may be partial — no per-unit record
+                    # existed then); reuse that session and re-send.
+                    try:
+                        await _create_session(
+                            api_client,
+                            token,
+                            project_id,
+                            external_id=unit.external_id,
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response is None or exc.response.status_code != 409:
+                            raise
+                        existing_session_id = await _find_session_by_external_id(
+                            api_client,
+                            token,
+                            project_id,
+                            unit.external_id,
+                        )
+                        if existing_session_id is None:
+                            raise
+                        logger.warning(
+                            "[%s] Session for unit %s already exists "
+                            "(409) — reusing existing session %s",
+                            label,
+                            unit.external_id,
+                            existing_session_id,
+                        )
+
+                    # Conversations may have many messages; batch if needed
+                    batch_size = 500
+                    for i in range(0, len(unit.messages), batch_size):
+                        batch = unit.messages[i : i + batch_size]
+                        await _ingest_memory(
+                            api_client,
+                            token,
+                            project_id,
+                            batch,
+                            session_external_id=unit.external_id,
+                        )
+                        ingested_count += len(batch)
+
+                    # Residual window: a kill between the last batch POST
+                    # and this save replays the unit on resume (409-reuse
+                    # tolerates it; batches are not idempotent).
+                    checkpoint.mark_unit_ingested(group.group_id, unit.external_id)
+
+            logger.info(
+                "[%s] Ingested %d messages across %d units in group %s "
+                "(1 session per unit)",
+                label,
+                ingested_count,
+                len(group.units),
+                group.group_id,
             )
-            async with state_lock:
-                results.append(result_entry)
 
-                # ── Real-time progress ──────────────────────────────
-                # The bar carries correct answers; failures get one red line.
-                fields = display.format_progress_fields(
-                    sum(1 for r in results if r.get("correct", False)),
-                    len(results),
-                    sum(1 for r in results if r.get("r1", False)),
-                    sum(1 for r in results if r.get("r5", False)),
-                    sum(1 for r in results if r.get("r10", False)),
-                )
-                # Same-thread coroutines only, and rich's update performs
-                # no awaits internally — safe to call under the lock.
-                progress.update(
-                    task_id,
-                    advance=1,
-                    acc=fields["acc"],
-                    r1=fields["r1"],
-                    r5=fields["r5"],
-                    r10=fields["r10"],
-                )
-                if not result_entry["correct"]:
-                    display.question_failed(question_id, result_entry["reasoning"])
-
-                # Checkpoint after EVERY question — the manifest (not the old
-                # write-only partial files) is the resume point for a rerun.
-                checkpoint.append_result(result_entry)
-                checkpoint.save()
-
-    with progress:
-        async with asyncio.TaskGroup() as tg:
-            # Invariant: with workers=1 the semaphore admits tasks in
-            # creation (dataset) order, so execution is sequential-equivalent.
-            for idx, entry in enumerate(dataset):
-                question_id = question_ids[idx]
-
-                if question_id in completed:
-                    logger.info(
-                        "[%s] Skipping %s — already complete in checkpoint",
+            # ── Wait for enrichment ────────────────────────────────────────
+            logger.info("[%s] Waiting for enrichment to complete...", label)
+            with display.enrichment_status(f"[{label}] Waiting for enrichment"):
+                try:
+                    await _wait_for_enrichment(api_client, token, project_id)
+                except TimeoutError:
+                    logger.warning(
+                        "[%s] Enrichment timed out — proceeding with partial data",
                         label,
+                    )
+            # Ingest phase is done (all messages sent, enrichment waited
+            # out): persist immediately so a resume never mistakes this
+            # project for mid-ingest partial data. Set even after a
+            # timeout — the timeout path knowingly proceeds to querying.
+            checkpoint.mark_ingested(group.group_id)
+        else:
+            logger.info(
+                "[%s] Project %s already has data — skipping ingestion + enrichment",
+                label,
+                project_id,
+            )
+
+        # ── Judge this group's questions against its project ──────────────
+        async def _run_one(
+            idx: int,
+            entry: QuestionEntry,
+            question_id: str,
+            _project_id: str = project_id,
+        ) -> None:
+            """Judge one question, then record it under the shared-state lock."""
+            async with sem:
+                result_entry = await _judge_one_question(
+                    idx=idx,
+                    entry=entry,
+                    question_id=question_id,
+                    api_client=api_client,
+                    token=token,
+                    project_id=_project_id,
+                    openai_backend=openai_backend,
+                    label=label,
+                    judge_kwargs=judge_kwargs,
+                )
+                async with state_lock:
+                    results.append(result_entry)
+
+                    # ── Real-time progress ──────────────────────────────
+                    # The bar carries correct answers; failures get one red
+                    # line. R@k fields come from _recall_rates so LoCoMo
+                    # adversarial entries stay out of the denominators
+                    # (accuracy still counts every entry).
+                    fields = display.format_progress_fields(
+                        sum(1 for r in results if r.get("correct", False)),
+                        len(results),
+                        0,
+                        0,
+                        0,
+                    )
+                    r1_rate, r5_rate, r10_rate = _recall_rates(
+                        results, exclude_adversarial=exclude_adversarial
+                    )
+                    fields["r1"] = f"{r1_rate:.1%}"
+                    fields["r5"] = f"{r5_rate:.1%}"
+                    fields["r10"] = f"{r10_rate:.1%}"
+                    # Same-thread coroutines only, and rich's update performs
+                    # no awaits internally — safe to call under the lock.
+                    progress.update(
+                        task_id,
+                        advance=1,
+                        acc=fields["acc"],
+                        r1=fields["r1"],
+                        r5=fields["r5"],
+                        r10=fields["r10"],
+                    )
+                    if not result_entry["correct"]:
+                        display.question_failed(question_id, result_entry["reasoning"])
+
+                    # Checkpoint after EVERY question — the manifest (not the
+                    # old write-only partial files) is the resume point.
+                    checkpoint.append_result(result_entry)
+                    checkpoint.save()
+
+        with progress:
+            async with asyncio.TaskGroup() as tg:
+                # Invariant: with workers=1 the semaphore admits tasks in
+                # creation (dataset) order, so execution is
+                # sequential-equivalent.
+                for idx, entry in indexed_entries:
+                    question_id = entry.question_id
+
+                    if question_id in completed:
+                        logger.info(
+                            "[%s] Skipping %s — already complete in checkpoint",
+                            label,
+                            question_id,
+                        )
+                        continue
+
+                    logger.info(
+                        "[%s] Query %d/%d: %s",
+                        label,
+                        idx + 1,
+                        len(adapted.entries),
                         question_id,
                     )
-                    continue
-
-                logger.info(
-                    "[%s] Query %d/%d: %s",
-                    label,
-                    idx + 1,
-                    len(dataset),
-                    question_id,
-                )
-                tg.create_task(_run_one(idx, entry, question_id))
+                    tg.create_task(_run_one(idx, entry, question_id))
 
     # Completion order under concurrency is nondeterministic — restore
     # canonical dataset order before saving. The manifest keeps completion
