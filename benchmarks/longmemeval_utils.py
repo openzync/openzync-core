@@ -6,6 +6,7 @@ LongMemEval benchmark from HuggingFace (``xiaowu0162/longmemeval-cleaned``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -25,11 +26,16 @@ QUESTION_TYPE_CATEGORIES: dict[str, str] = {
     "multi-session": "multi-session",
     "temporal-reasoning": "temporal-reasoning",
     "knowledge-update": "knowledge-update",
+    "multi-hop": "multi-hop",
+    "open-domain": "open-domain",
+    "single-hop": "single-hop",
+    "adversarial": "adversarial",
 }
 """Maps raw dataset question types to canonical category names.
 
-Each of the six types maps to itself.  Unrecognised types will be classified
-as ``"other"`` at query time.
+Covers both benchmarks' canonical names: LongMemEval's six types and
+LoCoMo's five (``temporal-reasoning`` is shared). Each maps to itself.
+Unrecognised types will be classified as ``"other"`` at query time.
 """
 
 DATASET_FILES: dict[str, str] = {
@@ -43,8 +49,49 @@ _HF_BASE_URL: str = (
 )
 """Base URL for the HuggingFace dataset repository."""
 
+LOCOMO_FILENAME: str = "locomo10.json"
+"""LoCoMo dataset filename (snap-research/locomo, 10 conversations)."""
+
+LOCOMO_SHA256: str = "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"
+"""Pinned sha256 of ``locomo10.json``.
+
+Verified 2026-12-25: identical for the cached file under
+``benchmarks/data/locomo/`` and the upstream raw GitHub URL below.
+"""
+
+_LOCOMO_URL: str = (
+    "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json"
+)
+"""Upstream LoCoMo source URL (snap-research/locomo)."""
+
 
 # ── Path helpers ─────────────────────────────────────────────────────────────
+
+
+def get_locomo_dataset_dir() -> Path:
+    """Return the absolute path to the local LoCoMo data directory.
+
+    Returns:
+        Absolute path to the LoCoMo cache directory
+        (``benchmarks/data/locomo/``).
+    """
+    return Path(__file__).resolve().parent / "data" / "locomo"
+
+
+def _sha256_file(path: Path) -> str:
+    """Return the sha256 hex digest of a file's bytes.
+
+    Args:
+        path: File to hash.
+
+    Returns:
+        Lowercase hex sha256 digest.
+    """
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def get_dataset_dir() -> Path:
@@ -211,6 +258,86 @@ def load_dataset(variant: str) -> list[dict[str, Any]]:
         data: list[dict[str, Any]] = json.load(f)
     logger.info("Loaded LongMemEval '%s': %d questions", variant, len(data))
     return data
+
+
+def load_locomo_dataset() -> tuple[list[dict[str, Any]], str]:
+    """Load the LoCoMo dataset, verifying the pinned file sha256.
+
+    A cached file is used only when its sha256 matches ``LOCOMO_SHA256``
+    and it parses as JSON; on mismatch/corruption it is deleted and
+    re-downloaded from upstream (3 attempts). The sha is part of the
+    run fingerprint, so a tampered/swapped dataset can never silently
+    resume against incomparable questions.
+
+    Returns:
+        Tuple of ``(samples, sha256hex)`` — samples in file order and
+        the verified file sha256 (always ``LOCOMO_SHA256`` on success).
+
+    Raises:
+        RuntimeError: If the download fails verification after 3 attempts.
+    """
+    dest_dir = get_locomo_dataset_dir()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / LOCOMO_FILENAME
+
+    if dest_path.exists():
+        sha256 = _sha256_file(dest_path)
+        if sha256 == LOCOMO_SHA256 and _is_valid_json(dest_path):
+            logger.info("LoCoMo dataset already cached at %s", dest_path)
+            with open(dest_path) as f:
+                data: list[dict[str, Any]] = json.load(f)
+            return data, sha256
+        logger.warning(
+            "Cached LoCoMo file %s failed sha/JSON verification "
+            "(sha256=%s) — deleting and re-downloading",
+            dest_path,
+            sha256,
+        )
+        dest_path.unlink()
+
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        logger.info(
+            "Downloading LoCoMo from %s (attempt %d/%d) ...",
+            _LOCOMO_URL,
+            attempt,
+            max_attempts,
+        )
+        if dest_path.exists():
+            dest_path.unlink()
+        try:
+            urlretrieve(_LOCOMO_URL, dest_path, reporthook=_progress_hook)  # noqa: S310
+        except Exception as exc:
+            logger.error(
+                "LoCoMo download attempt %d/%d failed: %s",
+                attempt,
+                max_attempts,
+                exc,
+            )
+            if attempt == max_attempts:
+                raise RuntimeError(
+                    f"Failed to download {LOCOMO_FILENAME} after "
+                    f"{max_attempts} attempts"
+                ) from exc
+            continue
+
+        sha256 = _sha256_file(dest_path)
+        if sha256 == LOCOMO_SHA256 and _is_valid_json(dest_path):
+            logger.info("Downloaded LoCoMo to %s", dest_path)
+            with open(dest_path) as f:
+                downloaded: list[dict[str, Any]] = json.load(f)
+            return downloaded, sha256
+
+        logger.warning(
+            "Downloaded LoCoMo file failed sha/JSON verification "
+            "(sha256=%s, expected %s) — retrying",
+            sha256,
+            LOCOMO_SHA256,
+        )
+
+    raise RuntimeError(
+        f"Failed to download valid {LOCOMO_FILENAME} after {max_attempts} attempts"
+    )
 
 
 # ── Question type helpers ────────────────────────────────────────────────────

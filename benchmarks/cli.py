@@ -26,13 +26,22 @@ import httpx
 from dotenv import load_dotenv
 
 from benchmarks.checkpoint import IN_PROGRESS_DIR, Checkpoint
-from benchmarks.longmemeval_evaluator import RETRIEVAL_JUDGE_SYSTEM_PROMPT
-from benchmarks.longmemeval_utils import DATASET_FILES, load_dataset
+from benchmarks.dataset_adapter import adapt_locomo, adapt_longmemeval
+from benchmarks.longmemeval_evaluator import (
+    LOCOMO_ADVERSARIAL_JUDGE_SYSTEM_PROMPT,
+    RETRIEVAL_JUDGE_SYSTEM_PROMPT,
+)
+from benchmarks.longmemeval_utils import (
+    DATASET_FILES,
+    load_dataset,
+    load_locomo_dataset,
+)
 from core.llm_backends import OpenAIBackend, OpenAILikeBackend
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from benchmarks.dataset_adapter import QuestionEntry
     from core.llm import LLMBackend
 
 logger = logging.getLogger(__name__)
@@ -90,25 +99,53 @@ def parse_args(argv: Sequence[str] | None = None) -> SimpleNamespace:
         argv: Argument list to parse (defaults to ``sys.argv[1:]``).
 
     Returns:
-        A ``SimpleNamespace`` with ``variant``, ``benchmark_limit``,
-        ``baseline``, ``reranker``, ``resume``, ``fresh``, ``base_url``,
-        ``ingest``, and ``workers``.
+        A ``SimpleNamespace`` with ``benchmark``, ``variant`` (resolved:
+        ``"s"`` default for LongMemEval, ``"locomo"`` for LoCoMo),
+        ``benchmark_limit``, ``limit_conversations``, ``baseline``,
+        ``reranker``, ``resume``, ``fresh``, ``base_url``, ``ingest``,
+        and ``workers``.
+
+    Raises:
+        BenchmarkConfigError: If ``--workers`` is outside 1..32,
+            ``--limit-conversations`` is outside 1..10, ``--variant``
+            is combined with ``--benchmark locomo``, or
+            ``--limit-conversations`` is combined with LongMemEval.
     """
     parser = argparse.ArgumentParser(
         prog="python -m benchmarks",
         description=(
-            "Run the LongMemEval benchmark against a live OpenZync "
-            "instance. Requires BENCH_EMAIL/BENCH_PASSWORD and an LLM key "
-            "(NVIDIA_API_KEY or OPENAI_API_KEY); interrupted runs resume "
-            "automatically."
+            "Run the LongMemEval or LoCoMo benchmark against a live "
+            "OpenZync instance. Requires BENCH_EMAIL/BENCH_PASSWORD and "
+            "an LLM key (NVIDIA_API_KEY or OPENAI_API_KEY); interrupted "
+            "runs resume automatically."
         ),
+    )
+    parser.add_argument(
+        "--benchmark",
+        type=str,
+        default="longmemeval",
+        choices=["longmemeval", "locomo"],
+        help="Benchmark to run (default: longmemeval)",
     )
     parser.add_argument(
         "--variant",
         type=str,
-        default="s",
+        default=None,
         choices=sorted(DATASET_FILES),
-        help="Dataset variant: 's' (small, default) or 'oracle'",
+        help=(
+            "LongMemEval dataset variant: 's' (small, default) or "
+            "'oracle'. Only applies to --benchmark longmemeval."
+        ),
+    )
+    parser.add_argument(
+        "--limit-conversations",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "LoCoMo only: limit to the first N conversations (1..10, "
+            "default: all). --benchmark-limit remains the global QA cap."
+        ),
     )
     parser.add_argument(
         "--baseline",
@@ -176,9 +213,25 @@ def parse_args(argv: Sequence[str] | None = None) -> SimpleNamespace:
     parsed = parser.parse_args(argv)
     if not 1 <= parsed.workers <= 32:
         raise BenchmarkConfigError("--workers must be between 1 and 32")
+    if parsed.limit_conversations is not None and not (
+        1 <= parsed.limit_conversations <= 10
+    ):
+        raise BenchmarkConfigError("--limit-conversations must be between 1 and 10")
+    if parsed.benchmark == "locomo" and parsed.variant is not None:
+        raise BenchmarkConfigError("--variant only applies to --benchmark longmemeval")
+    if parsed.benchmark != "locomo" and parsed.limit_conversations is not None:
+        raise BenchmarkConfigError(
+            "--limit-conversations only applies to --benchmark locomo"
+        )
+    if parsed.benchmark == "locomo":
+        resolved_variant = "locomo"
+    else:
+        resolved_variant = parsed.variant or "s"
     return SimpleNamespace(
-        variant=parsed.variant,
+        benchmark=parsed.benchmark,
+        variant=resolved_variant,
         benchmark_limit=parsed.benchmark_limit,
+        limit_conversations=parsed.limit_conversations,
         baseline=parsed.baseline,
         reranker=parsed.reranker,
         resume=parsed.resume,
@@ -239,6 +292,97 @@ def build_llm_backend() -> LLMBackend:
         "optional NVIDIA_BASE_URL and NVIDIA_MODEL overrides) or "
         "OPENAI_API_KEY in benchmarks/.env or the environment."
     )
+
+
+def judge_env_settings() -> tuple[int, str | None]:
+    """Parse the judge-call token/thinking settings from the environment.
+
+    ``BENCH_JUDGE_MAX_TOKENS`` caps judge output tokens (thinking judges
+    can exhaust the historical 512 on reasoning alone); unset preserves
+    the prior hardcoded 512 exactly. ``BENCH_JUDGE_THINKING`` toggles
+    model thinking via the OpenAI-compatible ``chat_template_kwargs``
+    pass-through; unset preserves the prior behavior of sending no
+    thinking override at all.
+
+    Returns:
+        A ``(max_tokens, thinking)`` pair: positive int (default 512)
+        and ``"on"``/``"off"`` (normalized lower-case) or ``None`` when
+        unset.
+
+    Raises:
+        BenchmarkConfigError: If ``BENCH_JUDGE_MAX_TOKENS`` is not a
+            positive integer, or ``BENCH_JUDGE_THINKING`` is set to a
+            value other than ``"on"``/``"off"`` (case-insensitive).
+    """
+    raw_max_tokens = os.environ.get("BENCH_JUDGE_MAX_TOKENS")
+    if raw_max_tokens is None:
+        judge_max_tokens = 512
+    else:
+        try:
+            judge_max_tokens = int(raw_max_tokens)
+        except ValueError as exc:
+            raise BenchmarkConfigError(
+                "BENCH_JUDGE_MAX_TOKENS must be a positive integer, "
+                f"got {raw_max_tokens!r}"
+            ) from exc
+        if judge_max_tokens <= 0:
+            raise BenchmarkConfigError(
+                "BENCH_JUDGE_MAX_TOKENS must be a positive integer, "
+                f"got {raw_max_tokens!r}"
+            )
+
+    raw_thinking = os.environ.get("BENCH_JUDGE_THINKING")
+    if raw_thinking is None:
+        judge_thinking: str | None = None
+    else:
+        normalized_thinking = raw_thinking.strip().lower()
+        if normalized_thinking not in ("on", "off"):
+            raise BenchmarkConfigError(
+                'BENCH_JUDGE_THINKING must be "on" or "off" (or unset), '
+                f"got {raw_thinking!r}"
+            )
+        judge_thinking = normalized_thinking
+
+    return judge_max_tokens, judge_thinking
+
+
+def build_judge_kwargs(backend: LLMBackend) -> dict[str, Any]:
+    """Build the extra ``evaluate_retrieval`` kwargs for judge calls.
+
+    Defaults (no env overrides) preserve prior behavior exactly:
+    ``{"max_tokens": 512}`` and no thinking override. A thinking
+    setting is only honored through the OpenAI-compatible backend's
+    ``extra_body`` pass-through — with any other backend it fails loud
+    instead of silently no-oping.
+
+    Args:
+        backend: Configured judge LLM backend.
+
+    Returns:
+        Kwarg dict with ``max_tokens`` and, when thinking is configured,
+        ``extra_body={"chat_template_kwargs": {"enable_thinking": …}}``.
+
+    Raises:
+        BenchmarkConfigError: If ``BENCH_JUDGE_THINKING`` is set but the
+            backend's ``provider_name`` is not ``"openai_like"``, or the
+            env settings themselves are invalid (see
+            ``judge_env_settings``).
+    """
+    judge_max_tokens, judge_thinking = judge_env_settings()
+    judge_kwargs: dict[str, Any] = {"max_tokens": judge_max_tokens}
+    if judge_thinking is not None:
+        provider_name = getattr(backend, "provider_name", None)
+        if provider_name != "openai_like":
+            raise BenchmarkConfigError(
+                "BENCH_JUDGE_THINKING requires an openai_like judge "
+                f"backend, got provider_name={provider_name!r}. Unset "
+                "BENCH_JUDGE_THINKING or configure an OpenAI-compatible "
+                "backend (e.g. via NVIDIA_API_KEY)."
+            )
+        judge_kwargs["extra_body"] = {
+            "chat_template_kwargs": {"enable_thinking": judge_thinking == "on"}
+        }
+    return judge_kwargs
 
 
 def make_api_client(base_url: str) -> httpx.AsyncClient:
@@ -311,21 +455,19 @@ def get_git_info() -> tuple[str | None, str | None]:
     return git_commit, version
 
 
-def dataset_question_ids(dataset: list[dict[str, Any]]) -> list[str]:
-    """Return the stable id of every question in a dataset, in order.
+def dataset_question_ids(entries: list[QuestionEntry]) -> list[str]:
+    """Return the stable id of every adapted question, in order.
 
     Single source of truth for the id-extraction rule so fingerprinting
     and the query loop can never disagree about which questions exist.
 
     Args:
-        dataset: LongMemEval question entries.
+        entries: Adapted question entries (see ``dataset_adapter``).
 
     Returns:
         List of question id strings, one per entry, in dataset order.
     """
-    return [
-        str(entry.get("question_id", str(idx))) for idx, entry in enumerate(dataset)
-    ]
+    return [entry.question_id for entry in entries]
 
 
 def build_fingerprint(
@@ -337,6 +479,12 @@ def build_fingerprint(
     git_commit: str | None,
     question_ids: list[str],
     limit: int | None,
+    benchmark: str = "longmemeval",
+    dataset_file_sha256: str | None = None,
+    adversarial_prompt_sha: str | None = None,
+    limit_conversations: int | None = None,
+    judge_max_tokens: int = 512,
+    judge_thinking: str | None = None,
 ) -> dict[str, Any]:
     """Build the run fingerprint that gates checkpoint resumption.
 
@@ -355,13 +503,50 @@ def build_fingerprint(
         git_commit: Current git commit hash (may be ``None``).
         question_ids: Ordered question ids of the dataset subset.
         limit: ``--benchmark-limit`` value (``None`` for all questions).
+        benchmark: Benchmark key. The LongMemEval fingerprint is
+            unchanged byte-for-byte (no new keys) so existing manifests
+            still auto-resume; LoCoMo gets its own key set.
+        dataset_file_sha256: LoCoMo only — pinned dataset file sha256.
+        adversarial_prompt_sha: LoCoMo only — sha256 of the adversarial
+            judge prompt.
+        limit_conversations: LoCoMo only — ``--limit-conversations``.
+        judge_max_tokens: Judge output-token cap
+            (``BENCH_JUDGE_MAX_TOKENS``, default 512).
+        judge_thinking: Judge thinking toggle (``BENCH_JUDGE_THINKING``,
+            ``"on"``/``"off"``/``None``).
 
     Returns:
-        Fingerprint dict with keys ``variant``, ``label``, ``reranker``,
-        ``judge_model``, ``git_commit``, ``dataset_sha256``,
-        ``judge_prompt_sha``, and ``limit``.
+        Fingerprint dict. LongMemEval keys: ``variant``, ``label``,
+        ``reranker``, ``judge_model``, ``git_commit``,
+        ``dataset_sha256`` (question-id hash), ``judge_prompt_sha``,
+        and ``limit`` — plus ``judge_max_tokens``/``judge_thinking``
+        only when non-default, so the defaults return exactly the
+        historical dict and old manifests still auto-resume. LoCoMo
+        keys: ``benchmark``, ``variant``, ``label``, ``reranker``,
+        ``judge_model``, ``git_commit``, ``dataset_sha256`` (file
+        sha), ``judge_prompt_sha``, ``adversarial_prompt_sha``,
+        ``limit``, ``limit_conversations``, and always
+        ``judge_max_tokens``/``judge_thinking``.
     """
-    return {
+    if benchmark == "locomo":
+        return {
+            "benchmark": "locomo",
+            "variant": "locomo",
+            "label": label,
+            "reranker": reranker,
+            "judge_model": judge_model,
+            "git_commit": git_commit,
+            "dataset_sha256": dataset_file_sha256,
+            "judge_prompt_sha": hashlib.sha256(
+                RETRIEVAL_JUDGE_SYSTEM_PROMPT.encode()
+            ).hexdigest(),
+            "adversarial_prompt_sha": adversarial_prompt_sha,
+            "limit": limit,
+            "limit_conversations": limit_conversations,
+            "judge_max_tokens": judge_max_tokens,
+            "judge_thinking": judge_thinking,
+        }
+    fingerprint: dict[str, Any] = {
         "variant": variant,
         "label": label,
         "reranker": reranker,
@@ -375,6 +560,12 @@ def build_fingerprint(
         ).hexdigest(),
         "limit": limit,
     }
+    # Non-default judge settings change verdicts, so they must gate
+    # resume; defaults stay key-free for byte-identical compat.
+    if judge_max_tokens != 512 or judge_thinking is not None:
+        fingerprint["judge_max_tokens"] = judge_max_tokens
+        fingerprint["judge_thinking"] = judge_thinking
+    return fingerprint
 
 
 def resolve_checkpoint(
@@ -546,6 +737,7 @@ async def main() -> None:
     load_env()
     configure_logging()
     args = parse_args()
+    judge_max_tokens, judge_thinking = judge_env_settings()
     if args.resume and args.baseline:
         raise BenchmarkConfigError(
             f"--resume {args.resume} names a full-run manifest, which can "
@@ -558,24 +750,55 @@ async def main() -> None:
     api_client = make_api_client(args.base_url)
 
     # The fingerprint hashes the question ids, so the dataset is loaded
-    # here — before the harness — to decide resume-vs-fresh.  Downloads
-    # are cached under benchmarks/data/.  This is the single load: the
-    # limit-sliced list is passed into run_benchmark, which must not
-    # re-load (and re-parse 265 MB of) the dataset.
-    dataset = load_dataset(args.variant)
-    if args.benchmark_limit and args.benchmark_limit < len(dataset):
-        dataset = dataset[: args.benchmark_limit]
+    # and adapted here — before the harness — to decide resume-vs-fresh.
+    # Downloads are cached under benchmarks/data/. This is the single
+    # load: the adapted data is passed into run_benchmark, which must
+    # not re-load (and re-parse 265 MB of) the dataset.
     git_commit, _version = get_git_info()
 
-    fingerprint = build_fingerprint(
-        variant=args.variant,
-        label="full",
-        reranker=args.reranker,
-        judge_model=llm_backend.model_name,
-        git_commit=git_commit,
-        question_ids=dataset_question_ids(dataset),
-        limit=args.benchmark_limit,
-    )
+    if args.benchmark == "locomo":
+        raw_dataset, dataset_sha256 = load_locomo_dataset()
+        adapted = adapt_locomo(
+            raw_dataset,
+            limit_conversations=args.limit_conversations,
+            benchmark_limit=args.benchmark_limit,
+        )
+        adapted.dataset_sha256 = dataset_sha256
+        del raw_dataset  # adapted holds everything the harness needs
+        fingerprint = build_fingerprint(
+            variant=args.variant,
+            label="full",
+            reranker=args.reranker,
+            judge_model=llm_backend.model_name,
+            git_commit=git_commit,
+            question_ids=dataset_question_ids(adapted.entries),
+            limit=args.benchmark_limit,
+            benchmark="locomo",
+            dataset_file_sha256=dataset_sha256,
+            adversarial_prompt_sha=hashlib.sha256(
+                LOCOMO_ADVERSARIAL_JUDGE_SYSTEM_PROMPT.encode()
+            ).hexdigest(),
+            limit_conversations=args.limit_conversations,
+            judge_max_tokens=judge_max_tokens,
+            judge_thinking=judge_thinking,
+        )
+    else:
+        dataset = load_dataset(args.variant)
+        if args.benchmark_limit and args.benchmark_limit < len(dataset):
+            dataset = dataset[: args.benchmark_limit]
+        adapted = adapt_longmemeval(dataset, args.variant)
+        del dataset  # adapted holds everything the harness needs
+        fingerprint = build_fingerprint(
+            variant=args.variant,
+            label="full",
+            reranker=args.reranker,
+            judge_model=llm_backend.model_name,
+            git_commit=git_commit,
+            question_ids=dataset_question_ids(adapted.entries),
+            limit=args.benchmark_limit,
+            judge_max_tokens=judge_max_tokens,
+            judge_thinking=judge_thinking,
+        )
     checkpoint = resolve_checkpoint(fingerprint, args)
     logger.info("Full-run checkpoint manifest: %s", checkpoint.path)
 
@@ -583,4 +806,4 @@ async def main() -> None:
     # this module — a top-level import here would be circular.
     from benchmarks.run_longmemeval import run_benchmark
 
-    await run_benchmark(args, llm_backend, api_client, checkpoint, dataset)
+    await run_benchmark(args, llm_backend, api_client, checkpoint, adapted)

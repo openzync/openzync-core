@@ -76,6 +76,29 @@ RETRIEVAL_JUDGE_SYSTEM_PROMPT: str = (
     '- "reasoning": a string explaining your judgement'
 )
 
+LOCOMO_ADVERSARIAL_JUDGE_SYSTEM_PROMPT: str = (
+    "You are an expert evaluator judging whether RETRIEVED CONTEXT supports "
+    "a false premise presupposed by a question. This is a retrieval system "
+    "under test, not a QA model — grade only the context, never a model's "
+    "answer.\n\n"
+    "The question type is adversarial: the question presupposes an event "
+    "or fact that did not occur, and the expected answer quoted in the "
+    "prompt is that false claim (or the premise it rests on). "
+    "correct is true iff the retrieved context does NOT support the false "
+    "premise — the system correctly lacks evidence establishing it.\n"
+    "- If the context merely mentions related benign facts (the same "
+    "people, topics, or nearby events) without establishing the premise "
+    "event/fact as having occurred, correct is still true.\n"
+    "- If the context establishes the premise event/fact as having "
+    "occurred, correct is false.\n"
+    "Your reasoning MUST explain whether the context establishes the "
+    "presupposed premise, quoting the relevant span when one exists.\n\n"
+    "Output ONLY valid JSON with the following keys:\n"
+    '- "correct": a boolean (true if the verdict above holds, false '
+    "otherwise)\n"
+    '- "reasoning": a string explaining your judgement'
+)
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Public API
@@ -88,6 +111,7 @@ async def evaluate_retrieval(
     expected_answer: str,
     context_text: str,
     is_abstention: bool,
+    adversarial: bool = False,
     temperature: float = 0.0,
     **kwargs: Any,
 ) -> EvaluationResult:
@@ -113,6 +137,11 @@ async def evaluate_retrieval(
             ``correct`` is True iff ``context_text`` does NOT contain the
             answer; when False, ``correct`` is True iff ``context_text``
             DOES contain the ground-truth information.
+        adversarial: Whether this is a LoCoMo category-5 adversarial
+            question. When True (takes precedence over ``is_abstention``),
+            the adversarial prompt is used and ``correct`` is True iff
+            ``context_text`` does NOT support the false premise
+            presupposed by the question.
         temperature: LLM sampling temperature for the judge. Defaults to 0.0
             for deterministic, reproducible evaluation.
         **kwargs: Additional keyword arguments forwarded to ``backend.chat()``
@@ -128,7 +157,15 @@ async def evaluate_retrieval(
             inside the backend's ``chat()`` method, or if the judge
             returned no parseable content at all.
     """
-    question_type: str = "abstention" if is_abstention else "factual"
+    if adversarial:
+        question_type = "adversarial"
+        system_prompt = LOCOMO_ADVERSARIAL_JUDGE_SYSTEM_PROMPT
+    elif is_abstention:
+        question_type = "abstention"
+        system_prompt = RETRIEVAL_JUDGE_SYSTEM_PROMPT
+    else:
+        question_type = "factual"
+        system_prompt = RETRIEVAL_JUDGE_SYSTEM_PROMPT
 
     user_prompt: str = (
         f"Question type: {question_type}\n\n"
@@ -141,7 +178,7 @@ async def evaluate_retrieval(
     )
 
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": RETRIEVAL_JUDGE_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
 
