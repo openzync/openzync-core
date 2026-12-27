@@ -1059,7 +1059,7 @@ def _save_results(
         results, exclude_adversarial=(benchmark == "locomo")
     )
 
-    judge_max_tokens, judge_thinking = judge_env_settings()
+    judge_settings = judge_env_settings()
     config_dict: dict[str, Any] = {
         "variant": variant,
         "benchmark": benchmark,
@@ -1069,8 +1069,9 @@ def _save_results(
         "llm_judge_model": judge_model
         or os.environ.get("NVIDIA_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
         "judge_temperature": 0.0,
-        "judge_max_tokens": judge_max_tokens,
-        "judge_thinking": judge_thinking,
+        "judge_max_tokens": judge_settings.max_tokens,
+        "judge_thinking": judge_settings.thinking,
+        "judge_structured": judge_settings.structured,
     }
     if benchmark == "locomo":
         config_dict.update(
@@ -1200,7 +1201,7 @@ async def run_benchmark(
         try:
             # Separate manifest (label "baseline") so the two runs never
             # cross-resume — the fingerprint includes the label.
-            judge_max_tokens, judge_thinking = judge_env_settings()
+            judge_settings = judge_env_settings()
             baseline_fingerprint = build_fingerprint(
                 variant=variant,
                 label="baseline",
@@ -1215,8 +1216,9 @@ async def run_benchmark(
                     LOCOMO_ADVERSARIAL_JUDGE_SYSTEM_PROMPT.encode()
                 ).hexdigest(),
                 limit_conversations=limit_conversations,
-                judge_max_tokens=judge_max_tokens,
-                judge_thinking=judge_thinking,
+                judge_max_tokens=judge_settings.max_tokens,
+                judge_thinking=judge_settings.thinking,
+                judge_structured=judge_settings.structured,
             )
             # The user's --resume path (if any) names a full-run manifest
             # and can never match the baseline fingerprint — resolving with

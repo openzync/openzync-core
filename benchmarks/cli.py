@@ -20,7 +20,7 @@ import os
 import subprocess  # noqa: S404 — intentional git metadata read
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import httpx
 from dotenv import load_dotenv
@@ -30,6 +30,7 @@ from benchmarks.dataset_adapter import adapt_locomo, adapt_longmemeval
 from benchmarks.longmemeval_evaluator import (
     LOCOMO_ADVERSARIAL_JUDGE_SYSTEM_PROMPT,
     RETRIEVAL_JUDGE_SYSTEM_PROMPT,
+    EvaluationResult,
 )
 from benchmarks.longmemeval_utils import (
     DATASET_FILES,
@@ -294,25 +295,48 @@ def build_llm_backend() -> LLMBackend:
     )
 
 
-def judge_env_settings() -> tuple[int, str | None]:
-    """Parse the judge-call token/thinking settings from the environment.
+class JudgeEnvSettings(NamedTuple):
+    """Judge-call settings parsed from the environment.
+
+    Attributes:
+        max_tokens: Judge output-token cap (``BENCH_JUDGE_MAX_TOKENS``,
+            default 512).
+        thinking: Judge thinking toggle (``BENCH_JUDGE_THINKING``,
+            ``"on"``/``"off"`` normalized lower-case, or ``None`` when
+            unset — no thinking override is sent).
+        structured: Whether to request provider-native structured
+            output via ``response_format`` json_schema strict mode
+            (``BENCH_JUDGE_STRUCTURED``, default ``False``).
+    """
+
+    max_tokens: int
+    thinking: str | None
+    structured: bool
+
+
+def judge_env_settings() -> JudgeEnvSettings:
+    """Parse the judge-call settings from the environment.
 
     ``BENCH_JUDGE_MAX_TOKENS`` caps judge output tokens (thinking judges
     can exhaust the historical 512 on reasoning alone); unset preserves
     the prior hardcoded 512 exactly. ``BENCH_JUDGE_THINKING`` toggles
     model thinking via the OpenAI-compatible ``chat_template_kwargs``
     pass-through; unset preserves the prior behavior of sending no
-    thinking override at all.
+    thinking override at all. ``BENCH_JUDGE_STRUCTURED`` requests
+    provider-native structured output (``response_format`` json_schema
+    strict); unset preserves the prior prompt-injected JSON generation
+    exactly.
 
     Returns:
-        A ``(max_tokens, thinking)`` pair: positive int (default 512)
-        and ``"on"``/``"off"`` (normalized lower-case) or ``None`` when
-        unset.
+        A :class:`JudgeEnvSettings` with a positive ``max_tokens``
+        (default 512), ``thinking`` as ``"on"``/``"off"`` or ``None``
+        when unset, and ``structured`` defaulting to ``False``.
 
     Raises:
         BenchmarkConfigError: If ``BENCH_JUDGE_MAX_TOKENS`` is not a
-            positive integer, or ``BENCH_JUDGE_THINKING`` is set to a
-            value other than ``"on"``/``"off"`` (case-insensitive).
+            positive integer, or ``BENCH_JUDGE_THINKING`` /
+            ``BENCH_JUDGE_STRUCTURED`` is set to a value other than
+            ``"on"``/``"off"`` (case-insensitive).
     """
     raw_max_tokens = os.environ.get("BENCH_JUDGE_MAX_TOKENS")
     if raw_max_tokens is None:
@@ -343,34 +367,63 @@ def judge_env_settings() -> tuple[int, str | None]:
             )
         judge_thinking = normalized_thinking
 
-    return judge_max_tokens, judge_thinking
+    raw_structured = os.environ.get("BENCH_JUDGE_STRUCTURED")
+    if raw_structured is None:
+        judge_structured = False
+    else:
+        normalized_structured = raw_structured.strip().lower()
+        if normalized_structured not in ("on", "off"):
+            raise BenchmarkConfigError(
+                'BENCH_JUDGE_STRUCTURED must be "on" or "off" (or unset), '
+                f"got {raw_structured!r}"
+            )
+        judge_structured = normalized_structured == "on"
+
+    return JudgeEnvSettings(
+        max_tokens=judge_max_tokens,
+        thinking=judge_thinking,
+        structured=judge_structured,
+    )
 
 
-def build_judge_kwargs(backend: LLMBackend) -> dict[str, Any]:
+def build_judge_kwargs(
+    backend: LLMBackend,
+    settings: JudgeEnvSettings | None = None,
+) -> dict[str, Any]:
     """Build the extra ``evaluate_retrieval`` kwargs for judge calls.
 
     Defaults (no env overrides) preserve prior behavior exactly:
-    ``{"max_tokens": 512}`` and no thinking override. A thinking
-    setting is only honored through the OpenAI-compatible backend's
-    ``extra_body`` pass-through — with any other backend it fails loud
-    instead of silently no-oping.
+    ``{"max_tokens": 512}`` and no thinking override or
+    ``response_format``. A thinking setting is only honored through
+    the OpenAI-compatible backend's ``extra_body`` pass-through, and
+    structured output is only honored via the OpenAI-compatible
+    ``response_format`` json_schema strict pass-through — with any
+    other backend either fails loud instead of silently no-oping,
+    because only ``openai_like`` forwards these kwargs to
+    ``completions.create``.
 
     Args:
         backend: Configured judge LLM backend.
+        settings: Judge settings; parsed from the environment when
+            omitted.
 
     Returns:
         Kwarg dict with ``max_tokens`` and, when thinking is configured,
-        ``extra_body={"chat_template_kwargs": {"enable_thinking": …}}``.
+        ``extra_body={"chat_template_kwargs": {"enable_thinking": …}}``;
+        when structured is enabled, ``response_format`` requesting
+        strict json_schema output for ``EvaluationResult``.
 
     Raises:
-        BenchmarkConfigError: If ``BENCH_JUDGE_THINKING`` is set but the
-            backend's ``provider_name`` is not ``"openai_like"``, or the
-            env settings themselves are invalid (see
+        BenchmarkConfigError: If ``BENCH_JUDGE_THINKING`` or
+            ``BENCH_JUDGE_STRUCTURED`` is set but the backend's
+            ``provider_name`` is not ``"openai_like"``, or the env
+            settings themselves are invalid (see
             ``judge_env_settings``).
     """
-    judge_max_tokens, judge_thinking = judge_env_settings()
-    judge_kwargs: dict[str, Any] = {"max_tokens": judge_max_tokens}
-    if judge_thinking is not None:
+    if settings is None:
+        settings = judge_env_settings()
+    judge_kwargs: dict[str, Any] = {"max_tokens": settings.max_tokens}
+    if settings.thinking is not None:
         provider_name = getattr(backend, "provider_name", None)
         if provider_name != "openai_like":
             raise BenchmarkConfigError(
@@ -380,7 +433,30 @@ def build_judge_kwargs(backend: LLMBackend) -> dict[str, Any]:
                 "backend (e.g. via NVIDIA_API_KEY)."
             )
         judge_kwargs["extra_body"] = {
-            "chat_template_kwargs": {"enable_thinking": judge_thinking == "on"}
+            "chat_template_kwargs": {"enable_thinking": settings.thinking == "on"}
+        }
+    if settings.structured:
+        provider_name = getattr(backend, "provider_name", None)
+        if provider_name != "openai_like":
+            raise BenchmarkConfigError(
+                "BENCH_JUDGE_STRUCTURED requires an openai_like judge "
+                f"backend, got provider_name={provider_name!r}. Unset "
+                "BENCH_JUDGE_STRUCTURED or configure an OpenAI-compatible "
+                "backend (e.g. via NVIDIA_API_KEY)."
+            )
+        # Strict mode requires additionalProperties=False at the top
+        # level; the model's own properties/required/type stay as-is.
+        schema = {
+            **EvaluationResult.model_json_schema(),
+            "additionalProperties": False,
+        }
+        judge_kwargs["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "EvaluationResult",
+                "strict": True,
+                "schema": schema,
+            },
         }
     return judge_kwargs
 
@@ -485,6 +561,7 @@ def build_fingerprint(
     limit_conversations: int | None = None,
     judge_max_tokens: int = 512,
     judge_thinking: str | None = None,
+    judge_structured: bool = False,
 ) -> dict[str, Any]:
     """Build the run fingerprint that gates checkpoint resumption.
 
@@ -514,19 +591,22 @@ def build_fingerprint(
             (``BENCH_JUDGE_MAX_TOKENS``, default 512).
         judge_thinking: Judge thinking toggle (``BENCH_JUDGE_THINKING``,
             ``"on"``/``"off"``/``None``).
+        judge_structured: Provider-native structured judge output
+            (``BENCH_JUDGE_STRUCTURED``, default ``False``).
 
     Returns:
         Fingerprint dict. LongMemEval keys: ``variant``, ``label``,
         ``reranker``, ``judge_model``, ``git_commit``,
         ``dataset_sha256`` (question-id hash), ``judge_prompt_sha``,
-        and ``limit`` — plus ``judge_max_tokens``/``judge_thinking``
-        only when non-default, so the defaults return exactly the
-        historical dict and old manifests still auto-resume. LoCoMo
-        keys: ``benchmark``, ``variant``, ``label``, ``reranker``,
-        ``judge_model``, ``git_commit``, ``dataset_sha256`` (file
-        sha), ``judge_prompt_sha``, ``adversarial_prompt_sha``,
-        ``limit``, ``limit_conversations``, and always
-        ``judge_max_tokens``/``judge_thinking``.
+        and ``limit`` — plus ``judge_max_tokens``/``judge_thinking``/
+        ``judge_structured`` only when any of the three is non-default,
+        so the defaults return exactly the historical dict and old
+        manifests still auto-resume. LoCoMo keys: ``benchmark``,
+        ``variant``, ``label``, ``reranker``, ``judge_model``,
+        ``git_commit``, ``dataset_sha256`` (file sha),
+        ``judge_prompt_sha``, ``adversarial_prompt_sha``, ``limit``,
+        ``limit_conversations``, and always
+        ``judge_max_tokens``/``judge_thinking``/``judge_structured``.
     """
     if benchmark == "locomo":
         return {
@@ -545,6 +625,7 @@ def build_fingerprint(
             "limit_conversations": limit_conversations,
             "judge_max_tokens": judge_max_tokens,
             "judge_thinking": judge_thinking,
+            "judge_structured": judge_structured,
         }
     fingerprint: dict[str, Any] = {
         "variant": variant,
@@ -562,9 +643,10 @@ def build_fingerprint(
     }
     # Non-default judge settings change verdicts, so they must gate
     # resume; defaults stay key-free for byte-identical compat.
-    if judge_max_tokens != 512 or judge_thinking is not None:
+    if judge_max_tokens != 512 or judge_thinking is not None or judge_structured:
         fingerprint["judge_max_tokens"] = judge_max_tokens
         fingerprint["judge_thinking"] = judge_thinking
+        fingerprint["judge_structured"] = judge_structured
     return fingerprint
 
 
@@ -737,7 +819,7 @@ async def main() -> None:
     load_env()
     configure_logging()
     args = parse_args()
-    judge_max_tokens, judge_thinking = judge_env_settings()
+    judge_settings = judge_env_settings()
     if args.resume and args.baseline:
         raise BenchmarkConfigError(
             f"--resume {args.resume} names a full-run manifest, which can "
@@ -779,8 +861,9 @@ async def main() -> None:
                 LOCOMO_ADVERSARIAL_JUDGE_SYSTEM_PROMPT.encode()
             ).hexdigest(),
             limit_conversations=args.limit_conversations,
-            judge_max_tokens=judge_max_tokens,
-            judge_thinking=judge_thinking,
+            judge_max_tokens=judge_settings.max_tokens,
+            judge_thinking=judge_settings.thinking,
+            judge_structured=judge_settings.structured,
         )
     else:
         dataset = load_dataset(args.variant)
@@ -796,8 +879,9 @@ async def main() -> None:
             git_commit=git_commit,
             question_ids=dataset_question_ids(adapted.entries),
             limit=args.benchmark_limit,
-            judge_max_tokens=judge_max_tokens,
-            judge_thinking=judge_thinking,
+            judge_max_tokens=judge_settings.max_tokens,
+            judge_thinking=judge_settings.thinking,
+            judge_structured=judge_settings.structured,
         )
     checkpoint = resolve_checkpoint(fingerprint, args)
     logger.info("Full-run checkpoint manifest: %s", checkpoint.path)
