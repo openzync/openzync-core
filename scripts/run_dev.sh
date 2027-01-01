@@ -82,9 +82,7 @@ OZ_SECRET_KEY=${OZ_SECRET_KEY}
 OZ_ENVIRONMENT=development
 OZ_LOG_LEVEL=DEBUG
 
-# LLM
-OZ_LLM_BACKEND=ollama
-OLLAMA_BASE_URL=http://host.docker.internal:11434
+# LLM — configured per-user via PATCH /v1/me/config (no env fallback).
 
 # CORS
 OZ_CORS_ORIGINS=http://localhost:3000,http://localhost:5173

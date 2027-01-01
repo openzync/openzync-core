@@ -20,7 +20,7 @@ if TYPE_CHECKING:  # pragma: no cover — typing only, avoids a core import
 
 logger = logging.getLogger(__name__)
 
-LlmBackend = Literal["ollama", "openai", "openai_like", "azure", "anthropic"]
+LlmBackend = Literal["openai", "openai_like", "azure", "anthropic"]
 GraphBackendLiteral = Literal["falkordb", "surrealdb"]
 GraphSearchType = Literal["hybrid", "bm25", "vector"]
 RerankerBackend = Literal["sentence_transformers"]
@@ -57,7 +57,6 @@ _LLM_REQUIRED: dict[str, frozenset[str]] = {
     "openai": frozenset({"llm_api_key"}),
     "anthropic": frozenset({"llm_api_key"}),
     "azure": frozenset({"llm_base_url", "llm_api_key", "azure_deployment"}),
-    "ollama": frozenset({"llm_base_url"}),
     "openai_like": frozenset({"llm_base_url"}),
 }
 
@@ -237,11 +236,11 @@ class PlatformConfigBase(BaseModel):
 
     ⚠️ BREAKING: provider credentials collapsed to unified names —
     ``llm_api_key`` (shared by openai/anthropic/openai_like; Azure key),
-    ``llm_base_url`` (ollama/openai_like endpoint base URL; Azure endpoint
+    ``llm_base_url`` (openai_like endpoint base URL; Azure endpoint
     URL), ``azure_deployment``.  Dropped without fallback: ``openai_api_key``,
     ``anthropic_api_key``, ``azure_openai_endpoint``, ``azure_openai_key``,
     ``azure_endpoint`` (merged into ``llm_base_url`` by migration 0084),
-    ``ollama_base_url``, ``openai_like_base_url``, ``openai_model``,
+    ``openai_like_base_url``, ``openai_model``,
     ``anthropic_model`` (migration 0083 carries stored values forward;
     ``extra="ignore"`` drops any stragglers on read).
     """
@@ -251,7 +250,7 @@ class PlatformConfigBase(BaseModel):
     # ── LLM ────────────────────────────────────────────────────────────────
     llm_backend: LlmBackend | None = Field(
         default=None,
-        description="LLM provider (ollama, openai, openai_like, azure, anthropic).",
+        description="LLM provider (openai, openai_like, azure, anthropic).",
     )
     llm_model: str | None = Field(
         default=None,
@@ -276,7 +275,7 @@ class PlatformConfigBase(BaseModel):
     )
     llm_base_url: str | None = Field(
         default=None,
-        description="Base URL for the ollama backend (local instance), any "
+        description="Base URL for any "
         "OpenAI-compatible endpoint (openai_like: self-hosted vLLM, "
         "LiteLLM proxy, …), or the Azure OpenAI endpoint URL "
         "(azure backend).",
@@ -503,7 +502,7 @@ class UpdatePlatformConfigRequest(BaseModel):
     (also the Azure endpoint URL), ``azure_deployment``).  Legacy provider keys
     (``openai_api_key``, ``anthropic_api_key``, ``azure_openai_endpoint``,
     ``azure_openai_key``, ``azure_endpoint`` (merged into ``llm_base_url``),
-    ``ollama_base_url``, ``openai_like_base_url``,
+    ``openai_like_base_url``,
     ``openai_model``, ``anthropic_model``) are dropped without fallback —
     unknown keys are ignored, so sending them silently does nothing.
     When ``llm_backend`` is provided, its required unified fields must be

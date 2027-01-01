@@ -22,7 +22,7 @@ class LLMUsage(CreatedAtMixin, Base):
         id: UUID primary key.
         user_id: Owning user (denormalized for fast
             aggregation queries).
-        provider: Backend identifier (e.g. ``openai``, ``ollama``).
+        provider: Backend identifier (e.g. ``openai``, ``anthropic``).
         model: Model identifier (e.g., ``gpt-4o``, ``claude-sonnet-4``).
         task_type: Task vocabulary label (e.g., ``enrich_episode``).
         worker: Worker/service that issued the call (e.g.
@@ -131,9 +131,7 @@ class LLMUsage(CreatedAtMixin, Base):
         server_default="0",
     )
 
-    __table_args__ = (
-        Index("ix_llm_usage_org_created", "user_id", "created_at"),
-    )
+    __table_args__ = (Index("ix_llm_usage_org_created", "user_id", "created_at"),)
 
     def __repr__(self) -> str:
         """Return a debug-friendly repr with id, model, and token totals."""

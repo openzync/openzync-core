@@ -7,7 +7,6 @@ metadata:
 data:
   OZ_ENVIRONMENT: {{ .Values.global.environment | quote }}
   OZ_LOG_LEVEL: {{ .Values.global.logLevel | quote }}
-  OZ_LLM_BACKEND: {{ .Values.config.llmBackend | quote }}
   OZ_LLM_MODEL: {{ .Values.config.llmModel | quote }}
   OZ_GRAPH_BACKEND: {{ .Values.config.graphBackend | quote }}
   OZ_GRAPH_MAX_TRAVERSAL_DEPTH: {{ .Values.config.graphMaxTraversalDepth | quote }}
@@ -21,5 +20,4 @@ data:
   OZ_TRUSTED_PROXY_IPS: {{ .Values.config.trustedProxyIps | quote }}
   OZ_CORS_ORIGINS: {{ .Values.config.corsOrigins | quote }}
   OZ_OTLP_ENDPOINT: {{ .Values.config.otlpEndpoint | quote }}
-  OLLAMA_BASE_URL: {{ .Values.config.ollamaBaseUrl | quote }}
   OZ_OLLAMA_EMBED_URL: {{ .Values.config.ollamaEmbedUrl | quote }}
