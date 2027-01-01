@@ -413,7 +413,8 @@ class GraphBackend(ABC):
         Returns:
             Entity dicts with id, name, type, summary, and distance keys.
             Distance 0 = directly matched, 1+ = reached via traversal.
-            Sorted by distance ascending.
+            Sorted by distance ascending, then seed match rank, then name
+            (deterministic tie order — see :func:`bfs_dedupe_sort`).
         """
         ...
 
@@ -1029,6 +1030,13 @@ def bfs_dedupe_sort(
     their BFS ``depth``, duplicates collapse by id, and the merged list
     is sorted closest-first and capped.
 
+    Deterministic tie order contract: the sort key is ``(distance,
+    seed_rank, name)`` — ``seed_rank`` is the index of the matched entity
+    in ``matched_entities`` (0 for the seed itself, the same rank for all
+    of its neighbours).  Equal-distance, same-seed rows order by name.  A
+    repeated call with the same inputs therefore yields the same rows in
+    the same order, so truncation at ``max_results`` is reproducible.
+
     Args:
         matched_entities: Query-matching entities (``id``/``name``/``type``/
             ``summary``). Blank or duplicate ids are skipped.
@@ -1039,36 +1047,49 @@ def bfs_dedupe_sort(
 
     Returns:
         Entity dicts with ``id``, ``name``, ``type``, ``summary`` and
-        ``distance`` keys (0 = directly matched), sorted closest-first.
+        ``distance`` keys (0 = directly matched), ordered by
+        ``(distance, seed_rank, name)``.
     """
     seen: set[str] = set()
-    results: list[dict[str, Any]] = []
-    for entity in matched_entities:
+    ranked: list[tuple[int, int, str, dict[str, Any]]] = []
+    for seed_rank, entity in enumerate(matched_entities):
         entity_id_str = entity.get("id", "")
         if not entity_id_str or entity_id_str in seen:
             continue
         seen.add(entity_id_str)
-        results.append(
-            {
-                "id": entity_id_str,
-                "name": entity.get("name", ""),
-                "type": entity.get("type", ""),
-                "summary": entity.get("summary", ""),
-                "distance": 0,
-            }
+        name = entity.get("name", "")
+        ranked.append(
+            (
+                0,
+                seed_rank,
+                name,
+                {
+                    "id": entity_id_str,
+                    "name": name,
+                    "type": entity.get("type", ""),
+                    "summary": entity.get("summary", ""),
+                    "distance": 0,
+                },
+            )
         )
         for node in related_by_id.get(entity_id_str, []):
             node_id = node.get("id", "")
             if node_id and node_id not in seen:
                 seen.add(node_id)
-                results.append(
-                    {
-                        "id": node_id,
-                        "name": node.get("name", ""),
-                        "type": node.get("type", ""),
-                        "summary": node.get("summary", ""),
-                        "distance": node.get("depth", 1),
-                    }
+                node_name = node.get("name", "")
+                ranked.append(
+                    (
+                        node.get("depth", 1),
+                        seed_rank,
+                        node_name,
+                        {
+                            "id": node_id,
+                            "name": node_name,
+                            "type": node.get("type", ""),
+                            "summary": node.get("summary", ""),
+                            "distance": node.get("depth", 1),
+                        },
+                    )
                 )
-    results.sort(key=lambda x: x.get("distance", 99))
-    return results[:max_results]
+    ranked.sort(key=lambda entry: entry[:3])
+    return [entry[3] for entry in ranked[:max_results]]

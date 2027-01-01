@@ -1,0 +1,1 @@
+When every configured graph backend fails, the graph BFS retrieval leg now raises a leg failure so hybrid search records it in `failed_legs` and sets `degraded=true`, instead of returning an empty result indistinguishable from "no matches".

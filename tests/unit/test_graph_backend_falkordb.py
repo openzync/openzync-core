@@ -5,7 +5,8 @@ These tests verify:
 - Entity CRUD (create, get, delete, update) — each method's Cypher
   structure, parameter binding, error wrapping, and return-value shaping.
 - Relationship CRUD — MERGE pattern, type safety, error wrapping.
-- Iterative BFS traversal with algo.bfs() / Cypher variable-length paths.
+- Level-synchronous frontier BFS traversal: ``get_entity`` for the start
+  node, then one single-hop ``$frontier`` query per hop.
 - BM25 full-text search (CALL db.idx.fulltext.queryNodes()).
 - Paginated listing (offset-based with overflow detection).
 - ``retrieve_graph`` orchestration (search → BFS → dedup → sort).
@@ -30,6 +31,7 @@ pytest.importorskip("falkordb")
 
 from core.exceptions import ExternalServiceError, NotFoundError, ValidationError
 from packages.graph_backend.falkordb import (
+    _TRAVERSE_QUERY_TIMEOUT_MS,
     FalkorGraphBackend,
     _decode_offset_cursor,
     _encode_offset_cursor,
@@ -148,11 +150,18 @@ def backend(mock_client: MagicMock) -> FalkorGraphBackend:
 
 @pytest.fixture
 def setup_traverse(mock_graph: AsyncMock) -> Callable[..., None]:
-    """Configure ``mock_graph.query`` for BFS-traversal tests.
+    """Configure ``mock_graph.query`` for frontier-BFS traversal tests.
 
-    The side-effect function inspects each query call to distinguish
-    entity-fetch (RETURN n.id, n.name, …) from neighbour discovery
-    (RETURN DISTINCT neighbour.id) and dispatches accordingly.
+    Dispatches on query shape:
+
+    * Hop query (``WHERE n.id IN $frontier``): one single-hop query —
+      every neighbour of every id in ``$frontier``, deduped by id
+      (``DISTINCT``) and ordered by name ASC (``ORDER BY m.name ASC``)
+      as 6-column entity rows.  No depth bound is applied here: the hop
+      bound lives in the caller's hop loop.
+    * Entity fetch (``MATCH (n:Entity {id: $id})``): the configured
+      6-column row for ``$id``, used by ``get_entity`` for the start
+      node and by the start-node-only paths.
     """
     _entities: dict[str, tuple[Any, ...]] = {}
     _neighbors: dict[str, list[str]] = {}
@@ -168,32 +177,28 @@ def setup_traverse(mock_graph: AsyncMock) -> Callable[..., None]:
         _neighbors.update(neighbors)
 
         async def side_effect(
-            query: str, params: dict[str, Any] | None = None
+            query: str,
+            params: dict[str, Any] | None = None,
+            **_kwargs: Any,  # prod passes timeout=...; mock must accept it
         ) -> MockQueryResult:
             if not params:
                 return MockQueryResult([])
 
-            # Neighbour discovery — RETURN DISTINCT neighbour.id
-            if (
-                "RETURN DISTINCT neighbour.id" in query
-                or "RETURN DISTINCT node.id" in query
-            ):
-                cid = params.get("eid", "")
-                nids = _neighbors.get(str(cid), [])
-                return MockQueryResult([(nid,) for nid in nids])
+            # Single-hop frontier query — 6-column entity rows.
+            if "$frontier" in query:
+                rows_by_id: dict[str, tuple[Any, ...]] = {}
+                for frontier_id in params["frontier"]:
+                    for nid in _neighbors.get(str(frontier_id), []):
+                        nrow = _entities.get(nid)
+                        if nrow is not None:
+                            rows_by_id[str(nid)] = nrow
+                rows = sorted(rows_by_id.values(), key=lambda row: row[1])
+                return MockQueryResult(rows)
 
-            # Entity fetch — RETURN n.id, n.name, ...
-            if "RETURN n.id, n.name" in query:
-                eid = params.get("id", "")
-                rec = _entities.get(str(eid))
-                if rec is not None:
-                    return MockQueryResult([rec])
-                # Try matching by $eid as well
-                eid2 = params.get("eid", "")
-                rec2 = _entities.get(str(eid2))
-                if rec2 is not None:
-                    return MockQueryResult([rec2])
-                return MockQueryResult([])
+            # Entity fetch — MATCH (n:Entity {id: $id}) RETURN n.id, ...
+            if "MATCH (n:Entity {id: $id})" in query:
+                rec = _entities.get(str(params.get("id", "")))
+                return MockQueryResult([rec] if rec is not None else [])
 
             return MockQueryResult([])
 
@@ -964,62 +969,102 @@ class TestFalkorGraphBackendRelationships:
 
 @pytest.mark.unit
 class TestFalkorGraphBackendTraversal:
-    """BFS traversal with algo.bfs() and Cypher variable-length paths.
+    """Level-synchronous frontier BFS: ``get_entity`` + one hop query per hop.
 
     Uses the ``setup_traverse`` fixture — a side-effect function on
-    ``mock_graph.query`` that dispatches to entity records or neighbour
-    ID lists based on the query text.
+    ``mock_graph.query`` that answers the 6-column single-hop ``$frontier``
+    query (neighbours ordered by name) and the ``get_entity`` fetch for
+    the start node.
     """
 
     @staticmethod
     async def test_traverse_single_hop(
         backend: FalkorGraphBackend,
         setup_traverse: Callable[..., None],
+        mock_graph: AsyncMock,
     ) -> None:
-        """Start node + one neighbour are returned at depths 0 and 1."""
+        """Start node (depth 0) + one hop of neighbours (depth 1), name order.
+
+        Neighbours are returned in the query's ``ORDER BY m.name ASC``
+        order (Alpha before Zeta, regardless of adjacency order), and the
+        single hop is one query carrying the start node as ``$frontier``.
+        """
+        zeta_id = UUID("00000000-0000-0000-0000-000000000008")
         setup_traverse(
             entities={
                 str(ENTITY_ID): make_entity_row(entity_id=ENTITY_ID, name="Start"),
-                str(NEIGHBOR_ID): make_entity_row(
-                    entity_id=NEIGHBOR_ID, name="Neighbor"
-                ),
+                str(NEIGHBOR_ID): make_entity_row(entity_id=NEIGHBOR_ID, name="Alpha"),
+                str(zeta_id): make_entity_row(entity_id=zeta_id, name="Zeta"),
             },
-            neighbors={str(ENTITY_ID): [str(NEIGHBOR_ID)]},
+            neighbors={str(ENTITY_ID): [str(zeta_id), str(NEIGHBOR_ID)]},
         )
 
-        result = await backend.traverse(ORG_ID, PROJ_ID, ENTITY_ID, max_depth=2)
+        result = await backend.traverse(ORG_ID, PROJ_ID, ENTITY_ID, max_depth=1)
 
-        assert len(result) == 2
-        assert result[0]["id"] == str(ENTITY_ID)
-        assert result[0]["depth"] == 0
-        assert result[1]["id"] == str(NEIGHBOR_ID)
-        assert result[1]["depth"] == 1
+        assert [n["id"] for n in result] == [
+            str(ENTITY_ID),
+            str(NEIGHBOR_ID),
+            str(zeta_id),
+        ]
+        assert [n["depth"] for n in result] == [0, 1, 1]
+
+        # 1 get_entity + 1 hop; the hop carries only the start node.
+        assert len(mock_graph.query.call_args_list) == 2
+        hop = mock_graph.query.call_args_list[1]
+        assert hop.args[1]["frontier"] == [str(ENTITY_ID)]
+        assert hop.kwargs["timeout"] == _TRAVERSE_QUERY_TIMEOUT_MS
 
     @staticmethod
     async def test_traverse_multi_hop(
         backend: FalkorGraphBackend,
         setup_traverse: Callable[..., None],
+        mock_graph: AsyncMock,
     ) -> None:
-        """Multi-hop traversal reaches depth 2."""
-        third_id = UUID("00000000-0000-0000-0000-000000000007")
+        """Two hops: per-hop frontiers, shortest-hop depth, visited dedupe.
+
+        ``Start → A,B``; ``A → Hop2,Start``; ``B → Hop2``; ``Hop2 → Start``.
+        Hop 2 returns ``Hop2`` and ``Start`` — ``Start`` is already visited
+        (depth 0) and must not be re-added; ``Hop2`` lands at depth 2 even
+        though both hop-1 nodes point at it.
+        """
+        hop1a = UUID("00000000-0000-0000-0000-000000000007")
+        hop1b = UUID("00000000-0000-0000-0000-000000000009")
+        hop2 = UUID("00000000-0000-0000-0000-00000000000a")
         setup_traverse(
             entities={
                 str(ENTITY_ID): make_entity_row(entity_id=ENTITY_ID, name="Start"),
-                str(NEIGHBOR_ID): make_entity_row(entity_id=NEIGHBOR_ID, name="Hop1"),
-                str(third_id): make_entity_row(entity_id=third_id, name="Hop2"),
+                str(hop1a): make_entity_row(entity_id=hop1a, name="Hop1A"),
+                str(hop1b): make_entity_row(entity_id=hop1b, name="Hop1B"),
+                str(hop2): make_entity_row(entity_id=hop2, name="Hop2"),
             },
             neighbors={
-                str(ENTITY_ID): [str(NEIGHBOR_ID)],
-                str(NEIGHBOR_ID): [str(third_id)],
+                str(ENTITY_ID): [str(hop1a), str(hop1b)],
+                str(hop1a): [str(hop2), str(ENTITY_ID)],
+                str(hop1b): [str(hop2)],
+                str(hop2): [str(ENTITY_ID)],
             },
         )
 
         result = await backend.traverse(ORG_ID, PROJ_ID, ENTITY_ID, max_depth=5)
 
-        assert len(result) == 3
-        assert result[0]["depth"] == 0
-        assert result[1]["depth"] == 1
-        assert result[2]["depth"] == 2
+        # max_depth capped at backend max_traversal_depth (2) → 2 hops.
+        assert [n["id"] for n in result] == [
+            str(ENTITY_ID),
+            str(hop1a),
+            str(hop1b),
+            str(hop2),
+        ]
+        assert [n["depth"] for n in result] == [0, 1, 1, 2]
+
+        # 1 get_entity + 2 hop queries; frontier is the previous hop only.
+        assert len(mock_graph.query.call_args_list) == 3
+        hop_frontiers = [
+            call.args[1]["frontier"] for call in mock_graph.query.call_args_list[1:]
+        ]
+        assert hop_frontiers == [
+            [str(ENTITY_ID)],
+            [str(hop1a), str(hop1b)],
+        ]
 
     @staticmethod
     async def test_traverse_with_single_edge_type(
@@ -1027,7 +1072,7 @@ class TestFalkorGraphBackendTraversal:
         setup_traverse: Callable[..., None],
         mock_graph: AsyncMock,
     ) -> None:
-        """Single edge type: Cypher path with temporal edge filter."""
+        """Single edge type: ``[r:likes]`` single-hop pattern, temporal filter."""
         setup_traverse(
             entities={
                 str(ENTITY_ID): make_entity_row(entity_id=ENTITY_ID, name="Start"),
@@ -1042,14 +1087,15 @@ class TestFalkorGraphBackendTraversal:
             ORG_ID,
             PROJ_ID,
             ENTITY_ID,
-            max_depth=2,
+            max_depth=1,
             edge_types=["likes"],
         )
 
-        query = mock_graph.query.call_args_list[1][0][
-            0
-        ]  # second query = neighbor discovery
-        assert ":likes]" in query
+        # get_entity + exactly one single-hop query (no variable-length path).
+        assert len(mock_graph.query.call_args_list) == 2
+        query = mock_graph.query.call_args_list[1].args[0]
+        assert "-[r:likes]-(" in query
+        assert "*1.." not in query  # frontier BFS, not a path pattern
 
     @staticmethod
     async def test_traverse_multiword_edge_type_normalizes(
@@ -1072,12 +1118,13 @@ class TestFalkorGraphBackendTraversal:
             ORG_ID,
             PROJ_ID,
             ENTITY_ID,
-            max_depth=2,
+            max_depth=1,
             edge_types=["fixed on"],
         )
 
-        query = mock_graph.query.call_args_list[1][0][0]
-        assert ":fixed_on]" in query
+        assert len(mock_graph.query.call_args_list) == 2
+        query = mock_graph.query.call_args_list[1].args[0]
+        assert "-[r:fixed_on]-(" in query
         assert "invalid_at" in query
         assert "valid_from" in query
         assert "valid_to" in query
@@ -1089,7 +1136,7 @@ class TestFalkorGraphBackendTraversal:
         setup_traverse: Callable[..., None],
         mock_graph: AsyncMock,
     ) -> None:
-        """Multiple edge types: uses Cypher variable-length path."""
+        """Multiple edge types: ``[r:likes|knows]`` single-hop pattern."""
         setup_traverse(
             entities={
                 str(ENTITY_ID): make_entity_row(entity_id=ENTITY_ID, name="Start"),
@@ -1104,13 +1151,14 @@ class TestFalkorGraphBackendTraversal:
             ORG_ID,
             PROJ_ID,
             ENTITY_ID,
-            max_depth=2,
+            max_depth=1,
             edge_types=["likes", "knows"],
         )
 
-        query = mock_graph.query.call_args_list[1][0][0]
-        assert "likes|knows" in query
-        assert "algo.bfs" not in query  # multi-type does not use algo.bfs
+        assert len(mock_graph.query.call_args_list) == 2
+        query = mock_graph.query.call_args_list[1].args[0]
+        assert "-[r:likes|knows]-(" in query
+        assert "*1.." not in query  # single hop per query, no path pattern
 
     @staticmethod
     async def test_traverse_all_types(
@@ -1118,7 +1166,7 @@ class TestFalkorGraphBackendTraversal:
         setup_traverse: Callable[..., None],
         mock_graph: AsyncMock,
     ) -> None:
-        """No edge_types: uses wildcard [r]."""
+        """No edge_types: wildcard single-hop pattern ``[r]``."""
         setup_traverse(
             entities={
                 str(ENTITY_ID): make_entity_row(entity_id=ENTITY_ID, name="Start"),
@@ -1133,12 +1181,14 @@ class TestFalkorGraphBackendTraversal:
             ORG_ID,
             PROJ_ID,
             ENTITY_ID,
-            max_depth=2,
+            max_depth=1,
             edge_types=None,  # all types
         )
 
-        query = mock_graph.query.call_args_list[1][0][0]
-        assert "[r]" in query
+        assert len(mock_graph.query.call_args_list) == 2
+        query = mock_graph.query.call_args_list[1].args[0]
+        assert "MATCH (n:Entity)-[r]-(m:Entity)" in query
+        assert "*1.." not in query
         assert "algo.bfs" not in query
 
     @staticmethod

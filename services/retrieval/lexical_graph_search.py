@@ -10,6 +10,8 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.exceptions import SearchLegFailedError
+
 logger = logging.getLogger(__name__)
 
 MAX_BFS_RESULTS: int = 50
@@ -48,6 +50,7 @@ class LexicalGraphSearchMixin:
             ``score``, and ``created_at`` keys.
         """
         from services import hybrid_retriever as _hr  # via facade (patchable)
+
         return await _hr.EpisodeRepository(self._db).search_by_bm25(
             query=query,
             project_id=project_id,
@@ -81,6 +84,7 @@ class LexicalGraphSearchMixin:
             ``valid_from``, ``valid_to``, and ``invalid_at`` keys.
         """
         from services import hybrid_retriever as _hr  # via facade (patchable)
+
         return await _hr.FactRepository(self._db).search_by_bm25(
             query=query,
             project_id=project_id,
@@ -88,6 +92,7 @@ class LexicalGraphSearchMixin:
             limit=limit,
             effective_at=query_time,
         )
+
     async def _graph_bfs_search(
         self,
         query: str,
@@ -103,6 +108,20 @@ class LexicalGraphSearchMixin:
         query text, BFS-traverses from those entities, and returns shaped
         results.  Merging favours lower ``distance`` (closest match first).
 
+        Deterministic order contract: backends contribute in registry
+        order, each backend returns its rows deterministically (distance,
+        seed match rank, name), and the merged list is stable-sorted by
+        distance — so where distances tie the deterministic
+        backend+seed+name order is preserved and the ``MAX_BFS_RESULTS``
+        slice is reproducible.
+
+        Failure contract: a failing backend is logged and contributes no
+        results when at least one other backend succeeds; when *every*
+        configured backend fails the leg raises ``SearchLegFailedError``
+        so hybrid search marks the leg degraded rather than reporting an
+        empty result indistinguishable from "no matches".  No backends
+        configured is not a failure — it returns ``[]``.
+
         Args:
             query: Natural-language query for entity matching.
             project_id: Scoped user UUID.
@@ -114,8 +133,10 @@ class LexicalGraphSearchMixin:
         Returns:
             A list of entity dicts with ``id``, ``name``, ``type``,
             ``summary``, and ``distance`` keys, deduplicated and sorted
-            by distance ascending.  A failing backend contributes no
-            results — it never fails the whole BFS leg.
+            by distance ascending.
+
+        Raises:
+            SearchLegFailedError: When every configured backend failed.
         """
         if not self._graph_backends:
             logger.debug(
@@ -132,8 +153,10 @@ class LexicalGraphSearchMixin:
         # historical query sees the graph exactly as it was at that
         # instant, not the current topology.  Each backend is guarded
         # individually — one backend down degrades that leg instead of
-        # killing the whole BFS.
-        async def _safe_retrieve(backend: Any) -> list[dict[str, Any]]:
+        # killing the whole BFS, but if none succeeds the leg fails loud.
+        failures: list[str] = []
+
+        async def _safe_retrieve(backend: Any) -> list[dict[str, Any]] | None:
             try:
                 result: list[dict[str, Any]] = await backend.retrieve_graph(
                     user_id=self._user_id,
@@ -141,26 +164,35 @@ class LexicalGraphSearchMixin:
                     query=query,
                     as_of=query_time,
                 )
-            except Exception:
+            except Exception as exc:
                 logger.warning(
                     "hybrid_retriever.graph_backend_failed",
                     extra={
                         "user_id": str(self._user_id),
                         "backend": type(backend).__name__,
+                        "error": str(exc),
                     },
                     exc_info=True,
                 )
-                return []
+                failures.append(f"{type(backend).__name__}: {exc}")
+                return None
             return result if isinstance(result, list) else []
 
         results = await asyncio.gather(
             *[_safe_retrieve(backend) for backend in self._graph_backends],
         )
 
+        successes = [result for result in results if result is not None]
+        if not successes:
+            raise SearchLegFailedError(
+                leg_name="graph_bfs",
+                original_error="; ".join(failures),
+            )
+
         # Merge: deduplicate by id, keep first occurrence (lower distance wins)
         seen: set[str] = set()
         merged: list[dict[str, Any]] = []
-        for result_list in results:
+        for result_list in successes:
             for item in result_list:
                 if not isinstance(item, dict):
                     logger.warning(
@@ -181,6 +213,9 @@ class LexicalGraphSearchMixin:
                     merged.append(item)
 
         # Sort by distance (closest first), limit to MAX_BFS_RESULTS.
+        # Python's sort is stable, so equal distances keep the backend
+        # registry order then each backend's deterministic seed+name order
+        # — the truncated set at MAX_BFS_RESULTS is reproducible.
         # A missing/non-numeric distance sorts last instead of raising.
         def _distance(item: dict[str, Any]) -> float:
             distance = item.get("distance")

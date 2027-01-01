@@ -1463,6 +1463,38 @@ class TestGraphBFSSearch:
 
         assert len(result) == MAX_BFS_RESULTS
 
+    @pytest.mark.asyncio
+    async def test_graph_bfs_all_backends_failing_raises(self) -> None:
+        """Every backend failing → ``SearchLegFailedError(leg_name="graph_bfs")``."""
+        backend1 = AsyncMock()
+        backend1.retrieve_graph.side_effect = RuntimeError("backend down")
+        backend2 = AsyncMock()
+        backend2.retrieve_graph.side_effect = RuntimeError("also down")
+
+        service = self._make_service(graph_backends=[backend1, backend2])
+        with pytest.raises(SearchLegFailedError) as exc_info:
+            await service._graph_bfs_search("query", self.PROJECT_ID)
+
+        assert exc_info.value.detail["leg"] == "graph_bfs"
+        assert "backend down" in exc_info.value.detail["original_error"]
+        assert "also down" in exc_info.value.detail["original_error"]
+
+    @pytest.mark.asyncio
+    async def test_graph_bfs_partial_failure_returns_survivor(self) -> None:
+        """One backend failing → survivor's results only, no raise."""
+        broken = AsyncMock()
+        broken.retrieve_graph.side_effect = RuntimeError("backend down")
+        healthy = AsyncMock()
+        healthy.retrieve_graph.return_value = [
+            {"id": "1", "name": "Entity A", "distance": 0.1},
+            {"id": "2", "name": "Entity B", "distance": 0.3},
+        ]
+
+        service = self._make_service(graph_backends=[broken, healthy])
+        result = await service._graph_bfs_search("query", self.PROJECT_ID)
+
+        assert [r["id"] for r in result] == ["1", "2"]
+
 
 @pytest.mark.unit
 class TestExecuteRankedQuery:
