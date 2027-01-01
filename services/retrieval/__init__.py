@@ -107,8 +107,13 @@ class HybridRetriever(
         - Facts (vector + BM25)
         - Graph entities (BFS from entities matching the query)
 
-        The query is embedded exactly once and the resulting vector is
-        shared by both vector legs (episodes and facts). Legs always run
+        The query is embedded exactly once, as a background task started
+        before the legs fan out, and the resulting vector is shared by
+        both vector legs (episodes and facts) — only those legs await it,
+        so BM25/graph legs never wait on embedding latency. An embedding
+        failure surfaces inside each vector leg as ``SearchLegFailedError``
+        and degrades exactly like any other leg failure (both vector legs
+        in ``failed_legs``; BM25/graph still run). Legs always run
         concurrently via ``asyncio.gather`` — one AsyncSession allows a
         single in-flight operation, so a sibling-session factory is
         required and each leg runs on its own RLS-bound session. A single leg failing no
@@ -161,10 +166,14 @@ class HybridRetriever(
         # "now" at its own execution instant — plain queries must never
         # leak superseded facts (valid_to <= now).
 
-        # ── Embed the query once; both vector legs share this vector ──────
-        # An embedding failure degrades (not raises): both vector legs
-        # contribute nothing while BM25/graph legs still run. Only when
-        # every leg fails does hybrid_search raise (checked below).
+        # ── Start embedding once, off the critical path ───────────────────
+        # Embedding runs as a task concurrently with BM25/graph legs; only
+        # the two vector legs await it, before opening a sibling session.
+        # An embedding failure therefore degrades via ``_safe_leg`` below
+        # — both vector legs land in ``failed_legs`` while BM25/graph
+        # still run; no separate pre-gather handling is needed.
+        # ``CancelledError`` from the task propagates through those
+        # awaits, never swallowed.
         # A sibling-session factory is required: a single AsyncSession
         # allows one in-flight operation, so legs cannot share ``self._db``.
         if self._session_factory is None:
@@ -180,21 +189,7 @@ class HybridRetriever(
             if self._reranker is not None and sort == "relevance"
             else limit
         )
-        try:
-            query_embedding = await self._embed_query(query, project_id)
-        except asyncio.CancelledError:
-            raise
-        except SearchLegFailedError as exc:
-            logger.warning(
-                "hybrid_retriever.embedding_degraded",
-                extra={
-                    "user_id": str(self._user_id),
-                    "project_id": str(project_id),
-                    "error": str(exc),
-                },
-            )
-            query_embedding = None
-            failed_legs.extend(["episode_vector", "fact_vector"])
+        embedding_task = asyncio.create_task(self._embed_query(query, project_id))
 
         async def _safe_leg(
             leg_name: str, coro: Awaitable[list[dict[str, Any]]]
@@ -221,33 +216,43 @@ class HybridRetriever(
                 )
                 return []
 
-        (
-            episode_vector_results,
-            fact_vector_results,
-            episode_bm25_results,
-            fact_bm25_results,
-            entity_results,
-        ) = await asyncio.gather(
-            _safe_leg(
-                "episode_vector",
-                self._leg_episode_vector(query_embedding, project_id, retrieval_limit),
-            ),
-            _safe_leg(
-                "fact_vector",
-                self._leg_fact_vector(
-                    query_embedding, project_id, retrieval_limit, query_time
+        try:
+            (
+                episode_vector_results,
+                fact_vector_results,
+                episode_bm25_results,
+                fact_bm25_results,
+                entity_results,
+            ) = await asyncio.gather(
+                _safe_leg(
+                    "episode_vector",
+                    self._leg_episode_vector(
+                        embedding_task, project_id, retrieval_limit
+                    ),
                 ),
-            ),
-            _safe_leg(
-                "episode_bm25",
-                self._leg_episode_bm25(query, project_id, retrieval_limit),
-            ),
-            _safe_leg(
-                "fact_bm25",
-                self._leg_fact_bm25(query, project_id, retrieval_limit, query_time),
-            ),
-            _safe_leg("graph_bfs", self._leg_graph_bfs(query, project_id, query_time)),
-        )
+                _safe_leg(
+                    "fact_vector",
+                    self._leg_fact_vector(
+                        embedding_task, project_id, retrieval_limit, query_time
+                    ),
+                ),
+                _safe_leg(
+                    "episode_bm25",
+                    self._leg_episode_bm25(query, project_id, retrieval_limit),
+                ),
+                _safe_leg(
+                    "fact_bm25",
+                    self._leg_fact_bm25(query, project_id, retrieval_limit, query_time),
+                ),
+                _safe_leg(
+                    "graph_bfs", self._leg_graph_bfs(query, project_id, query_time)
+                ),
+            )
+        finally:
+            # No orphan embedding task on cancellation / session-acquire
+            # failure paths where a vector leg never awaited it.
+            if not embedding_task.done():
+                embedding_task.cancel()
 
         if all(
             leg in failed_legs

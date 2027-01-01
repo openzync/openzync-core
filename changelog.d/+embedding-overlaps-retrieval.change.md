@@ -1,0 +1,1 @@
+Hybrid search no longer waits for the query embedding before starting retrieval: the embedding is awaited only by the two vector legs, so the BM25 and graph legs run while it is in flight. Embedding failures still degrade to empty episodes/facts as before.

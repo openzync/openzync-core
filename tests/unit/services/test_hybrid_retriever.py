@@ -741,47 +741,42 @@ class TestHybridRetriever:
 
     @pytest.mark.asyncio
     async def test_hybrid_search_with_reranker(self) -> None:
-        """When a reranker is configured, rerank is called on episodes and facts."""
+        """When a reranker is configured, one batched rerank call covers both types."""
         mock_reranker = AsyncMock()
-        mock_reranker.rerank.return_value = []
         mock_reranker.backend_name = "test"
 
-        mock_db = AsyncMock()
-        ctx = AsyncMock()
-        ctx.__aenter__.return_value = mock_db
-        factory = MagicMock(return_value=ctx)
-        service = HybridRetriever(
-            db=mock_db,
-            user_id=self.ORG_ID,
-            reranker=mock_reranker,
-            session_factory=factory,
+        async def _scoring_rerank(
+            _query: str, candidates: list[dict[str, Any]], top_n: int = 10
+        ) -> list[dict[str, Any]]:
+            scored = [
+                {**c, "reranker_score": round(1.0 - i * 0.01, 4)}
+                for i, c in enumerate(candidates)
+            ]
+            scored.sort(key=lambda x: x["reranker_score"], reverse=True)
+            return scored[:top_n]
+
+        mock_reranker.rerank.side_effect = _scoring_rerank
+
+        service = self._make_reranker_service(mock_reranker)
+        result, _mocks = await self._search_with_legs(
+            service,
+            episode_vector=[self._make_item("e1", 0.9), self._make_item("e2", 0.8)],
+            fact_vector=[self._make_item("f1", 0.7)],
+            limit=20,
+            sort="relevance",
         )
-        m_embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
 
-        m_ve = AsyncMock(return_value=[])
-        m_vf = AsyncMock(return_value=[])
-        m_be = AsyncMock(return_value=[])
-        m_bf = AsyncMock(return_value=[])
-        m_g = AsyncMock(return_value=[])
-        with (
-            patch("services.hybrid_retriever.set_user_context", new=AsyncMock()),
-            patch(
-                "services.hybrid_retriever.release_tenant_context",
-                new=AsyncMock(),
-            ),
-            patch.object(HybridRetriever, "_embed_query", new=m_embed),
-            patch.object(HybridRetriever, "_vector_search_episodes", new=m_ve),
-            patch.object(HybridRetriever, "_vector_search_facts", new=m_vf),
-            patch.object(HybridRetriever, "_bm25_search_episodes", new=m_be),
-            patch.object(HybridRetriever, "_bm25_search_facts", new=m_bf),
-            patch.object(HybridRetriever, "_graph_bfs_search", new=m_g),
-        ):
-            result = await service.hybrid_search("query", self.PROJECT_ID)
-
-        # Reranker was called for both episodes and facts
-        assert mock_reranker.rerank.await_count == 2
-        assert result["episodes"] == []
-        assert result["facts"] == []
+        # Single batched call spanning episodes + facts (2 + 1 candidates).
+        assert mock_reranker.rerank.await_count == 1
+        args, kwargs = mock_reranker.rerank.await_args
+        assert args[0] == "query"
+        assert len(args[1]) == 3
+        assert kwargs["top_n"] == 3
+        assert [e["id"] for e in result["episodes"]] == ["e1", "e2"]
+        assert [f["id"] for f in result["facts"]] == ["f1"]
+        assert all("reranker_score" in e for e in result["episodes"])
+        assert all("reranker_score" in f for f in result["facts"])
+        assert result["degraded"] is False
 
     @pytest.mark.asyncio
     async def test_hybrid_search_uses_reranker_retrieval_limit(self) -> None:
@@ -992,14 +987,19 @@ class TestHybridRetriever:
     async def test_relevance_rerank_top_n_is_min_of_limit_and_reranker_top_n(
         self, limit: int, expected_top_n: int
     ) -> None:
-        """Relevance+reranker: rerank called with top_n=min(limit, reranker_top_n)."""
+        """Relevance+reranker: per-type output sliced to min(limit, reranker_top_n)."""
         mock_reranker = AsyncMock()
         mock_reranker.backend_name = "test"
 
         async def _honest_rerank(
             _query: str, candidates: list[dict[str, Any]], top_n: int = 10
         ) -> list[dict[str, Any]]:
-            return list(candidates)[:top_n]
+            scored = [
+                {**c, "reranker_score": round(1.0 - i * 0.001, 4)}
+                for i, c in enumerate(candidates)
+            ]
+            scored.sort(key=lambda x: x["reranker_score"], reverse=True)
+            return scored[:top_n]
 
         mock_reranker.rerank.side_effect = _honest_rerank
         service = self._make_reranker_service(
@@ -1016,11 +1016,17 @@ class TestHybridRetriever:
             sort="relevance",
         )
 
-        assert mock_reranker.rerank.await_count == 2
-        for call in mock_reranker.rerank.await_args_list:
-            assert call.kwargs["top_n"] == expected_top_n
-        assert len(result["episodes"]) <= expected_top_n
-        assert len(result["facts"]) <= expected_top_n
+        # One batched call over the combined pool (15 episodes + 15 facts);
+        # the per-type slice happens in fusion, not in the reranker call.
+        assert mock_reranker.rerank.await_count == 1
+        args, kwargs = mock_reranker.rerank.await_args
+        assert len(args[1]) == 30
+        assert kwargs["top_n"] == 30
+        assert len(result["episodes"]) == expected_top_n
+        assert len(result["facts"]) == expected_top_n
+        assert not any(
+            "_rerank_kind" in x for x in result["episodes"] + result["facts"]
+        )
 
     @pytest.mark.asyncio
     async def test_rerank_failure_clamps_results_to_limit(self) -> None:
@@ -1049,32 +1055,57 @@ class TestHybridRetriever:
 
     @pytest.mark.asyncio
     async def test_over_returning_reranker_is_sliced_to_top_n(self) -> None:
-        """Fake reranker ignoring top_n: results sliced to effective top_n."""
+        """Over-returning reranker (tags intact) is sliced to per-type top_n.
+
+        The fake returns MORE items than top_n but keeps the internal kind
+        tag on every item, so the partition succeeds — proving the slice
+        happens on the success path, not via degrade.
+        """
         mock_reranker = AsyncMock()
         mock_reranker.backend_name = "test"
 
         async def _greedy_rerank(
             _query: str, candidates: list[dict[str, Any]], top_n: int = 10
         ) -> list[dict[str, Any]]:
-            extras = [self._make_item(f"extra{i}", 2.0) for i in range(5)]
-            return list(candidates) + extras
+            scored = [
+                {**c, "reranker_score": round(1.0 - i * 0.01, 4)}
+                for i, c in enumerate(candidates)
+            ]
+            scored += [
+                {**c, "id": f"{c['id']}-extra", "reranker_score": 0.01}
+                for c in candidates
+            ]
+            scored.sort(key=lambda x: x["reranker_score"], reverse=True)
+            return scored
 
         mock_reranker.rerank.side_effect = _greedy_rerank
         service = self._make_reranker_service(
             mock_reranker, rerank_top_k=75, rerank_top_n=3
         )
         episodes = [self._make_item(f"e{i}", 0.9 - i * 0.01) for i in range(6)]
+        facts = [self._make_item(f"f{i}", 0.8 - i * 0.01) for i in range(3)]
 
         result, _mocks = await self._search_with_legs(
             service,
             episode_vector=episodes,
+            fact_vector=facts,
             limit=20,
             sort="relevance",
         )
 
+        # One batched call with combined candidates; success path, not degrade.
+        assert mock_reranker.rerank.await_count == 1
+        args, _kwargs = mock_reranker.rerank.await_args
+        assert len(args[1]) == 9
+        assert result["degraded"] is False
+        assert "reranker" not in result["failed_legs"]
         # Effective top_n = min(limit=20, reranker_top_n=3) = 3 per type.
-        assert len(result["episodes"]) <= 3
-        assert not any(e["id"].startswith("extra") for e in result["episodes"])
+        assert len(result["episodes"]) == 3
+        assert len(result["facts"]) == 3
+        assert not any(e["id"].endswith("-extra") for e in result["episodes"])
+        assert not any(
+            "_rerank_kind" in x for x in result["episodes"] + result["facts"]
+        )
 
     @pytest.mark.asyncio
     async def test_recent_without_reranker_respects_limit(self) -> None:
@@ -1462,6 +1493,38 @@ class TestGraphBFSSearch:
         result = await service._graph_bfs_search("query", self.PROJECT_ID)
 
         assert len(result) == MAX_BFS_RESULTS
+
+    @pytest.mark.asyncio
+    async def test_graph_bfs_all_backends_failing_raises(self) -> None:
+        """Every backend failing → ``SearchLegFailedError(leg_name="graph_bfs")``."""
+        backend1 = AsyncMock()
+        backend1.retrieve_graph.side_effect = RuntimeError("backend down")
+        backend2 = AsyncMock()
+        backend2.retrieve_graph.side_effect = RuntimeError("also down")
+
+        service = self._make_service(graph_backends=[backend1, backend2])
+        with pytest.raises(SearchLegFailedError) as exc_info:
+            await service._graph_bfs_search("query", self.PROJECT_ID)
+
+        assert exc_info.value.detail["leg"] == "graph_bfs"
+        assert "backend down" in exc_info.value.detail["original_error"]
+        assert "also down" in exc_info.value.detail["original_error"]
+
+    @pytest.mark.asyncio
+    async def test_graph_bfs_partial_failure_returns_survivor(self) -> None:
+        """One backend failing → survivor's results only, no raise."""
+        broken = AsyncMock()
+        broken.retrieve_graph.side_effect = RuntimeError("backend down")
+        healthy = AsyncMock()
+        healthy.retrieve_graph.return_value = [
+            {"id": "1", "name": "Entity A", "distance": 0.1},
+            {"id": "2", "name": "Entity B", "distance": 0.3},
+        ]
+
+        service = self._make_service(graph_backends=[broken, healthy])
+        result = await service._graph_bfs_search("query", self.PROJECT_ID)
+
+        assert [r["id"] for r in result] == ["1", "2"]
 
 
 @pytest.mark.unit

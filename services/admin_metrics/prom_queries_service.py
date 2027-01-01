@@ -124,15 +124,22 @@ class PromMetricsQueriesService:
         selector = "" if sitewide else f'user_id="{user_id}"'
         # Order preserved: overall → context → graph, p50 → p95 → p99 —
         # rows follow this order.
+        # Context is cold-only (type="cold"), matching metrics_service:
+        # warm cache hits must not blend into cold-path percentiles.
+        context_selector = f'type="cold",{selector}' if selector else 'type="cold"'
         queries = {
             f"{prefix}_p{q}": (
                 f"histogram_quantile({v}, sum(rate({metric}"
-                f"{{{selector}}}[5m])) by (le)) * 1000"
+                f"{{{inner}}}[5m])) by (le)) * 1000"
             )
-            for prefix, metric in (
-                ("overall", "openzync_http_request_duration_seconds_bucket"),
-                ("context", "openzync_context_latency_seconds_bucket"),
-                ("graph", "openzync_graph_search_latency_seconds_bucket"),
+            for prefix, metric, inner in (
+                ("overall", "openzync_http_request_duration_seconds_bucket", selector),
+                (
+                    "context",
+                    "openzync_context_latency_seconds_bucket",
+                    context_selector,
+                ),
+                ("graph", "openzync_graph_search_latency_seconds_bucket", selector),
             )
             for q, v in (("p50", "0.50"), ("p95", "0.95"), ("p99", "0.99"))
         }
@@ -160,10 +167,11 @@ class PromMetricsQueriesService:
         """Context retrieval rate time-series (no project scope in Prom)."""
         # Prometheus has no project scope — project_id is explicitly ignored.
         _ = (project_id, limit)
-        selector = "" if sitewide else f'user_id="{user_id}"'
+        # Cold-only (type="cold"), matching metrics_service by design:
+        # this is the cold-retrieval rate, warm hits excluded.
+        selector = 'type="cold"' if sitewide else f'type="cold",user_id="{user_id}"'
         promql = (
-            "sum(rate(openzync_context_latency_seconds_count{"
-            f"{selector}" + "}[5m]))"
+            f"sum(rate(openzync_context_latency_seconds_count{{{selector}" + "}[5m]))"
         )
         rows = await self._prom_range(promql, start, end)
         params = {"from": start.isoformat(), "to": end.isoformat()}

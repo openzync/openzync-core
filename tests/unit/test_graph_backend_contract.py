@@ -2266,7 +2266,9 @@ class TestRetrieveGraphAsOf:
         else:
             backend.get_entity = AsyncMock(return_value=start_entity)
             graph = mock_falkordb_client.select_graph.return_value
-            graph.query.return_value = MagicMock(result_set=[(str(NEIGHBOR_ID),)])
+            graph.query.return_value = MagicMock(
+                result_set=[(str(NEIGHBOR_ID), "Neighbour", "Person", "", "{}", None)]
+            )
 
             await backend.traverse(ORG_ID, PROJ_ID, ENTITY_ID, max_depth=1, as_of=T0)
             query, params = graph.query.call_args[0]

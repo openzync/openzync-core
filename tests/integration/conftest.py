@@ -192,6 +192,24 @@ async def falkordb_url(engine) -> str:
 
 
 @pytest_asyncio.fixture(loop_scope="function")
+async def falkordb_client(falkordb_url: str) -> Any:
+    """Function-scoped async FalkorDB client backed by the testcontainers.
+
+    Mirrors the app lifespan wiring (``services/api/main.py``): the default
+    ``graph_backend`` is ``falkordb`` and backends fail loud without a client.
+    """
+    from falkordb.asyncio import FalkorDB
+    from redis.asyncio import BlockingConnectionPool
+
+    pool = BlockingConnectionPool.from_url(
+        falkordb_url, max_connections=5, decode_responses=True
+    )
+    client = FalkorDB(connection_pool=pool)
+    yield client
+    await client.connection.aclose()
+
+
+@pytest_asyncio.fixture(loop_scope="function")
 async def redis_client(engine) -> Any:
     """Function-scoped async Redis client connected to testcontainers Redis.
 
@@ -221,7 +239,7 @@ async def redis_client(engine) -> Any:
 
 
 @pytest_asyncio.fixture(loop_scope="function")
-async def app(engine, redis_client) -> Any:
+async def app(engine, redis_client, falkordb_client) -> Any:
     """Create the FastAPI app wired to the testcontainers database + Redis.
 
     Before importing ``create_app`` we must initialise the ``Settings``
@@ -229,7 +247,6 @@ async def app(engine, redis_client) -> Any:
     construction time (module-level ``app = create_app()`` in main.py).
     """
     import core.config as _cfg
-
     from core.config import Settings
 
     pg_container = _testcontainers["pg"]
@@ -246,7 +263,7 @@ async def app(engine, redis_client) -> Any:
         SECRET_KEY="i" * 32,
         S3_ENDPOINT_URL="http://minio:9000",
         S3_ACCESS_KEY_ID="test-key",
-        S3_SECRET_ACCESS_KEY="test-secret",
+        S3_SECRET_ACCESS_KEY="test-secret",  # noqa: S106 — test fixture
     )
     _cfg._settings = settings  # type: ignore[attr-defined] — singleton seam
 
@@ -260,6 +277,7 @@ async def app(engine, redis_client) -> Any:
     # Wire Redis client — the app's lifespan normally does this, but it
     # is not run when we call create_app() directly in tests.
     app.state.redis = redis_client
+    app.state.falkordb_client = falkordb_client
 
     async def _get_db_override() -> AsyncGenerator[AsyncSession, None]:
         async with session_factory() as session:
@@ -325,10 +343,7 @@ async def bootstrap_tenant(app: Any, client: AsyncClient, org_name: str) -> dict
     ):
         user_id = uuid4()
         await session.execute(
-            _sql(
-                "INSERT INTO organizations (id, name) "
-                "VALUES (:id, :name)"
-            ),
+            _sql("INSERT INTO organizations (id, name) VALUES (:id, :name)"),
             {"id": user_id, "name": org_name},
         )
 
@@ -383,7 +398,6 @@ async def bootstrap_tenant(app: Any, client: AsyncClient, org_name: str) -> dict
 
     client.headers.pop("Authorization")
     return {
-        "user_id": user_id,
         "user_id": user_id,
         "jwt": jwt_token,
         "project_id": project_id,
@@ -513,7 +527,7 @@ async def db_session(engine) -> AsyncGenerator[None, None]:
 
 
 @pytest_asyncio.fixture(loop_scope="function")
-async def isolated_app(engine, redis_client, db_session) -> Any:
+async def isolated_app(engine, redis_client, db_session, falkordb_client) -> Any:
     """FastAPI app with per-test DB isolation via table-truncation cleanup.
 
     Identical to :func:`app` in behaviour — one session per request,
@@ -521,7 +535,6 @@ async def isolated_app(engine, redis_client, db_session) -> Any:
     all tables on teardown, ensuring zero state leakage between tests.
     """
     import core.config as _cfg
-
     from core.config import Settings
 
     pg_container = _testcontainers["pg"]
@@ -538,7 +551,7 @@ async def isolated_app(engine, redis_client, db_session) -> Any:
         SECRET_KEY="i" * 32,
         S3_ENDPOINT_URL="http://minio:9000",
         S3_ACCESS_KEY_ID="test-key",
-        S3_SECRET_ACCESS_KEY="test-secret",
+        S3_SECRET_ACCESS_KEY="test-secret",  # noqa: S106 — test fixture
     )
     _cfg._settings = settings  # type: ignore[attr-defined] — singleton seam
 
@@ -551,6 +564,7 @@ async def isolated_app(engine, redis_client, db_session) -> Any:
     session_factory = get_async_session(engine)
     test_app.state.db_session_factory = session_factory
     test_app.state.redis = redis_client
+    test_app.state.falkordb_client = falkordb_client
 
     # Init ARQ (async Redis queue) so memory-ingestion tests can enqueue
     # enrichment jobs without hitting "ARQ pool not initialised".
@@ -634,7 +648,8 @@ async def superadmin_jwt(isolated_app: Any) -> str:
     transport = asgi_transport(isolated_app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         setup = await client.post(
-            "/v1/auth/setup", json={"password": "StrongPass1"}  # noqa: S106
+            "/v1/auth/setup",
+            json={"password": "StrongPass1"},  # noqa: S106
         )
         assert setup.status_code in (201, 403), f"platform setup failed: {setup.text}"
         login = await client.post(

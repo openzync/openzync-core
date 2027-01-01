@@ -179,6 +179,23 @@ def _patched_legs(sample: dict[str, Any]) -> Any:
         yield
 
 
+def _scoring_rerank(scores: dict[str, float]) -> Any:
+    """Build a ``rerank`` side_effect that behaves like a real reranker.
+
+    Reads the passed candidates (keeping the internal kind tag intact),
+    attaches ``reranker_score``, sorts descending and slices to ``top_n``.
+    """
+
+    async def _rerank(
+        _query: str, candidates: list[dict[str, Any]], top_n: int = 10
+    ) -> list[dict[str, Any]]:
+        scored = [{**c, "reranker_score": scores.get(c["id"], 0.0)} for c in candidates]
+        scored.sort(key=lambda x: x["reranker_score"], reverse=True)
+        return scored[:top_n]
+
+    return _rerank
+
+
 def _build_mocked_retriever(
     db: AsyncSession,
     user_id_val: UUID,
@@ -320,26 +337,9 @@ class TestRerankerEnabled:
         obvious that re-ranking took effect.
         """
         reranker = AsyncMock()
-        reranker.rerank.return_value = [
-            {
-                "id": "ep-2",
-                "content": "FastAPI is a Python web framework",
-                "rrf_score": 0.016393,
-                "reranker_score": 0.95,
-            },
-            {
-                "id": "ep-1",
-                "content": "Python is a programming language",
-                "rrf_score": 0.033333,
-                "reranker_score": 0.80,
-            },
-            {
-                "id": "ep-3",
-                "content": "JavaScript runs in the browser",
-                "rrf_score": 0.016129,
-                "reranker_score": 0.10,
-            },
-        ]
+        reranker.rerank.side_effect = _scoring_rerank(
+            {"ep-1": 0.80, "ep-2": 0.95, "ep-3": 0.10, "fact-1": 0.50}
+        )
         return reranker
 
     async def test_reranker_enabled_has_reranker_score(
@@ -379,6 +379,11 @@ class TestRerankerEnabled:
         assert episodes[1]["id"] == "ep-1"
         assert episodes[1]["reranker_score"] == 0.80
 
+        # One batched call spanning episodes + facts (3 + 1 candidates).
+        assert mock_reranker.rerank.await_count == 1
+        args, _kwargs = mock_reranker.rerank.await_args
+        assert len(args[1]) == 4
+
     async def test_reranker_called_with_query_and_candidates(
         self,
         mock_db_session: AsyncMock,
@@ -399,13 +404,15 @@ class TestRerankerEnabled:
         with _patched_legs(sample_search_results):
             await retriever.hybrid_search("python", PROJECT_ID, limit=20)
 
-        # The re-ranker should have been called with the query and episodes
-        assert mock_reranker.rerank.call_count == 2  # episodes + facts
+        # One batched call with episodes + facts combined (3 + 1).
+        assert mock_reranker.rerank.call_count == 1
         args, _ = mock_reranker.rerank.call_args_list[0]
         assert args[0] == "python", "Expected 'query' as the first positional argument"
         assert isinstance(args[1], list), (
             "Expected candidates list as the second positional argument"
         )
+        assert len(args[1]) == 4
+        assert {c["id"] for c in args[1]} == {"ep-1", "ep-2", "ep-3", "fact-1"}
         # Candidates passed to the re-ranker should have rrf_score (set by RRF)
         assert all("rrf_score" in c for c in args[1]), (
             "Candidates should already have rrf_score from RRF merge"
@@ -422,15 +429,11 @@ class TestRerankerEnabled:
         return the configured top-n.
         """
         reranker = AsyncMock()
-        # Return only 1 item regardless of input
-        reranker.rerank.return_value = [
-            {
-                "id": "ep-1",
-                "content": "Python is a programming language",
-                "rrf_score": 0.033333,
-                "reranker_score": 0.90,
-            },
-        ]
+        # Score + sort like a real reranker (tags intact), returning the
+        # whole pool — fusion enforces the per-type top_n slice.
+        reranker.rerank.side_effect = _scoring_rerank(
+            {"ep-1": 0.90, "ep-2": 0.50, "ep-3": 0.10, "fact-1": 0.40}
+        )
 
         retriever = _build_mocked_retriever(
             mock_db_session,
@@ -443,10 +446,14 @@ class TestRerankerEnabled:
             reranker=reranker,
         )
 
-        result = await retriever.hybrid_search("python", PROJECT_ID, limit=20)
+        with _patched_legs(sample_search_results):
+            result = await retriever.hybrid_search("python", PROJECT_ID, limit=20)
 
-        # Only 1 episode should be returned (top_n=1)
+        # Per-type top_n=1: one episode and one fact survive the slice.
+        assert reranker.rerank.call_count == 1
         assert len(result["episodes"]) == 1
+        assert len(result["facts"]) == 1
+        assert result["episodes"][0]["id"] == "ep-1"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -562,24 +569,7 @@ class TestContextAssemblyWithReranker:
         """
         # Build a mock re-ranker with deterministic output
         mock_reranker = AsyncMock()
-        mock_reranker.rerank.return_value = [
-            {
-                "id": "ep-1",
-                "content": "Python is great for data science",
-                "rrf_score": 0.033333,
-                "reranker_score": 0.92,
-                "role": "user",
-                "created_at": "2026-01-01T00:00:00Z",
-            },
-            {
-                "id": "ep-2",
-                "content": "FastAPI makes async web apps easy",
-                "rrf_score": 0.016393,
-                "reranker_score": 0.85,
-                "role": "assistant",
-                "created_at": "2026-01-01T00:00:01Z",
-            },
-        ]
+        mock_reranker.rerank.side_effect = _scoring_rerank({"ep-1": 0.92, "ep-2": 0.85})
 
         # Build the retriever with mocked search legs and the mock reranker
         sample = {

@@ -29,7 +29,8 @@ from uuid import UUID
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
-from sqlalchemy import func, select, text as sql_text
+from sqlalchemy import func, select
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.llm import ChatResponse, TokenUsage, UsageRecord
@@ -58,11 +59,16 @@ _LLM_BITS = (
 _GATE_ON = {"enabled": True, "threshold": 0.5, "model": "bogus/gate-stubbed"}
 
 
-async def _ensure_ollama_backend(admin_client: AsyncClient) -> None:
-    """Plant unified ollama creds via the real PATCH so ``to_llm_config()`` resolves."""
+async def _ensure_llm_backend(admin_client: AsyncClient) -> None:
+    """Plant unified openai_like creds via the real PATCH so ``to_llm_config()`` resolves."""
     resp = await admin_client.patch(
         "/v1/me/config",
-        json={"config": {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"}},
+        json={
+            "config": {
+                "llm_backend": "openai_like",
+                "llm_base_url": "http://localhost:11434/v1",
+            }
+        },
     )
     assert resp.status_code == 200, resp.text
 
@@ -198,12 +204,12 @@ async def _run_enrich(
     Graph resolution stays real (FalkorDB testcontainer + prod
     dispatcher); the LLM backend is stubbed with canned payloads.
     """
-    from workers.tasks.enrich_episode import enrich_episode
-
-    from core.graph_backend import init_dispatcher
     from falkordb.asyncio import FalkorDB
     from redis.asyncio import BlockingConnectionPool
+
+    from core.graph_backend import init_dispatcher
     from services import usage_service as usage_module
+    from workers.tasks.enrich_episode import enrich_episode
 
     created_sinks: list[Any] = []
     real_make_sink = usage_module.make_sink
@@ -335,11 +341,9 @@ class TestGateRunsHighSignal:
         five LLM bits set via the normal (non-skip) path."""
         org_id: UUID = isolated_org_and_key["user_id"]
         project_id: UUID = isolated_org_and_key["project_id"]
-        await _ensure_ollama_backend(isolated_admin_client)
+        await _ensure_llm_backend(isolated_admin_client)
 
-        session_id = await _create_session(
-            isolated_auth_client, project_id, "gate-run"
-        )
+        session_id = await _create_session(isolated_auth_client, project_id, "gate-run")
         await _ingest_one(isolated_auth_client, project_id, "gate-run")
         episode_ids = await _episode_ids_for_session(engine, session_id)
         assert len(episode_ids) == 2
@@ -388,7 +392,7 @@ class TestGateBrokenModelFailOpen:
         (hence no ARQ retry loop from the gate)."""
         org_id: UUID = isolated_org_and_key["user_id"]
         project_id: UUID = isolated_org_and_key["project_id"]
-        await _ensure_ollama_backend(isolated_admin_client)
+        await _ensure_llm_backend(isolated_admin_client)
 
         session_id = await _create_session(
             isolated_auth_client, project_id, "gate-failopen"
@@ -400,9 +404,7 @@ class TestGateBrokenModelFailOpen:
         def _broken_load(model_name: str, token: Any | None) -> Any:
             raise OSError(f"no such model: {model_name}")
 
-        with patch(
-            "core.enrichment_gate._load_pair", side_effect=_broken_load
-        ):
+        with patch("core.enrichment_gate._load_pair", side_effect=_broken_load):
             llm = await _run_enrich(
                 isolated_app,
                 redis_client,
@@ -444,7 +446,8 @@ async def _superadmin_client(isolated_app: Any) -> Any:
     transport = asgi_transport(isolated_app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         setup = await client.post(
-            "/v1/auth/setup", json={"password": "StrongPass1"}  # noqa: S106
+            "/v1/auth/setup",
+            json={"password": "StrongPass1"},  # noqa: S106
         )
         assert setup.status_code == 201, setup.text
         login = await client.post(
@@ -466,8 +469,7 @@ async def _plant_legacy_gate(engine: Any, user_id: UUID, raw: dict) -> None:
     async with AsyncSession(engine) as db:
         await db.execute(
             sql_text(
-                "UPDATE users SET config_override = CAST(:cfg AS JSONB) "
-                "WHERE id = :uid"
+                "UPDATE users SET config_override = CAST(:cfg AS JSONB) WHERE id = :uid"
             ),
             {"cfg": json.dumps({"enrichment_gate": raw}), "uid": user_id},
         )

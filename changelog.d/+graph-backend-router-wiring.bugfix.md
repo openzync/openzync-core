@@ -1,0 +1,1 @@
+Project search and context-assembly routes now pass the FalkorDB client to the graph backend dispatcher; previously the backend was silently skipped and graph entities never appeared over HTTP. A project configured with `graph_backend="falkordb"` but no client now fails loudly with 503 instead of returning no entities.

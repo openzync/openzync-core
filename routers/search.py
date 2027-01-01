@@ -146,8 +146,19 @@ async def search_memory(
                     f"with graph_backend='surrealdb': {exc}"
                 ) from exc
 
+    falkordb_client = getattr(request.app.state, "falkordb_client", None)
+    # FalkorDB selected but no client → fail loud (no silent skip).
+    if platform_config.graph_backend == "falkordb" and falkordb_client is None:
+        raise GraphBackendUnavailableError(
+            f"FalkorDB configured for user {user_id} (graph_backend="
+            "'falkordb') but no client is available — check OZ_FALKORDB_URL."
+        )
+
     graph_backends = dispatcher.create_all_backends(
-        db, platform_config, surreal=surreal
+        db,
+        platform_config,
+        surreal=surreal,
+        falkordb_client=falkordb_client,
     )
     retriever = HybridRetriever(
         db,

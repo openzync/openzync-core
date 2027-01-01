@@ -1,8 +1,8 @@
 """Token-usage parsing matrix across providers.
 
 GROUP 4: OpenAI/Azure reasoning + cache token mapping, OpenAI-like cache
-split, Anthropic input/output + cache mapping, Ollama absent-metrics
-zeros, and embedding usage propagation. All provider SDK responses are
+split, Anthropic input/output + cache mapping, and embedding usage
+propagation. All provider SDK responses are
 mocks — no network.
 """
 
@@ -42,7 +42,10 @@ class TestOpenAIParsing:
         )
         assert (usage.prompt_tokens, usage.completion_tokens) == (7, 3)
         assert usage.reasoning_tokens == 0
-        assert (usage.cache_read_input_tokens, usage.cache_creation_input_tokens) == (0, 0)
+        assert (usage.cache_read_input_tokens, usage.cache_creation_input_tokens) == (
+            0,
+            0,
+        )
 
     def test_none_usage_read_as_zero(self) -> None:
         assert _parse_openai_usage(None).total_tokens == 0
@@ -93,26 +96,3 @@ class TestAnthropicParsing:
         assert (resp.usage.prompt_tokens, resp.usage.completion_tokens) == (8, 12)
         assert resp.usage.cache_read_input_tokens == 5
         assert resp.usage.cache_creation_input_tokens == 2
-
-
-class TestOllamaParsing:
-    async def test_absent_metrics_yields_zero_usage(self) -> None:
-        from core.llm_backends import OllamaBackend
-
-        http_resp = MagicMock()
-        http_resp.raise_for_status = MagicMock()
-        http_resp.json = MagicMock(
-            return_value={
-                "message": {"content": "hi"},
-                "model": "llama3.2:3b",
-            }
-        )
-        http_client = AsyncMock()
-        http_client.__aenter__.return_value = http_client
-        http_client.post = AsyncMock(return_value=http_resp)
-        with patch("httpx.AsyncClient", return_value=http_client):
-            resp = await OllamaBackend(base_url="http://localhost:11434")._chat(
-                [{"role": "user", "content": "hi"}]
-            )
-        assert resp.content == "hi"
-        assert (resp.usage.prompt_tokens, resp.usage.completion_tokens) == (0, 0)

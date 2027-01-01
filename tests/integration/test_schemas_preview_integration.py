@@ -139,8 +139,8 @@ def _unique_name(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex[:8]}"
 
 
-async def _ensure_ollama_backend(app: Any, user_id: Any) -> None:
-    """Plant unified ollama creds on the user override so ``to_llm_config()`` resolves."""
+async def _ensure_llm_backend(app: Any, user_id: Any) -> None:
+    """Plant unified openai_like creds on the user override so ``to_llm_config()`` resolves."""
     from repositories.user_repository import UserRepository
 
     async with app.state.db_session_factory() as db:
@@ -150,8 +150,8 @@ async def _ensure_ollama_backend(app: Any, user_id: Any) -> None:
             user_id,
             {
                 **existing,
-                "llm_backend": "ollama",
-                "llm_base_url": "http://localhost:11434",
+                "llm_backend": "openai_like",
+                "llm_base_url": "http://localhost:11434/v1",
             },
         )
         await db.commit()
@@ -198,7 +198,7 @@ class TestSchemaPreview:
         stub_llm: dict,
     ) -> None:
         """200 + data + no errors, and zero rows in both tables."""
-        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        await _ensure_llm_backend(isolated_app, isolated_org_and_key["user_id"])
         assert stub_llm["content"] == '{"total": 42}'
         before_schemas = await _table_count(isolated_app, "extraction_schemas")
         before_extractions = await _table_count(isolated_app, "structured_extractions")
@@ -224,7 +224,7 @@ class TestSchemaPreview:
         self, isolated_app: Any, isolated_org_and_key: dict, admin_client: AsyncClient
     ) -> None:
         """Bogus property type → 422 naming ``properties.x.type``."""
-        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        await _ensure_llm_backend(isolated_app, isolated_org_and_key["user_id"])
         response = await admin_client.post(
             "/v1/admin/schemas/preview",
             json={
@@ -248,7 +248,7 @@ class TestSchemaPreview:
         stub_llm: dict,
     ) -> None:
         """Garbage LLM output → 200 with empty data + non-empty errors."""
-        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        await _ensure_llm_backend(isolated_app, isolated_org_and_key["user_id"])
         stub_llm["content"] = "not json at all, no braces here"
         response = await admin_client.post(
             "/v1/admin/schemas/preview",
@@ -405,7 +405,7 @@ class TestPreviewTemplateSandbox:
         stub_llm: dict,
     ) -> None:
         """Dunder traversal → 422 with sandbox detail; LLM never called."""
-        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        await _ensure_llm_backend(isolated_app, isolated_org_and_key["user_id"])
         response = await admin_client.post(
             "/v1/admin/schemas/preview",
             json=self._payload(
@@ -430,7 +430,7 @@ class TestPreviewTemplateSandbox:
         stub_llm: dict,
     ) -> None:
         """``lipsum.__globals__`` traversal → 422; LLM never called."""
-        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        await _ensure_llm_backend(isolated_app, isolated_org_and_key["user_id"])
         response = await admin_client.post(
             "/v1/admin/schemas/preview",
             json=self._payload(
@@ -455,7 +455,7 @@ class TestPreviewTemplateSandbox:
         stub_llm: dict,
     ) -> None:
         """Legit loop + ``| tojson`` template → 200 with extracted data."""
-        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        await _ensure_llm_backend(isolated_app, isolated_org_and_key["user_id"])
         response = await admin_client.post(
             "/v1/admin/schemas/preview",
             json=self._payload(
@@ -477,7 +477,7 @@ class TestPreviewTemplateSandbox:
         stub_llm: dict,
     ) -> None:
         """``Value {{ 7*7 }}`` template → 200; recorded prompt contains 49."""
-        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        await _ensure_llm_backend(isolated_app, isolated_org_and_key["user_id"])
         response = await admin_client.post(
             "/v1/admin/schemas/preview",
             json=self._payload("Value {{ 7*7 }}", {}),
@@ -501,7 +501,7 @@ class TestPreviewTemplateSandbox:
         into the test instead of returning the HTTP response — behind a
         real server the same unhandled error is a plain 500.
         """
-        await _ensure_ollama_backend(isolated_app, isolated_org_and_key["user_id"])
+        await _ensure_llm_backend(isolated_app, isolated_org_and_key["user_id"])
         transport = asgi_transport(isolated_app)
         no_raise_transport = ASGITransport(
             app=transport.app, raise_app_exceptions=False

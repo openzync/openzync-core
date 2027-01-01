@@ -22,7 +22,9 @@ from typing import Any
 RRF_K: int = 60
 """RRF constant — controls how quickly rank contribution decays."""
 
-DEFAULT_RERANK_TOP_K: int = 50
+# ⚠️ BREAKING: default lowered 50 -> 20; configs relying on the default get a
+# smaller candidate pool and therefore different result ranking.
+DEFAULT_RERANK_TOP_K: int = 20
 """Default number of RRF candidates to pass to the re-ranker."""
 
 DEFAULT_RERANK_TOP_N: int = 10
@@ -69,4 +71,10 @@ class CrossEncoderReranker(ABC):
             sorted by ``reranker_score`` descending, truncated to
             ``top_n``.  The original ``rrf_score`` (if present) from
             the RRF merge is preserved.
+
+        Contract:
+            Implementations must return the input candidate dict objects
+            (or copies of them) with **every** input key preserved — the
+            caller tags candidates with an internal key and strips it
+            after ranking, so dropping unknown keys breaks it.
         """

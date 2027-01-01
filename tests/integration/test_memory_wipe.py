@@ -84,15 +84,17 @@ class TestMemoryWipe:
 
         ingest_resp = await isolated_auth_client.post(
             f"/v1/projects/{isolated_project_id}/memory",
-            data={"data": json.dumps({
-                "external_id": external_id,
-                "session_id": session_id,
-                "messages": messages,
-            })},
+            data={
+                "data": json.dumps(
+                    {
+                        "external_id": external_id,
+                        "session_id": session_id,
+                        "messages": messages,
+                    }
+                )
+            },
         )
-        assert ingest_resp.status_code == 202, (
-            f"Ingestion failed: {ingest_resp.text}"
-        )
+        assert ingest_resp.status_code == 202, f"Ingestion failed: {ingest_resp.text}"
 
         return user_id
 
@@ -171,9 +173,7 @@ class TestMemoryWipe:
         after_count = await self._count_episodes(
             isolated_auth_client, isolated_project_id
         )
-        assert after_count == 0, (
-            f"Expected 0 episodes after wipe, got {after_count}"
-        )
+        assert after_count == 0, f"Expected 0 episodes after wipe, got {after_count}"
 
     # ── Wrong / missing confirm → 422 ────────────────────────────────────
 
@@ -206,9 +206,9 @@ class TestMemoryWipe:
         assert "confirm" in body.get("detail", "")
 
         # Nothing was wiped — episodes still visible.
-        assert await self._count_episodes(
-            isolated_auth_client, isolated_project_id
-        ) >= 2
+        assert (
+            await self._count_episodes(isolated_auth_client, isolated_project_id) >= 2
+        )
 
     @pytest.mark.asyncio
     async def test_wipe_missing_confirm_returns_422(
@@ -319,8 +319,7 @@ class TestMemoryWipe:
             "/v1/projects/00000000-0000-0000-0000-000000000000/memory",
         )
         assert response.status_code == 401, (
-            f"Expected 401 without auth, "
-            f"got {response.status_code}: {response.text}"
+            f"Expected 401 without auth, got {response.status_code}: {response.text}"
         )
         body = response.json()
         # RFC 7807 problem-detail shape
@@ -384,8 +383,7 @@ class TestMemoryWipe:
         matching = [s for s in data_after if s["external_id"] == "preserve_me"]
         assert len(matching) >= 1
         assert matching[0]["message_count"] == 0, (
-            f"Expected 0 messages after wipe, "
-            f"got {matching[0]['message_count']}"
+            f"Expected 0 messages after wipe, got {matching[0]['message_count']}"
         )
 
     # ═════════════════════════════════════════════════════════════════════════
@@ -401,38 +399,20 @@ class TestMemoryWipe:
 
         1. Bootstrap org A + org B.
         2. Org A creates a user and ingests memory.
-        3. Org B creates a user and session.
+        3. Org B creates a session.
         4. Org B tries to DELETE /v1/projects/{project_id}/memory on
            org A's project UUID → 403 (key scoping).
         """
-        from dependencies.auth import get_user_id
-
         # ── Bootstrap org A ───────────────────────────────────────────────
         transport_a = ASGITransport(app=isolated_app)  # type: ignore[arg-type]
         async with AsyncClient(transport=transport_a, base_url="http://test") as cli:
             tenant_a = await bootstrap_tenant(isolated_app, cli, "Org A")
             project_id_a = tenant_a["project_id"]
 
-        # ── Bootstrap org B + user + session ──────────────────────────────
+        # ── Bootstrap org B + session ─────────────────────────────────────
         transport_b = ASGITransport(app=isolated_app)  # type: ignore[arg-type]
         async with AsyncClient(transport=transport_b, base_url="http://test") as cli:
             tenant_b = await bootstrap_tenant(isolated_app, cli, "Org B")
-
-            # Create a user for org B so get_current_user_id has a valid UUID
-            from tests.integration.conftest import superadmin_jwt
-
-            cli.headers["Authorization"] = (
-                f"Bearer {await superadmin_jwt(isolated_app)}"
-            )
-            user_resp_b = await cli.post(
-                "/v1/users",
-                json={"external_id": "cross_tenant_wipe_user_b"},
-            )
-            assert user_resp_b.status_code == 201
-            user_id_b = UUID(user_resp_b.json()["id"])
-
-            # Override get_current_user_id so the session creation works
-            isolated_app.dependency_overrides[get_user_id] = lambda: str(user_id_b)
 
             # Create a session for org B to verify its own resources work
             cli.headers["Authorization"] = f"Bearer {tenant_b['api_key']}"
@@ -446,7 +426,8 @@ class TestMemoryWipe:
 
         # ── Org A: create user + ingest memory ────────────────────────────
         async with AsyncClient(
-            transport=ASGITransport(app=isolated_app), base_url="http://test"  # type: ignore[arg-type]
+            transport=ASGITransport(app=isolated_app),
+            base_url="http://test",  # type: ignore[arg-type]
         ) as cli:
             from tests.integration.conftest import superadmin_jwt
 
@@ -469,19 +450,24 @@ class TestMemoryWipe:
 
             ingest_resp = await cli.post(
                 f"/v1/projects/{project_id_a}/memory",
-                data={"data": json.dumps({
-                    "external_id": "cross_tenant_wipe_user",
-                    "session_id": "x_wipe_session",
-                    "messages": [
-                        {"role": "user", "content": "Wipe me if you can"},
-                    ],
-                })},
+                data={
+                    "data": json.dumps(
+                        {
+                            "external_id": "cross_tenant_wipe_user",
+                            "session_id": "x_wipe_session",
+                            "messages": [
+                                {"role": "user", "content": "Wipe me if you can"},
+                            ],
+                        }
+                    )
+                },
             )
             assert ingest_resp.status_code == 202
 
         # ── Org B: try to wipe Org A's project → 403 ────────────────────
         async with AsyncClient(
-            transport=ASGITransport(app=isolated_app), base_url="http://test"  # type: ignore[arg-type]
+            transport=ASGITransport(app=isolated_app),
+            base_url="http://test",  # type: ignore[arg-type]
         ) as cli:
             cli.headers["Authorization"] = f"Bearer {tenant_b['api_key']}"
             delete_resp = await cli.delete(

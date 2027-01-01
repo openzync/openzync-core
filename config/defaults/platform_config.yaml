@@ -52,7 +52,7 @@ enrichment:
 # Set reranker_backend to "sentence_transformers" to enable
 reranker_backend: null
 reranker_model: ""
-reranker_top_k: 50
+reranker_top_k: 20
 reranker_top_n: 10
 
 # Enrichment gate — user-level only, off by default. Non-secret tunables,

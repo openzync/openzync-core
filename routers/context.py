@@ -23,11 +23,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.exceptions import GraphBackendUnavailableError
 from core.redis import get_redis_or_none
-from dependencies.auth import require_permission
+from dependencies.auth import get_user_id, require_permission
 from dependencies.db import get_db
 from dependencies.platform_config import get_platform_config
 from dependencies.project_auth import require_project_membership
-from dependencies.request import get_current_user_id, get_project_id
+from dependencies.request import get_project_id
 from schemas.context import ContextResponse
 from schemas.platform_config import PlatformConfigBase
 from schemas.sorting import SearchSort
@@ -91,7 +91,7 @@ async def get_context(
     db: AsyncSession = Depends(get_db),
     _: None = Depends(require_project_membership),
     _perm: None = Depends(require_permission("project:read")),
-    user_id: UUID = Depends(get_current_user_id),
+    user_id: str = Depends(get_user_id),
     project_id: UUID = Depends(get_project_id),
     platform_config: PlatformConfigBase = Depends(get_platform_config),
     response: Response = None,  # type: ignore[assignment]
@@ -122,7 +122,7 @@ async def get_context(
         as_of: Effective-at timestamp for fact retrieval (None = now).
         sort: Result order — ``relevance`` or ``recent``.
         db: An async SQLAlchemy session (injected).
-        user_id: The authenticated user UUID (injected).
+        user_id: The authenticated user ID string (injected), cast to UUID.
         project_id: The project UUID from the path (injected).
         platform_config: Platform configuration (injected).
         response: The FastAPI response object — used for the X-Cache header.
@@ -131,6 +131,8 @@ async def get_context(
         A ``ContextResponse`` with the assembled context string and
         assembly metadata (cache status, timing, source counts).
     """
+    user_uuid = UUID(user_id)
+
     # Normalize a naive ISO-8601 input (no offset) to UTC-aware so the
     # validity comparison against tz-aware DB timestamps is well-defined.
     if as_of is not None and as_of.tzinfo is None:
@@ -148,27 +150,38 @@ async def get_context(
         pool = request.app.state.surreal_connection_pool
         if pool is not None:
             try:
-                surreal = await pool.get_or_create(user_id, platform_config)
+                surreal = await pool.get_or_create(user_uuid, platform_config)
             except Exception as exc:
                 logger.error(
                     "context.surreal_connection_failed",
                     extra={
-                        "user_id": str(user_id),
+                        "user_id": str(user_uuid),
                         "backend": "surrealdb",
                         "error": str(exc),
                     },
                 )
                 raise GraphBackendUnavailableError(
-                    f"SurrealDB connection failed for user {user_id} "
+                    f"SurrealDB connection failed for user {user_uuid} "
                     f"with graph_backend='surrealdb': {exc}"
                 ) from exc
 
+    falkordb_client = getattr(request.app.state, "falkordb_client", None)
+    # FalkorDB selected but no client → fail loud (no silent skip).
+    if platform_config.graph_backend == "falkordb" and falkordb_client is None:
+        raise GraphBackendUnavailableError(
+            f"FalkorDB configured for user {user_uuid} (graph_backend="
+            "'falkordb') but no client is available — check OZ_FALKORDB_URL."
+        )
+
     graph_backends = dispatcher.create_all_backends(
-        db, platform_config, surreal=surreal
+        db,
+        platform_config,
+        surreal=surreal,
+        falkordb_client=falkordb_client,
     )
     service = ContextService(
         db,
-        user_id,
+        user_uuid,
         redis,
         graph_backends=graph_backends,
         platform_config=platform_config,
