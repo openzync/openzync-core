@@ -65,12 +65,14 @@ middleware handles that.
 # Must-change-password exemption
 # ═══════════════════════════════════════════════════════════════════════════════
 
-MUST_CHANGE_PASSWORD_EXEMPT_PATHS: frozenset[tuple[str, str]] = frozenset({
-    ("POST", "/v1/auth/change-password"),
-    ("GET", "/v1/auth/me"),
-    ("POST", "/v1/auth/logout"),
-    ("POST", "/v1/auth/refresh"),
-})
+MUST_CHANGE_PASSWORD_EXEMPT_PATHS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("POST", "/v1/auth/change-password"),
+        ("GET", "/v1/auth/me"),
+        ("POST", "/v1/auth/logout"),
+        ("POST", "/v1/auth/refresh"),
+    }
+)
 """Paths a user with ``must_change_password=True`` may still call.
 
 The change-password endpoint itself, the profile read (so the UI can
@@ -115,7 +117,7 @@ async def get_user_id(
         HTTPException: 401 if no valid authentication is present.
     """
     user_id = getattr(request.state, "user_id", None)
-    if user_id is None:
+    if not user_id:
         if credentials is not None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -181,17 +183,13 @@ async def _check_permission(
     auth_type: str | None = getattr(request.state, "auth_type", None)
 
     if auth_type == "api_key":
-        key_permissions: list[str] = getattr(
-            request.state, "api_key_permissions", []
-        )
+        key_permissions: list[str] = getattr(request.state, "api_key_permissions", [])
         # Enforce the project-only vocabulary at check time, not only at
         # mint time: a hand-edited/legacy row (or stale cache entry)
         # carrying e.g. platform:manage must never satisfy a non-project
         # permission. Decision point is here — shared by
         # require_permission / require_permission_or_self / direct callers.
-        key_permissions = [
-            p for p in key_permissions if p in PROJECT_PERMISSIONS
-        ]
+        key_permissions = [p for p in key_permissions if p in PROJECT_PERMISSIONS]
         if required_permission not in key_permissions:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -464,18 +462,17 @@ async def get_dashboard_user(
             UUID(user_id),
         )
         if must_change:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={
-                        "type": "https://errors.openzync.tech/authorization_error",
-                        "title": "Password Change Required",
-                        "status": 403,
-                        "detail": (
-                            "You must set a new password before using the "
-                            "dashboard."
-                        ),
-                    },
-                )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "type": "https://errors.openzync.tech/authorization_error",
+                    "title": "Password Change Required",
+                    "status": 403,
+                    "detail": (
+                        "You must set a new password before using the dashboard."
+                    ),
+                },
+            )
 
     return user_id
 
@@ -552,9 +549,7 @@ async def resolve_platform_scope(
         # fake id).  Bypassed lookup so a real-but-unowned project 403s
         # instead of collapsing into 404 under creator-only RLS.
         async with rls_bypass(db):
-            project = await ProjectRepository(db).get_by_id(
-                caller_id, project_id
-            )
+            project = await ProjectRepository(db).get_by_id(caller_id, project_id)
         if project is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

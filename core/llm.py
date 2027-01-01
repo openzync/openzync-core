@@ -47,7 +47,6 @@ logger = logging.getLogger(__name__)
 class LLMProvider(StrEnum):
     """Supported LLM provider identifiers."""
 
-    OLLAMA = "ollama"
     OPENAI = "openai"
     OPENAI_LIKE = "openai_like"
     AZURE = "azure"
@@ -59,7 +58,7 @@ class LLMConfig:
     """Unified per-call LLM configuration.
 
     ⚠️ BREAKING: replaces the provider-specific dict keys
-    (``openai_api_key``, ``anthropic_api_key``, ``ollama_base_url``,
+    (``openai_api_key``, ``anthropic_api_key``,
     ``openai_like_base_url``, ``openai_model``, ``anthropic_model``,
     ``azure_openai_endpoint``, ``azure_openai_key``).  There is no dict
     acceptance anywhere — pass this object to :func:`resolve_backend`
@@ -71,8 +70,8 @@ class LLMConfig:
     * ``api_key`` — shared credential for ``openai``, ``anthropic``,
       ``openai_like`` (optional for the latter); ``azure`` uses it as
       the Azure API key.
-    * ``base_url`` — base URL for ``ollama`` / ``openai_like``, endpoint
-      URL for ``azure``.
+    * ``base_url`` — base URL for ``openai_like``, endpoint URL for
+      ``azure``.
     * ``deployment`` — ``azure`` only.
     * ``model`` — shared model name for every provider except ``azure``
       (which models via ``deployment``).
@@ -117,7 +116,6 @@ class PromptCachingConfig:
     Each backend interprets the fields relevant to it:
     - Anthropic: enabled, anthropic_min_tokens, anthropic_cache_ttl
     - OpenAI/Azure: enabled (automatic prefix caching needs no config)
-    - Ollama: ignored (no caching support)
     """
 
     enabled: bool = True
@@ -150,7 +148,7 @@ class EmbeddingResponse:
     model: str
     dim: int
     # ⚠️ BREAKING: new field. Prompt tokens reported by the provider
-    # (zeros when the provider exposes no embedding usage, e.g. Ollama).
+    # (zeros when the provider exposes no embedding usage).
     usage: TokenUsage = field(default_factory=TokenUsage)
 
     @property
@@ -792,8 +790,8 @@ async def _create_backend(
     (constructors unchanged).
 
     Args:
-        provider: One of ``"ollama"``, ``"openai"``, ``"openai_like"``,
-            ``"azure"``, ``"anthropic"``.
+        provider: One of ``"openai"``, ``"openai_like"``, ``"azure"``,
+            ``"anthropic"``.
         config: Unified LLM settings (see :class:`LLMConfig`).  Required
             fields vary by provider.
         mode: Caller context.  Accepted and ignored — no provider/mode
@@ -822,7 +820,7 @@ async def _create_backend(
         )
     except ValueError:
         raise LLMConfigurationError(
-            f"Unknown provider: {provider}. Expected one of: ollama, openai, "
+            f"Unknown provider: {provider}. Expected one of: openai, "
             "openai_like, azure, anthropic."
         ) from None
     if config is not None and config.provider.value != provider_name:
@@ -847,16 +845,11 @@ async def _create_backend(
         # ⚠️ Named error (not bare ValueError): unknown providers must
         # surface as a structured problem response, never a plain-500.
         raise LLMConfigurationError(
-            f"Unknown provider: {provider_name}. Expected one of: ollama, openai, "
+            f"Unknown provider: {provider_name}. Expected one of: openai, "
             "openai_like, azure, anthropic."
         ) from exc
 
-    if provider_name == "ollama":
-        instance: LLMBackend = backend_cls(
-            base_url=effective.base_url,
-            model=effective.model,
-        )  # type: ignore[call-arg]
-    elif provider_name == "openai":
+    if provider_name == "openai":
         instance = backend_cls(api_key=effective.api_key, model=effective.model)
     elif provider_name == "openai_like":
         instance = backend_cls(
@@ -876,7 +869,7 @@ async def _create_backend(
         # Unreachable from platform-config flows — the LlmBackend Literal rejects
         # unknown values at write (422) and read (named 422).
         raise LLMConfigurationError(
-            f"Unknown provider: {provider_name}. Expected one of: ollama, openai, "
+            f"Unknown provider: {provider_name}. Expected one of: openai, "
             "openai_like, azure, anthropic."
         )
 

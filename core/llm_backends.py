@@ -5,7 +5,6 @@ time so that ``resolve_backend`` can discover it by name.
 
 Supported backends
 ------------------
-* :class:`OllamaBackend` — local LLMs via Ollama (no API key required)
 * :class:`OpenAIBackend` — OpenAI API (GPT-4o, GPT-4o-mini, etc.)
 * :class:`OpenAILikeBackend` — any OpenAI-compatible HTTP endpoint
 * :class:`AzureBackend` — Azure OpenAI service
@@ -18,8 +17,6 @@ import asyncio
 import logging
 import time
 from typing import Any, ClassVar
-
-import httpx
 
 from core.exceptions import ExternalServiceError, LLMConfigurationError
 from core.llm import (
@@ -45,7 +42,6 @@ PROVIDER_REQUIREMENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
         frozenset({"api_key", "base_url", "deployment"}),
         frozenset(),
     ),
-    "ollama": (frozenset({"base_url"}), frozenset({"model"})),
     "openai_like": (frozenset({"base_url"}), frozenset({"api_key", "model"})),
 }
 
@@ -123,150 +119,6 @@ def _parse_openai_usage(usage_data: Any) -> TokenUsage:
             else 0
         ),
     )
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# Ollama
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-class OllamaBackend(LLMBackend):
-    """LLM backend powered by a local Ollama instance.
-
-    Requires no API key.  Connects to the Ollama REST API at the configured
-    base URL (default ``http://localhost:11434``).
-
-    Default chat model: ``llama3.2:3b``.  Embeddings are not served by any
-    LLM backend — they come from ``core.embeddings`` (local ONNX model).
-    """
-
-    DEFAULT_CHAT_MODEL: ClassVar[str] = "llama3.2:3b"
-
-    def __init__(
-        self, base_url: str = "http://localhost:11434", model: str | None = None
-    ) -> None:
-        """Create an Ollama backend.
-
-        Args:
-            base_url: Base URL of the Ollama REST API.
-            model: Chat model name.  Defaults to
-                :attr:`DEFAULT_CHAT_MODEL` when ``None`` or empty.
-        """
-        self._base_url = base_url.rstrip("/")
-        # Model defaults are class constants — no env-var fallback.
-        self._chat_model = model or self.DEFAULT_CHAT_MODEL
-
-    # ── LLMBackend ─────────────────────────────────────────────────────────
-
-    @property
-    def model_name(self) -> str:
-        """The model identifier currently in use (e.g. ``"gpt-4o"``)."""
-        return self._chat_model
-
-    @property
-    def provider_name(self) -> str:
-        """Return the registry key for this backend."""
-        return "ollama"
-
-    async def _chat(
-        self,
-        messages: list[dict],
-        cache_config: PromptCachingConfig | None = None,
-        **kwargs: Any,
-    ) -> ChatResponse:
-        """Send a chat completion request to Ollama's ``/api/chat``.
-
-        Sampling/token-limit kwargs are mapped into Ollama's native
-        ``options`` object: ``temperature`` → ``options["temperature"]``,
-        ``top_p`` → ``options["top_p"]``, ``max_tokens``/``num_predict``
-        → ``options["num_predict"]`` (``max_tokens`` wins when both are
-        given; defaults to 2048 when neither is).  The payload is exactly
-        ``model``/``messages``/``stream``/``options`` — any other kwargs
-        are dropped, never passed through at the top level.
-
-        Raises:
-            RuntimeError: On HTTP error, chained from the original
-                :class:`httpx.HTTPStatusError` with the model name,
-                status code, and first 500 chars of the response body.
-        """
-        model = kwargs.pop("model", self._chat_model)
-        temperature = kwargs.pop("temperature", None)
-        top_p = kwargs.pop("top_p", None)
-        max_tokens = kwargs.pop("max_tokens", None)
-        num_predict = kwargs.pop("num_predict", None)
-
-        if cache_config and cache_config.enabled:
-            logger.debug("ollama.cache_unsupported", extra={"model": model})
-
-        options: dict[str, Any] = {}
-        if temperature is not None:
-            options["temperature"] = temperature
-        if top_p is not None:
-            options["top_p"] = top_p
-        # max_tokens takes precedence over an explicit num_predict.
-        if max_tokens is not None:
-            options["num_predict"] = max_tokens
-        elif num_predict is not None:
-            options["num_predict"] = num_predict
-        else:
-            options["num_predict"] = 2048
-
-        payload = {
-            "model": model,
-            "messages": messages,
-            "stream": False,
-            "options": options,
-        }
-
-        start = time.monotonic()
-        try:
-            async with httpx.AsyncClient(timeout=120) as client:
-                resp = await client.post(f"{self._base_url}/api/chat", json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-        except httpx.HTTPStatusError as exc:
-            body = exc.response.text[:500]
-            logger.error(
-                "ollama.chat_http_error",
-                extra={
-                    "status_code": exc.response.status_code,
-                    "detail": body,
-                    "model": model,
-                },
-            )
-            raise RuntimeError(
-                f"Ollama chat failed for model {model}: "
-                f"{exc.response.status_code} {body}"
-            ) from exc
-        except httpx.TimeoutException:
-            logger.error("ollama.chat_timeout", extra={"model": model})
-            raise
-
-        elapsed = time.monotonic() - start
-        content: str = data.get("message", {}).get("content", "")
-
-        usage_data = data.get("metrics", {})
-        if not usage_data:
-            logger.debug("ollama.chat_metrics_missing", extra={"model": model})
-        usage = TokenUsage(
-            prompt_tokens=usage_data.get("prompt_eval_count", 0),
-            completion_tokens=usage_data.get("eval_count", 0),
-        )
-
-        logger.info(
-            "llm.chat_completed",
-            extra={
-                "provider": "ollama",
-                "model": model,
-                "duration_ms": round(elapsed * 1000),
-                "prompt_tokens": usage.prompt_tokens,
-                "completion_tokens": usage.completion_tokens,
-            },
-        )
-
-        return ChatResponse(
-            content=content, model=data.get("model", model), usage=usage
-        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -917,7 +769,6 @@ class OpenAILikeBackend(LLMBackend):
 # Auto-registration with the global registry
 # ═══════════════════════════════════════════════════════════════════════════════
 
-LLMBackendRegistry.register("ollama", OllamaBackend)
 LLMBackendRegistry.register("openai", OpenAIBackend)
 LLMBackendRegistry.register("openai_like", OpenAILikeBackend)
 LLMBackendRegistry.register("azure", AzureBackend)

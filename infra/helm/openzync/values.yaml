@@ -127,12 +127,9 @@ redis:
 # ── Application configuration ─────────────────────────────────────────────────
 config:
   # LLM backend
-  llmBackend: "ollama"
+  llmBackend: "openai"
   llmModel: "llama3.2:3b"
-  ollamaBaseUrl: "http://ollama:11434"
-  # Shared Ollama embedder (compose default stack). Same host/port as
-  # ollamaBaseUrl — separate key so embeds survive LLM provider changes.
-  # No Ollama container in this chart by decision (external/shared service).
+  # Shared Ollama embedder (external/shared service; no container in this chart).
   ollamaEmbedUrl: "http://ollama:11434"
 
   # Graph backend
