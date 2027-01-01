@@ -1,17 +1,16 @@
 """FastAPI dependencies for extracting common request parameters.
 
-Provides reusable validated extractors for ``user_id`` (from auth middleware
-state) and ``project_id`` (from path parameters).  Using these instead of
-inline ``request.state.user_id`` / ``request.path_params["project_id"]``
-ensures consistent validation and error messages across all endpoints.
+Provides a reusable validated extractor for ``project_id`` (from path
+parameters).  Using this instead of inline
+``request.path_params["project_id"]`` ensures consistent validation and
+error messages across all endpoints.
 
 Usage in a router::
 
-    from dependencies.request import get_current_user_id, get_project_id
+    from dependencies.request import get_project_id
 
     @router.get("/items")
     async def list_items(
-        user_id: UUID = Depends(get_current_user_id),
         project_id: UUID = Depends(get_project_id),
     ):
         ...
@@ -23,27 +22,7 @@ from uuid import UUID
 
 from fastapi import Request
 
-from core.exceptions import AuthenticationError, ValidationError
-
-
-async def get_current_user_id(request: Request) -> UUID:
-    """Extract and validate the user ID from request state.
-
-    The auth middleware sets ``request.state.user_id`` during request
-    processing (JWT ``sub`` claim or API-key owner).  Raises
-    ``AuthenticationError`` if the middleware has not populated it
-    (e.g., missing or invalid auth context).
-
-    Returns:
-        The authenticated user's UUID.
-
-    Raises:
-        AuthenticationError: If ``request.state.user_id`` is missing or empty.
-    """
-    raw: str | None = getattr(request.state, "user_id", None)
-    if not raw:
-        raise AuthenticationError("User context not set")
-    return UUID(str(raw))
+from core.exceptions import ValidationError
 
 
 async def get_project_id(request: Request) -> UUID:
