@@ -35,12 +35,12 @@ class TestPlatformConfigBase:
         """Unknown keys should be silently dropped (extra='ignore')."""
         cfg = PlatformConfigBase.model_validate(
             {
-                "llm_backend": "ollama",
-                "llm_base_url": "http://localhost:11434",
+                "llm_backend": "openai_like",
+                "llm_base_url": "http://localhost:11434/v1",
                 "nonexistent": "should_be_ignored",
             }
         )
-        assert cfg.llm_backend == "ollama"
+        assert cfg.llm_backend == "openai_like"
         with pytest.raises(AttributeError):
             _ = cfg.nonexistent  # type: ignore[attr-defined]
 

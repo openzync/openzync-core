@@ -364,7 +364,7 @@ class TestAllOnIngest:
         await _seed_org_config(
             isolated_app,
             org_id,
-            {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"},
+            {"llm_backend": "openai_like", "llm_base_url": "http://localhost:11434/v1"},
         )
 
         session_id = await _create_session(
@@ -425,11 +425,11 @@ class TestFactsOffUsesFewerTokens:
         org_id: UUID = isolated_org_and_key["user_id"]
         project_id: UUID = isolated_org_and_key["project_id"]
 
-        # Unified ollama creds so the worker's ``to_llm_config()`` resolves.
+        # Unified openai_like creds so the worker's ``to_llm_config()`` resolves.
         await _seed_org_config(
             isolated_app,
             org_id,
-            {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"},
+            {"llm_backend": "openai_like", "llm_base_url": "http://localhost:11434/v1"},
         )
 
         # Baseline: all-on.
@@ -510,13 +510,13 @@ class TestStoredSuppressedRequestOverrides:
         project_id: UUID = isolated_org_and_key["project_id"]
 
         # Stored facts=False (invalidation off too — it requires facts),
-        # plus unified ollama creds so the worker's ``to_llm_config()`` resolves.
+        # plus unified openai_like creds so the worker's ``to_llm_config()`` resolves.
         await _seed_org_config(
             isolated_app,
             org_id,
             {
-                "llm_backend": "ollama",
-                "llm_base_url": "http://localhost:11434",
+                "llm_backend": "openai_like",
+                "llm_base_url": "http://localhost:11434/v1",
                 "enrichment": {"facts": False, "llm_invalidation": False},
             },
         )
@@ -603,8 +603,8 @@ class TestNullResetRestoresDefaults:
             isolated_app,
             org_id,
             {
-                "llm_backend": "ollama",
-                "llm_base_url": "http://localhost:11434",
+                "llm_backend": "openai_like",
+                "llm_base_url": "http://localhost:11434/v1",
                 "enrichment": {"facts": False, "llm_invalidation": False},
             },
         )
@@ -670,7 +670,7 @@ class TestClassificationOff:
         await _seed_org_config(
             isolated_app,
             org_id,
-            {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"},
+            {"llm_backend": "openai_like", "llm_base_url": "http://localhost:11434/v1"},
         )
 
         session_id = await _create_session(isolated_auth_client, project_id, "no-class")

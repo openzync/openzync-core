@@ -81,15 +81,18 @@ async def test_get_defaults_success() -> None:
     app, _ = _create_app()
     transport = ASGITransport(app=app)
 
-    fake_yaml_content = "llm_backend: ollama\nllm_model: llama3\nllm_base_url: http://localhost:11434\n"
+    fake_yaml_content = "llm_backend: openai_like\nllm_model: llama3\nllm_base_url: http://localhost:11434/v1\n"
 
     with (
         patch("routers.admin_platform_config.DEFAULTS_PATH") as mock_path,
-        patch("routers.admin_platform_config.yaml.safe_load", return_value={
-            "llm_backend": "ollama",
-            "llm_model": "llama3",
-            "llm_base_url": "http://localhost:11434",
-        }),
+        patch(
+            "routers.admin_platform_config.yaml.safe_load",
+            return_value={
+                "llm_backend": "openai_like",
+                "llm_model": "llama3",
+                "llm_base_url": "http://localhost:11434/v1",
+            },
+        ),
     ):
         mock_path.is_file.return_value = True
         mock_path.open.return_value.__enter__.return_value = fake_yaml_content
@@ -99,7 +102,7 @@ async def test_get_defaults_success() -> None:
 
     assert resp.status_code == 200
     body = resp.json()
-    assert body["llm_backend"] == "ollama"
+    assert body["llm_backend"] == "openai_like"
     assert body["llm_model"] == "llama3"
 
 
@@ -130,9 +133,9 @@ async def test_get_platform_config_success() -> None:
 
     mock_service = AsyncMock(spec=PlatformConfigService)
     mock_service.get_config.return_value = PlatformConfigBase(
-        llm_backend="ollama",
+        llm_backend="openai_like",
         llm_model="llama3",
-        llm_base_url="http://localhost:11434",
+        llm_base_url="http://localhost:11434/v1",
     )
 
     app.dependency_overrides[_get_config_service] = lambda: mock_service
@@ -142,7 +145,7 @@ async def test_get_platform_config_success() -> None:
 
     assert resp.status_code == 200
     body = resp.json()
-    assert body["stored"]["llm_backend"] == "ollama"
+    assert body["stored"]["llm_backend"] == "openai_like"
     assert body["stored"]["llm_model"] == "llama3"
     mock_service.get_config.assert_awaited_once_with(USER_ID)
 

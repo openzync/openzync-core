@@ -1,11 +1,9 @@
 """Unit tests for session router guard clauses.
 
-Validates that the request parameter extractors
-(:func:`dependencies.request.get_current_user_id` and
-:func:`dependencies.request.get_project_id`) raise the correct domain
-exceptions when ``request.state.user_id`` is missing or
-``request.path_params["project_id"]`` is absent, rather than letting
-``UUID(None)`` / ``KeyError`` produce an unhandled 500.
+Validates that :func:`dependencies.request.get_project_id` raises the correct
+domain exception when ``request.path_params["project_id"]`` is absent or
+invalid, rather than letting ``UUID(None)`` / ``KeyError`` produce an
+unhandled 500.
 """
 
 from __future__ import annotations
@@ -16,46 +14,8 @@ from uuid import UUID
 import pytest
 from starlette.requests import Request
 
-from core.exceptions import AuthenticationError, ValidationError
-from dependencies.request import get_current_user_id, get_project_id
-
-
-class TestOrgIdGuard:
-    """``get_current_user_id`` raises ``AuthenticationError`` when user context is missing."""
-
-    @pytest.mark.unit
-    async def test_missing_user_id_raises(self) -> None:
-        """When ``request.state.user_id`` is ``None``, raise ``AuthenticationError``."""
-        request = MagicMock(spec=Request)
-        request.state.user_id = None
-
-        with pytest.raises(
-            AuthenticationError,
-            match="User context not set",
-        ):
-            await get_current_user_id(request)
-
-    @pytest.mark.unit
-    async def test_missing_user_id_attr_raises(self) -> None:
-        """When ``request.state`` has no ``user_id`` attribute, raise ``AuthenticationError``."""
-        request = MagicMock(spec=Request)
-        # Use a spec that doesn't have user_id on state
-        del request.state.user_id
-
-        with pytest.raises(
-            AuthenticationError,
-            match="User context not set",
-        ):
-            await get_current_user_id(request)
-
-    @pytest.mark.unit
-    async def test_valid_user_id_returns_uuid(self) -> None:
-        """A valid user_id string is returned as a UUID."""
-        request = MagicMock(spec=Request)
-        request.state.user_id = "550e8400-e29b-41d4-a716-446655440000"
-
-        result = await get_current_user_id(request)
-        assert result == UUID("550e8400-e29b-41d4-a716-446655440000")
+from core.exceptions import ValidationError
+from dependencies.request import get_project_id
 
 
 class TestProjectIdGuard:

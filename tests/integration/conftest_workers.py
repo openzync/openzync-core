@@ -18,6 +18,7 @@ auto-loaded)::
 
 from __future__ import annotations
 
+import contextlib
 import json
 import uuid
 from typing import Any
@@ -53,9 +54,7 @@ def canned_llm_payload(
             "confidence": 0.9,
         },
         "entities": (
-            entities
-            if entities is not None
-            else [{"name": "Alice", "type": "Person"}]
+            entities if entities is not None else [{"name": "Alice", "type": "Person"}]
         ),
         "relationships": [],
         "facts": [
@@ -83,9 +82,7 @@ class FakeLLMBackend:
         self.calls += 1
         if self.raise_on_chat is not None:
             raise self.raise_on_chat
-        payload = (
-            self.payloads.pop(0) if self.payloads else canned_llm_payload()
-        )
+        payload = self.payloads.pop(0) if self.payloads else canned_llm_payload()
         usage = TokenUsage(prompt_tokens=10, completion_tokens=10)
         return ChatResponse(
             content=json.dumps(payload),
@@ -115,6 +112,7 @@ def fake_llm() -> Any:
 @pytest.fixture
 def fake_embed(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Stub the embedder to the fixed 768-dim vector (no model download)."""
+
     async def _fake(texts: list[str]) -> list[list[float]]:
         return [list(FAKE_VECTOR) for _ in texts]
 
@@ -125,12 +123,15 @@ def fake_embed(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 @pytest_asyncio.fixture
 async def fake_arq_ctx(
-    isolated_app: Any, redis_client: Any, falkordb_url: str,
+    isolated_app: Any,
+    redis_client: Any,
+    falkordb_url: str,
 ) -> Any:
     """ARQ worker context: real factory + Redis pool + Falkor dispatcher."""
-    from core.graph_backend import init_dispatcher
     from falkordb.asyncio import FalkorDB
     from redis.asyncio import BlockingConnectionPool
+
+    from core.graph_backend import init_dispatcher
 
     pool = BlockingConnectionPool.from_url(
         falkordb_url, max_connections=5, decode_responses=True
@@ -151,9 +152,11 @@ async def fake_arq_ctx(
 
 @pytest_asyncio.fixture
 async def worker_ctx(
-    isolated_app: Any, isolated_org_and_key: dict, fake_arq_ctx: Any,
+    isolated_app: Any,
+    isolated_org_and_key: dict,
+    fake_arq_ctx: Any,
 ) -> Any:
-    """``fake_arq_ctx`` + a planted ollama LLM backend (no real LLM call).
+    """``fake_arq_ctx`` + a planted openai_like LLM backend (no real LLM call).
 
     Workers fail closed with ``LLMConfigurationError`` when no backend is
     configured.  The seed writes ``users.config_override`` directly (same
@@ -173,17 +176,15 @@ async def worker_ctx(
             user_id,
             {
                 **existing,
-                "llm_backend": "ollama",
-                "llm_base_url": "http://localhost:11434",
+                "llm_backend": "openai_like",
+                "llm_base_url": "http://localhost:11434/v1",
             },
         )
         await db.commit()
     redis = getattr(isolated_app.state, "redis", None)
     if redis is not None:
-        try:
+        with contextlib.suppress(Exception):  # fixture setup only
             await redis.delete(f"platform_config:{user_id}")
-        except Exception:  # noqa: BLE001 — fixture setup only (mirrors old fn)
-            pass
     return fake_arq_ctx
 
 
@@ -240,15 +241,12 @@ async def episode_row(factory: Any, episode_id: UUID) -> Episode:
     """Fetch a detached episode row for bit/embedding assertions."""
     from core.rls import rls_bypass
 
-    async with factory() as db:
-        async with rls_bypass(db):
-            row = (
-                await db.execute(
-                    select(Episode).where(Episode.id == episode_id)
-                )
-            ).scalar_one()
-            db.expunge(row)
-            return row
+    async with factory() as db, rls_bypass(db):
+        row = (
+            await db.execute(select(Episode).where(Episode.id == episode_id))
+        ).scalar_one()
+        db.expunge(row)
+        return row
 
 
 async def count_facts(factory: Any, user_id: UUID) -> int:
@@ -256,8 +254,8 @@ async def count_facts(factory: Any, user_id: UUID) -> int:
     from core.rls import rls_bypass
     from models.fact import Fact
 
-    async with factory() as db:
-        async with rls_bypass(db):
-            return await db.scalar(
-                select(func.count(Fact.id)).where(Fact.user_id == user_id)
-            ) or 0
+    async with factory() as db, rls_bypass(db):
+        return (
+            await db.scalar(select(func.count(Fact.id)).where(Fact.user_id == user_id))
+            or 0
+        )

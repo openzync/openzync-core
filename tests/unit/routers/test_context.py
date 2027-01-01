@@ -24,7 +24,6 @@ USER_ID = UUID("00000000-0000-0000-0000-000000000002")
 PROJECT_ID = UUID("00000000-0000-0000-0000-000000000003")
 
 
-
 @pytest.fixture(autouse=True)
 def _stub_permission_gate() -> None:
     """Stub the permission gate for every test in this file.
@@ -56,6 +55,7 @@ def _create_app() -> FastAPI:
     app.state.redis = AsyncMock()
     app.state.graph_backend_dispatcher = MagicMock()
     app.state.graph_backend_dispatcher.create_all_backends.return_value = []
+    app.state.falkordb_client = MagicMock()
     # Avoid SurrealDB connection path by setting graph_backend to falkordb
     app.state.surreal_connection_pool = None
     # Lifespan provides the session factory; the router reads it for ContextService

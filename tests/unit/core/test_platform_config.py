@@ -23,8 +23,8 @@ from uuid import UUID
 
 import pytest
 
-from core.exceptions import ValidationError as PlatformConfigValidationError
 from core.dict_merge import deep_merge
+from core.exceptions import ValidationError as PlatformConfigValidationError
 from core.platform_config import (
     CACHE_KEY_PREFIX,
     PLATFORM_CONFIG_CACHE_TTL,
@@ -87,9 +87,7 @@ def _patch_repo(monkeypatch: pytest.MonkeyPatch, store: dict | None = None) -> N
             backing[user_id] = merged
             return dict(merged)
 
-    monkeypatch.setattr(
-        "repositories.user_repository.UserRepository", _FakeRepo
-    )
+    monkeypatch.setattr("repositories.user_repository.UserRepository", _FakeRepo)
 
 
 def _make_update_service(
@@ -137,7 +135,11 @@ class TestGetPlatformConfig:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """First call fetches from the DB and writes to Redis cache."""
-        _STORE[USER_ID] = {"llm_backend": "openai", "llm_model": "gpt-4", "llm_api_key": "sk-test"}
+        _STORE[USER_ID] = {
+            "llm_backend": "openai",
+            "llm_model": "gpt-4",
+            "llm_api_key": "sk-test",
+        }
         _patch_repo(monkeypatch)
 
         config = await get_platform_config(USER_ID, redis=mock_redis, db=mock_db)
@@ -153,7 +155,9 @@ class TestGetPlatformConfig:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Config is returned from cache when available — no DB read."""
-        cached_config = PlatformConfigBase(llm_backend="anthropic", llm_model="claude-opus-4", llm_api_key="sk-test")
+        cached_config = PlatformConfigBase(
+            llm_backend="anthropic", llm_model="claude-opus-4", llm_api_key="sk-test"
+        )
         mock_redis.get.return_value = cached_config.model_dump_json()
         _patch_repo(monkeypatch)
 
@@ -172,12 +176,15 @@ class TestGetPlatformConfig:
     ) -> None:
         """When cache is empty, config is fetched from the DB."""
         mock_redis.get.return_value = None
-        _STORE[USER_ID] = {"llm_backend": "ollama", "llm_base_url": "http://localhost:11434"}
+        _STORE[USER_ID] = {
+            "llm_backend": "openai_like",
+            "llm_base_url": "http://localhost:11434/v1",
+        }
         _patch_repo(monkeypatch)
 
         config = await get_platform_config(USER_ID, redis=mock_redis, db=mock_db)
 
-        assert config.llm_backend == "ollama"
+        assert config.llm_backend == "openai_like"
 
     @pytest.mark.asyncio
     async def test_skip_cache_bypasses_redis(
@@ -187,7 +194,12 @@ class TestGetPlatformConfig:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """``skip_cache=True`` skips both cache read and write."""
-        _STORE[USER_ID] = {"llm_backend": "azure", "llm_base_url": "https://test.openai.azure.com", "llm_api_key": "sk-test", "azure_deployment": "test-deployment"}
+        _STORE[USER_ID] = {
+            "llm_backend": "azure",
+            "llm_base_url": "https://test.openai.azure.com",
+            "llm_api_key": "sk-test",
+            "azure_deployment": "test-deployment",
+        }
         _patch_repo(monkeypatch)
 
         config = await get_platform_config(
@@ -247,9 +259,13 @@ class TestGetPlatformConfig:
         # defaults graph_backend to falkordb.
         for field_name in PlatformConfigBase.model_fields:
             if field_name == "graph_backend":
-                assert getattr(config, field_name) == "falkordb", f"{field_name} should be falkordb"
+                assert getattr(config, field_name) == "falkordb", (
+                    f"{field_name} should be falkordb"
+                )
             else:
-                assert getattr(config, field_name) is None, f"{field_name} should be None"
+                assert getattr(config, field_name) is None, (
+                    f"{field_name} should be None"
+                )
 
     @pytest.mark.asyncio
     async def test_no_db_on_cache_miss_raises(
@@ -426,9 +442,7 @@ class TestEnrichmentNullReset:
         _STORE[USER_ID] = {"enrichment": {"facts": False, "entities": False}}
         service = _make_update_service(mock_redis, mock_db, monkeypatch)
 
-        result = await service.update_override(
-            USER_ID, {"enrichment": {"facts": None}}
-        )
+        result = await service.update_override(USER_ID, {"enrichment": {"facts": None}})
 
         assert result["enrichment"] == {"entities": False}
         assert _STORE[USER_ID]["enrichment"] == {"entities": False}
