@@ -100,10 +100,15 @@ class FusionMixin:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Rerank merged pages when relevance sort and a reranker apply.
 
-        Reranking is a relevance operation — skipped for
+        Episode and fact candidates are scored in a single batched
+        cross-encoder call (one ``rerank`` over the combined pool, tagged
+        internally by kind and re-partitioned after scoring) — one model
+        call instead of two, so the call overhead is paid once; the
+        scored-pair count is unchanged by batching (the pool default
+        controls that). Reranking is a relevance operation — skipped for
         ``sort="recent"`` (recency ordering must survive). A rerank
-        failure degrades to unreranked RRF order instead of failing the
-        search.
+        failure degrades both types to unreranked RRF order instead of
+        failing the search.
 
         Args:
             query: Natural-language search query.
@@ -119,20 +124,37 @@ class FusionMixin:
         """
         if self._reranker is None or sort != "relevance":
             return merged_episodes, merged_facts
+
+        if not merged_episodes and not merged_facts:
+            return merged_episodes, merged_facts
+
+        # Tag shallow copies so the single batched call can be split back
+        # by kind; the tag is stripped before returning.
+        combined = [
+            {**item, "_rerank_kind": "episodes"} for item in merged_episodes
+        ] + [{**item, "_rerank_kind": "facts"} for item in merged_facts]
+
         top_n = min(self._rerank_top_n, limit)
         _rerank_start = time.monotonic()
         try:
-            # Enforce top_n even if a reranker over-returns its pool.
-            merged_episodes = (
-                await self._reranker.rerank(query, merged_episodes, top_n=top_n)
-            )[:top_n]
-            merged_facts = (
-                await self._reranker.rerank(query, merged_facts, top_n=top_n)
-            )[:top_n]
-            _rerank_elapsed = time.monotonic() - _rerank_start
+            ranked = await self._reranker.rerank(query, combined, top_n=len(combined))
+            episodes_ranked: list[dict[str, Any]] = []
+            facts_ranked: list[dict[str, Any]] = []
+            for item in ranked:
+                kind = item.pop("_rerank_kind", None)
+                if kind == "episodes":
+                    episodes_ranked.append(item)
+                elif kind == "facts":
+                    facts_ranked.append(item)
+                else:
+                    raise ValueError(
+                        f"reranker returned candidate with unknown kind {kind!r}"
+                    )
             reranker_latency_seconds.labels(
                 backend=self._reranker.backend_name,
-            ).observe(_rerank_elapsed)
+            ).observe(time.monotonic() - _rerank_start)
+            # Enforce top_n even if a reranker over-returns its pool.
+            return episodes_ranked[:top_n], facts_ranked[:top_n]
         except Exception as exc:
             from services import hybrid_retriever as _hr  # via facade (patchable)
 
@@ -150,10 +172,8 @@ class FusionMixin:
             # retrieval legs already succeeded, so failing the whole
             # search here would discard good results. The fallback pool
             # is widened to rerank_top_k, so clamp it to limit.
-            merged_episodes = merged_episodes[:limit]
-            merged_facts = merged_facts[:limit]
             failed_legs.append("reranker")
-        return merged_episodes, merged_facts
+            return merged_episodes[:limit], merged_facts[:limit]
 
     # ── RRF Merge ──────────────────────────────────────────────────────────────
 

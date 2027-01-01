@@ -368,7 +368,7 @@ class PlatformConfigBase(BaseModel):
         default=None,
         ge=10,
         le=200,
-        description="Number of RRF candidates to pass to the re-ranker (default 50).",
+        description="Number of RRF candidates to pass to the re-ranker (default 20).",
     )
     reranker_top_n: int | None = Field(
         default=None,
