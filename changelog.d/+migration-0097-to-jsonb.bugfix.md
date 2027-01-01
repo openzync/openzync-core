@@ -1,0 +1,1 @@
+Migration 0097 now casts its `to_jsonb(:to_backend)` bind to `text` explicitly, so Postgres can resolve the polymorphic `to_jsonb` argument. The migration previously failed with `DatatypeMismatch` during database bootstrap.

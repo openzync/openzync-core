@@ -1,0 +1,1 @@
+Added the `openzync_retrieval_leg_latency_seconds{leg}` histogram, observed per retrieval leg including failures on both session paths. Context retrieval latency percentiles and the context retrieval-rate series now filter `type="cold"` so cache hits are no longer blended into them; the admin metrics queries are aligned with the new selector.

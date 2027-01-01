@@ -5,9 +5,9 @@ Implements the ``GraphBackend`` ABC using FalkorDB (a Redis-graph module):
 - **Per-tenant graph keys** (``openzync_{user_id}_{project_id}``) guarantee
   tenant isolation at the database level — no ``WHERE user_id`` filters needed.
 - **``MERGE``** for atomic entity and relationship upserts.
-- **``CALL algo.bfs()``** for single-type/all-types BFS at GraphBLAS speed.
-- **Cypher variable-length paths** (``:type1|type2*1..n``) for multi-type
-  traversal — a single round-trip, no Python iteration.
+- **Level-synchronous frontier BFS** — one single-hop Cypher query per
+  hop (``[r]`` / ``[r:TYPE]`` / ``[r:type1|type2]``), one round-trip per
+  depth level.
 - **``CALL db.idx.fulltext.queryNodes()``** for BM25/RediSearch full-text
   search.
 - Offset-based pagination with base64 cursors.
@@ -28,7 +28,6 @@ Usage::
 from __future__ import annotations
 
 import base64
-from collections import deque
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -106,6 +105,13 @@ MAX_TRAVERSAL_DEPTH: int = 5
 _CO_OCCURRENCE_QUERY_TIMEOUT_MS: int = 30_000
 """FalkorDB server-side timeout for the co-occurrence pair query."""
 
+_TRAVERSE_QUERY_TIMEOUT_MS: int = 5_000
+"""FalkorDB server-side timeout for a single traversal hop query.
+
+Bounds each hop of the frontier BFS so a slow hop on a dense graph fails
+loud instead of occupying the search path indefinitely.
+"""
+
 _CO_OCCURRENCE_MAX_PAIRS: int = 500
 """Row cap for the co-occurrence pair query — bounds scan output."""
 
@@ -135,17 +141,20 @@ def _escape_redisearch_query(text: str) -> str:
 
 # ── Schema bootstrap queries ───────────────────────────────────────────────
 
-_SCHEMA_VERSION: int = 2
+_SCHEMA_VERSION: int = 3
 """Schema bootstrap version.
 
 Bumped to 2 when the Neo4j-5 ``RANGE``/``FULLTEXT`` DDL was replaced with
 FalkorDB v4 ``CREATE INDEX ON`` + ``db.idx.fulltext.createNodeIndex``.
-Tenants marked with an older version re-run bootstrap exactly once.
+Bumped to 3 when the ``:Entity(id)`` index was added (traverse start-node
+lookup). Tenants marked with an older version re-run bootstrap exactly once.
 """
 
 _DEFINE_QUERIES: list[str] = [
     # Exact-match index for entity upsert (MERGE on name).
     "CREATE INDEX ON :Entity(name)",
+    # Exact-match index for traverse start-node lookup (avoid label scan).
+    "CREATE INDEX ON :Entity(id)",
     # Full-text BM25 index for entity name + summary search.
     "CALL db.idx.fulltext.createNodeIndex('Entity', 'name', 'summary')",
     # Exact-match index for episode stub lookup.
@@ -1395,7 +1404,7 @@ class FalkorGraphBackend(GraphBackend):
                 },
             ) from exc
 
-    # ── Traversal (iterative BFS with exact depth tracking) ────────────────
+    # ── Traversal (level-synchronous frontier BFS) ─────────────────────────
 
     async def traverse(
         self,
@@ -1408,138 +1417,156 @@ class FalkorGraphBackend(GraphBackend):
     ) -> list[dict]:
         """Traverse the graph outward from a starting node.
 
-        Uses an iterative BFS in Python so every returned node has an exact
-        ``depth`` field.  At each hop, neighbours are discovered with a
-        single Cypher query (exploiting per-tenant graph isolation for
-        speed).
+        Level-synchronous frontier BFS: one single-hop Cypher query per
+        hop (cost O(depth) queries, each touching only the current
+        frontier), never a variable-length path query — so traversal cost
+        does not explode with the number of paths on dense graphs.  Each
+        visited node gets its shortest-hop ``depth``; the start node is
+        returned at depth 0.
 
         Edges are filtered by effective-at validity: only edges with
         ``invalid_at`` unset or after ``as_of``, and within their natural
         ``[valid_from, valid_to]`` window at ``as_of``, are followed.
 
-        Traversal strategy:
-        - ``edge_types is None``: all relationship types followed (``[r]``).
-        - Single-element list: Cypher path with the type literal.
-        - Multi-element list: Cypher variable-length path
-          (``:type1|type2*1..n``).
+        Each hop query is bounded by a server-side query timeout
+        (``_TRAVERSE_QUERY_TIMEOUT_MS``); a timeout fails loud with
+        ``GraphBackendUnavailableError`` rather than returning partial
+        results.
+
+        Relationship pattern per hop:
+        - ``edge_types is None``: all relationship types (``[r]``).
+        - Single-element list: ``[r:TYPE]``.
+        - Multi-element list: ``[r:type1|type2]``.
         - Empty list: returns just the start node.
+        - Effective ``max_depth <= 0``: returns just the start node.
 
         Args:
             user_id: Tenant scope (derives the isolated graph key).
             project_id: Project scope (derives the isolated graph key).
             start_node_id: UUID of the node to start from.
-            max_depth: Maximum hops (capped at MAX_TRAVERSAL_DEPTH).
+            max_depth: Maximum hops (capped at ``self._max_depth``).
             edge_types: ``None`` = all types; ``[]`` = no edges
                 (returns just start node); specific list = filter by type.
             as_of: Effective-at timestamp (UTC).  ``None`` means now.
 
         Returns:
-            List of node dicts with ``depth`` key (0 = start node).
+            List of node dicts with ``depth`` key (0 = start node),
+            deterministic order: depth ascending, then neighbour name
+            within each hop.
+
+        Raises:
+            ValidationError: If ``max_depth`` is not an ``int``, or an
+                edge type cannot be normalized.
+            GraphBackendUnavailableError: If a hop query fails.
         """
         graph = self._get_graph(user_id, project_id)
         if graph is None:
             return []
 
-        # Empty edge_types — return just the start node
-        if edge_types is not None and len(edge_types) == 0:
-            start = await self.get_entity(user_id, project_id, start_node_id)
-            if start is None:
-                return []
-            start["depth"] = 0
-            return [start]
+        # Validate depth before every early return so a non-int depth
+        # raises on all paths, including edge_types=[].
+        if isinstance(max_depth, bool) or not isinstance(max_depth, int):
+            raise ValidationError(f"max_depth must be int, got {max_depth!r}")
+        effective_depth = min(max_depth, self._max_depth)
 
-        max_depth = min(max_depth, self._max_depth)
+        # Start-node-only cases: empty edge_types, or an effective depth
+        # of 0.
+        start_only = edge_types is not None and len(edge_types) == 0
+        start_only = start_only or effective_depth <= 0
+
         # RedisGraph treats NULL comparisons as no-ops — always pass a
         # concrete timestamp so the invalid_at/valid_from/valid_to bounds
         # actually filter.
         as_of = as_of or datetime.now(UTC)
         as_of_str = as_of.isoformat()
-        visited: set[str] = set()
-        queue: deque[tuple[str, int]] = deque()
-        queue.append((str(start_node_id), 0))
-        nodes: list[dict] = []
 
-        while queue:
-            current_id, depth = queue.popleft()
-            if current_id in visited:
-                continue
-            visited.add(current_id)
-
-            # Fetch the current node and tag it with its BFS depth
-            entity = await self.get_entity(user_id, project_id, UUID(current_id))
-            if entity:
-                entity["depth"] = depth
-                nodes.append(entity)
-
-            if depth >= max_depth:
-                continue
-
-            # Discover neighbours in a single round-trip
+        # Relationship pattern: sanitized edge-type tokens only — raw user
+        # strings must never be interpolated. Normalization failures
+        # surface as ValidationError (422), mirroring list_entity_edges —
+        # never a raw ValueError.
+        if start_only:
+            rel_pattern = ""
+        elif edge_types is None:
+            rel_pattern = "[r]"
+        elif len(edge_types) == 1:
             try:
-                # Effective-at edge filter: traversable at as_of iff not
-                # invalidated at/before as_of AND inside natural window.
-                temporal_clause = (
-                    "(r.invalid_at IS NULL OR r.invalid_at > $as_of) "
-                    "AND (r.valid_from IS NULL OR r.valid_from <= $as_of) "
-                    "AND (r.valid_to IS NULL OR r.valid_to >= $as_of)"
-                )
-                if edge_types is not None and len(edge_types) == 1:
-                    # Single type -> Cypher path.  (Previously algo.bfs via
-                    # GraphBLAS, which cannot filter on edge properties —
-                    # expired edges would still be traversed.)
-                    safe_type = self._sanitize_edge_type(edge_types[0])
-                    result = await graph.query(
-                        f"""
-                        MATCH (n:Entity {{id: $eid}})-[r:{safe_type}]-(neighbour:Entity)
-                        WHERE {temporal_clause}
-                        RETURN DISTINCT neighbour.id
-                        """,
-                        {"eid": current_id, "as_of": as_of_str},
-                    )
-                elif edge_types is not None and len(edge_types) > 1:
-                    # Multi-type -> Cypher variable-length path (single hop)
-                    safe_types = "|".join(
-                        self._sanitize_edge_type(et) for et in edge_types
-                    )
-                    result = await graph.query(
-                        f"""
-                        MATCH (n:Entity {{id: $eid}})
-                            -[r:{safe_types}]-(neighbour:Entity)
-                        WHERE {temporal_clause}
-                        RETURN DISTINCT neighbour.id
-                        """,
-                        {"eid": current_id, "as_of": as_of_str},
-                    )
-                else:
-                    # All types -> wildcard
-                    result = await graph.query(
-                        f"""
-                        MATCH (n:Entity {{id: $eid}})-[r]-(neighbour:Entity)
-                        WHERE {temporal_clause}
-                        RETURN DISTINCT neighbour.id
-                        """,
-                        {"eid": current_id, "as_of": as_of_str},
-                    )
+                safe_type = self._sanitize_edge_type(edge_types[0])
+            except ValueError as err:
+                raise ValidationError(
+                    f"Invalid edge_type: {str(edge_types[0])[:100]!r}"
+                ) from err
+            rel_pattern = f"[r:{safe_type}]"
+        else:
+            safe_type_list: list[str] = []
+            for edge_type in edge_types:
+                try:
+                    safe_type_list.append(self._sanitize_edge_type(edge_type))
+                except ValueError as err:
+                    raise ValidationError(
+                        f"Invalid edge_type: {str(edge_type)[:100]!r}"
+                    ) from err
+            safe_types = "|".join(safe_type_list)
+            rel_pattern = f"[r:{safe_types}]"
 
-                for row in result.result_set:
-                    neighbour_id = str(row[0])
-                    if neighbour_id and neighbour_id not in visited:
-                        queue.append((neighbour_id, depth + 1))
-            except ValueError:
-                raise
+        start = await self.get_entity(user_id, project_id, start_node_id)
+        if start is None:
+            return []
+        start["depth"] = 0
+        if start_only:
+            return [start]
+
+        nodes: list[dict] = [start]
+        visited: set[str] = {start["id"]}
+        frontier: list[str] = [start["id"]]
+
+        hop_query = f"""
+            MATCH (n:Entity)-{rel_pattern}-(m:Entity)
+            WHERE n.id IN $frontier AND (
+                (r.invalid_at IS NULL OR r.invalid_at > $as_of)
+                AND (r.valid_from IS NULL OR r.valid_from <= $as_of)
+                AND (r.valid_to IS NULL OR r.valid_to >= $as_of)
+            )
+            RETURN DISTINCT m.id, m.name, m.entity_type, m.summary,
+                m.attributes, m.created_at
+            ORDER BY m.name ASC
+        """
+
+        for hop in range(1, effective_depth + 1):
+            if not frontier:
+                break
+            try:
+                result = await graph.query(
+                    hop_query,
+                    {"frontier": frontier, "as_of": as_of_str},
+                    timeout=_TRAVERSE_QUERY_TIMEOUT_MS,
+                )
             except Exception as exc:
                 logger.error(
-                    "falkordb_graph.traverse.neighbour_fetch_failed",
+                    "falkordb_graph.traverse_failed",
                     extra={
-                        "entity_id": current_id,
-                        "depth": depth,
+                        "entity_id": str(start_node_id),
+                        "start_node_id": str(start_node_id),
+                        "hop": hop,
+                        "max_depth": effective_depth,
                     },
                     exc_info=True,
                 )
                 raise GraphBackendUnavailableError(
-                    f"FalkorDB graph traversal neighbour fetch failed "
-                    f"for entity {current_id}."
+                    f"FalkorDB graph traversal failed for entity "
+                    f"{start_node_id} at hop {hop}."
                 ) from exc
+
+            next_frontier: list[str] = []
+            for row in result.result_set or []:
+                neighbour = self._row_to_entity(row[:6])
+                neighbour_id = neighbour["id"]
+                if not neighbour_id or neighbour_id in visited:
+                    continue
+                visited.add(neighbour_id)
+                neighbour["depth"] = hop
+                nodes.append(neighbour)
+                next_frontier.append(neighbour_id)
+            frontier = next_frontier
 
         return nodes
 
@@ -1558,7 +1585,8 @@ class FalkorGraphBackend(GraphBackend):
 
         Uses FalkorDB's RediSearch-backed full-text index with
         ``CALL db.idx.fulltext.queryNodes()``.  Results are ordered by
-        relevance score descending.
+        relevance score descending, then name and id ascending — a total
+        order, so the row set is reproducible across equal scores.
 
         Args:
             user_id: Tenant scope (derives the isolated graph key).
@@ -1583,7 +1611,7 @@ class FalkorGraphBackend(GraphBackend):
                 WHERE $entity_types_null OR node.entity_type IN $entity_types
                 RETURN node.id, node.name, node.entity_type, node.summary,
                        node.attributes, node.created_at, score
-                ORDER BY score DESC
+                ORDER BY score DESC, node.name ASC, node.id ASC
                 """,
                 {
                     "query": _escape_redisearch_query(query),
@@ -1818,7 +1846,14 @@ class FalkorGraphBackend(GraphBackend):
         1. Search entities matching the query.
         2. For each matched entity, BFS-traverse to depth ``max_depth``.
         3. Deduplicate by entity id.
-        4. Sort by distance ascending and limit.
+        4. Sort by (distance, seed match rank, name) and limit.
+
+        Traversal is a level-synchronous frontier BFS — one single-hop
+        query per hop (cost O(depth) queries, see ``traverse``), no
+        variable-length path enumeration.  Results are in a deterministic
+        order (distance, seed match rank, name) so truncation at
+        ``max_results`` is reproducible.  Each hop query keeps its
+        server-side timeout (``_TRAVERSE_QUERY_TIMEOUT_MS``).
 
         Args:
             user_id: User scope.

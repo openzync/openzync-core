@@ -42,9 +42,9 @@ from core.exceptions import (
 from core.exceptions import (
     sanitize_validation_errors,
 )
-from dependencies.auth import require_permission
+from dependencies.auth import get_user_id, require_permission
 from dependencies.project_auth import require_project_membership
-from dependencies.request import get_current_user_id, get_project_id
+from dependencies.request import get_project_id
 from dependencies.services import get_memory_service
 from schemas.memory import (
     DeleteMemoryConfirm,
@@ -93,7 +93,7 @@ async def ingest_messages(
     service: Annotated[MemoryService, Depends(get_memory_service)],
     _: Annotated[None, Depends(require_project_membership)],
     _perm: Annotated[str, Depends(require_permission("project:write"))],
-    user_id: Annotated[UUID, Depends(get_current_user_id)],
+    user_id: Annotated[str, Depends(get_user_id)],
     project_id: Annotated[UUID, Depends(get_project_id)],
     blobs: Annotated[
         list[UploadFile],
@@ -171,9 +171,9 @@ async def ingest_messages(
     )
 
     result = await service.ingest(
-        user_id=user_id,
+        user_id=UUID(user_id),
         project_id=project_id,
-        created_by=user_id,
+        created_by=UUID(user_id),
         session_external_id=payload.session_id,
         messages=payload.messages,
         uploaded_blobs=blobs,
@@ -216,7 +216,7 @@ async def delete_project_memory(
     service: Annotated[MemoryService, Depends(get_memory_service)],
     _: Annotated[None, Depends(require_project_membership)],
     _perm: Annotated[str, Depends(require_permission("project:write"))],
-    actor: Annotated[UUID, Depends(get_current_user_id)],
+    actor: Annotated[str, Depends(get_user_id)],
     project_id: Annotated[UUID, Depends(get_project_id)],
 ) -> Response:
     """Delete all memory for a project.
@@ -240,10 +240,10 @@ async def delete_project_memory(
         blobs_deleted,
         failed,
     ) = await service.delete_project_memory(
-        user_id=actor,
+        user_id=UUID(actor),
         project_id=project_id,
         confirm=body.confirm,
-        actor_id=actor,
+        actor_id=UUID(actor),
     )
     if failed:
         # Degraded, not fatal: rows are committed, leftovers stay

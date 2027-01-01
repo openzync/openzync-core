@@ -53,15 +53,15 @@ LATENCY_QUERIES: list[tuple[str, str]] = [
     ),
     (
         "context_p50",
-        "histogram_quantile(0.50, sum(rate(openzync_context_latency_seconds_bucket[5m])) by (le)) * 1000",
+        'histogram_quantile(0.50, sum(rate(openzync_context_latency_seconds_bucket{type="cold"}[5m])) by (le)) * 1000',
     ),
     (
         "context_p95",
-        "histogram_quantile(0.95, sum(rate(openzync_context_latency_seconds_bucket[5m])) by (le)) * 1000",
+        'histogram_quantile(0.95, sum(rate(openzync_context_latency_seconds_bucket{type="cold"}[5m])) by (le)) * 1000',
     ),
     (
         "context_p99",
-        "histogram_quantile(0.99, sum(rate(openzync_context_latency_seconds_bucket[5m])) by (le)) * 1000",
+        'histogram_quantile(0.99, sum(rate(openzync_context_latency_seconds_bucket{type="cold"}[5m])) by (le)) * 1000',
     ),
     (
         "graph_search_p50",
@@ -133,7 +133,10 @@ def _all_queries() -> list[tuple[str, str]]:
 # (get_summary defaults to last 24h, step max(1h, window/180)).
 
 RETRIEVAL_RANGE_QUERIES: dict[str, str] = {
-    "context": "sum(rate(openzync_context_latency_seconds_count[5m]))",
+    # Cold-only by design (intentional): same histogram as the latency
+    # percentiles below, so the count series must not blend warm cache
+    # hits back in — this series is the cold-retrieval rate.
+    "context": 'sum(rate(openzync_context_latency_seconds_count{type="cold"}[5m]))',
     "graph": "sum(rate(openzync_graph_search_latency_seconds_count[5m]))",
 }
 
@@ -143,9 +146,9 @@ ERROR_RANGE_QUERIES: dict[str, str] = {
 }
 
 CONTEXT_LATENCY_RANGE_QUERIES: dict[str, str] = {
-    "p50": "histogram_quantile(0.50, sum(rate(openzync_context_latency_seconds_bucket[5m])) by (le)) * 1000",
-    "p95": "histogram_quantile(0.95, sum(rate(openzync_context_latency_seconds_bucket[5m])) by (le)) * 1000",
-    "p99": "histogram_quantile(0.99, sum(rate(openzync_context_latency_seconds_bucket[5m])) by (le)) * 1000",
+    "p50": 'histogram_quantile(0.50, sum(rate(openzync_context_latency_seconds_bucket{type="cold"}[5m])) by (le)) * 1000',
+    "p95": 'histogram_quantile(0.95, sum(rate(openzync_context_latency_seconds_bucket{type="cold"}[5m])) by (le)) * 1000',
+    "p99": 'histogram_quantile(0.99, sum(rate(openzync_context_latency_seconds_bucket{type="cold"}[5m])) by (le)) * 1000',
 }
 
 GRAPH_LATENCY_RANGE_QUERIES: dict[str, str] = {
@@ -251,7 +254,8 @@ class MetricsService:
                 for k, v in RETRIEVAL_RANGE_QUERIES.items()
             }
             effective_error = {
-                k: _inject_user_filter(v, user_id) for k, v in ERROR_RANGE_QUERIES.items()
+                k: _inject_user_filter(v, user_id)
+                for k, v in ERROR_RANGE_QUERIES.items()
             }
             effective_ctx_lat = {
                 k: _inject_user_filter(v, user_id)

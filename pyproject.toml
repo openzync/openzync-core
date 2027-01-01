@@ -176,6 +176,8 @@ extend-immutable-calls = [
 "tests/**" = ["D", "S101", "E501"]
 "scripts/**" = ["D", "S101"]
 "core/config.py" = ["D"]
+# PromQL literals are long by nature and can't be wrapped.
+"services/metrics_service.py" = ["E501"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
